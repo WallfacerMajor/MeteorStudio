@@ -6,11 +6,13 @@ from itertools import count
 _gradient_ids = count()
 
 
-def enable_slider_editing(scale, title=None, value=None, default=None, step=1):
-    """Keyboard steps, click-to-reset heading and an editable numeric readout."""
+def enable_slider_editing(scale, title=None, value=None, default=None, step=None):
+    """PS-style scrub/fine drag, keyboard steps and an editable numeric readout."""
     if getattr(scale,'_numeric_editor',False):return
     scale._numeric_editor=True
     variable=str(scale.cget('variable'))
+    if step is None:
+        step=.1 if variable and isinstance(scale.getvar(variable),float) else 1
     default=float(scale.get()) if default is None else default
     def enabled():return not scale.instate(['disabled'])
     def assign(number):
@@ -25,9 +27,53 @@ def enable_slider_editing(scale, title=None, value=None, default=None, step=1):
         scale.bind(sequence,lambda e,d=direction:key(e,d))
     scale.configure(takefocus=True)
     scale.bind('<ButtonPress-1>',lambda e:scale.focus_set(),add=True)
+    fine_drag={'start':None}
+    def fine_start(event):
+        if not enabled():return 'break'
+        scale.focus_set()
+        fine_drag['start']=(event.x_root,float(scale.get()))
+        return 'break'
+    def fine_move(event):
+        start=fine_drag['start']
+        if start is None:return
+        lower,upper=sorted((float(scale.cget('from')),float(scale.cget('to'))))
+        usable=max(1,scale.winfo_width()-14)
+        assign(start[1]+(event.x_root-start[0])*(upper-lower)/usable*.1)
+        return 'break'
+    def fine_end(_event):
+        if fine_drag['start'] is None:return
+        fine_drag['start']=None
+        return 'break'
+    scale.bind('<Alt-ButtonPress-1>',fine_start)
+    scale.bind('<B1-Motion>',fine_move,add=True)
+    scale.bind('<ButtonRelease-1>',fine_end,add=True)
     if title is not None:
-        title.configure(cursor='hand2')
-        title.bind('<Button-1>',lambda e:assign(float(default() if callable(default) else default)))
+        title.configure(cursor='sb_h_double_arrow')
+        scrub={'start':None,'moved':False}
+        def scrub_start(event):
+            if not enabled():return 'break'
+            scrub['start']=(event.x_root,float(scale.get()))
+            scrub['moved']=False
+            return 'break'
+        def scrub_move(event):
+            start=scrub['start']
+            if start is None:return
+            dx=event.x_root-start[0]
+            if abs(dx)>=4:scrub['moved']=True
+            if scrub['moved']:
+                lower,upper=sorted((float(scale.cget('from')),float(scale.cget('to'))))
+                gain=.1 if event.state & 0x8 else 10 if event.state & 1 else 1
+                assign(start[1]+dx*(upper-lower)/max(1,scale.winfo_width()-14)*gain)
+            return 'break'
+        def scrub_end(_event):
+            if scrub['start'] is None:return
+            if not scrub['moved']:
+                assign(float(default() if callable(default) else default))
+            scrub['start']=None
+            return 'break'
+        title.bind('<ButtonPress-1>',scrub_start)
+        title.bind('<B1-Motion>',scrub_move)
+        title.bind('<ButtonRelease-1>',scrub_end)
     if value is not None:
         value.configure(cursor='xterm')
         def edit(event=None):
@@ -55,7 +101,7 @@ def enable_slider_editing(scale, title=None, value=None, default=None, step=1):
             entry.bind('<FocusOut>',finish)
         value.bind('<Button-1>',edit)
     from action_icons import ActionHint
-    for widget,hint_text in ((scale,'方向键微调；Shift + 方向键加快'),(title,'单击恢复默认值'),(value,'单击输入数值；Enter 确认，Esc 取消')):
+    for widget,hint_text in ((scale,'Alt/Option + 拖动精调；方向键微调，Shift + 方向键加快'),(title,'左右拖动调值；Alt/Option 精调；单击恢复默认值'),(value,'单击输入数值；Enter 确认，Esc 取消')):
         if widget is not None:
             hint=ActionHint(widget,hint_text)
             widget.bind('<Enter>',lambda event,h=hint:h.delay(),add=True)
@@ -149,6 +195,8 @@ def stack_controls(frame, width=320):
             continue
         if isinstance(child, (ttk.Frame, ttk.LabelFrame)):
             stack_controls(child, width-16)
+        if isinstance(child, ttk.Scale):
+            enable_slider_editing(child)
         if isinstance(child, ttk.Label):
             child.configure(wraplength=max(180, width-24), width=0, anchor='w')
         child.pack(fill='x', pady=3, anchor='w')

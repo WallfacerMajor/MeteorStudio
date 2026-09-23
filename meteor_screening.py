@@ -982,10 +982,13 @@ class MeteorScreeningWindow(tk.Toplevel):
         sensitivity_row = ttk.Frame(settings)
         sensitivity_row.grid(row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=(7, 0))
         ttk.Label(sensitivity_row, text="候选更少").pack(side="left")
-        ttk.Scale(
+        sensitivity_scale = ttk.Scale(
             sensitivity_row, from_=5, to=95, variable=self.sensitivity, orient="horizontal",
             command=self._sensitivity_changed,
-        ).pack(side="left", fill="x", expand=True, padx=8)
+        )
+        sensitivity_scale.pack(side="left", fill="x", expand=True, padx=8)
+        from workspace_layout import enable_slider_editing
+        enable_slider_editing(sensitivity_scale)
         ttk.Label(sensitivity_row, text="候选更多").pack(side="left")
         ttk.Label(sensitivity_row, textvariable=self.sensitivity_hint, width=22).pack(side="left", padx=(10, 0))
         ttk.Label(sensitivity_row, text="分析模式").pack(side="left", padx=(12, 4))

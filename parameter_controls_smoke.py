@@ -72,6 +72,24 @@ def run():
             assert stroke.brightness_override==143
             assert any(shown and elapsed<.1 for elapsed,shown,_,_ in fast_events),fast_events
             click(label);settle();assert stroke.brightness_override==100
+            thumb_x,thumb_y=map(int,scale.coords())
+            fine_start=stroke.brightness_override
+            scale.event_generate('<Alt-ButtonPress-1>',x=thumb_x,y=thumb_y,
+                                 rootx=scale.winfo_rootx()+thumb_x,state=0x8)
+            scale.event_generate('<B1-Motion>',x=thumb_x+20,y=thumb_y,
+                                 rootx=scale.winfo_rootx()+thumb_x+20,state=0x108)
+            scale.event_generate('<ButtonRelease-1>',x=thumb_x+20,y=thumb_y,
+                                 rootx=scale.winfo_rootx()+thumb_x+20,state=0x8)
+            settle()
+            assert 0<stroke.brightness_override-fine_start<20,stroke.brightness_override
+            label.event_generate('<ButtonPress-1>',x=5,y=label.winfo_height()//2,
+                                 rootx=label.winfo_rootx()+5)
+            label.event_generate('<B1-Motion>',x=30,y=label.winfo_height()//2,
+                                 rootx=label.winfo_rootx()+30,state=0x100)
+            label.event_generate('<ButtonRelease-1>',x=30,y=label.winfo_height()//2,
+                                 rootx=label.winfo_rootx()+30)
+            settle();assert stroke.brightness_override>fine_start
+            click(label);settle();assert stroke.brightness_override==100
             original_recompose=MeteorComposer._incremental_recomposed_object_image
             original_commit=app._commit_incremental_global_preview
             drag_commits=[]
@@ -116,6 +134,11 @@ def run():
             black_entry=next(w for w in app.selected_object_controls if isinstance(w,ttk.Entry) and str(w.cget('textvariable'))==str(app.selected_black_point_text))
             click(black_entry);black_entry.delete(0,'end');black_entry.insert(0,'8.50');black_entry.event_generate('<Return>')
             settle();assert stroke.black_point_override==8.5
+            black_scale=next(w for w in app.selected_object_controls if isinstance(w,ttk.Scale) and str(w.cget('variable'))==str(app.selected_black_point))
+            black_scale.focus_force();black_scale.event_generate('<Right>');settle()
+            assert stroke.black_point_override==8.6,stroke.black_point_override
+            black_scale.event_generate('<Left>');settle()
+            assert stroke.black_point_override==8.5,stroke.black_point_override
             expected,_=compose_meteor_objects(src,base,[stroke],*app._object_composite_settings(key))
             without_black,_=compose_meteor_objects(src,base,[replace(stroke,black_point_override=0.0)],*app._object_composite_settings(key))
             assert np.count_nonzero(expected!=without_black)>100
