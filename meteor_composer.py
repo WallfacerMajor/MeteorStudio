@@ -117,6 +117,7 @@ class Stroke:
     source_mode: str = "aligned"
     star_removal: float = 0.0
     mask_choke: float = 0.0
+    black_point_override: float | None = None
 
 
 # New meteors receive modest off-axis star cleanup. Keep Stroke's neutral
@@ -1856,8 +1857,7 @@ def compose_meteor_objects(
             scaled_positive, alpha, stroke, object_cleanup
         )
         scaled_positive *= signal_gate[..., None]
-        if auto_optimize:
-            # Full-resolution export reveals one-level residuals hidden by the
+        if auto_optimize or stroke.black_point_override is not None:
             # Fit-to-window display can hide one-level residuals. Estimate a per-object black point from
             # the corrected outer sky, then subtract it from luminance while
             # preserving meteor colour and strong core/tail structure.
@@ -1870,7 +1870,9 @@ def compose_meteor_objects(
             ring = (alpha < 0.04) & (validity > 0.98)
             noise = residual_luma[ring]
             floor = 0.75 if clip_max <= 255.0 else 192.0
-            if (
+            if stroke.black_point_override is not None:
+                black_point = float(np.clip(stroke.black_point_override, 0.0, 20.0)) * clip_max / 255.0
+            elif (
                 stroke.auto_blend_enabled and stroke.auto_black_point is not None
             ):
                 black_point = float(stroke.auto_black_point) * clip_max / 255.0
@@ -2098,6 +2100,8 @@ class MeteorComposer(tk.Tk):
         self.selected_blend = tk.StringVar(value="线性减淡（添加）")
         self.selected_star_removal = tk.IntVar(value=0)
         self.selected_mask_choke = tk.IntVar(value=0)
+        self.selected_black_point = tk.DoubleVar(value=0.0)
+        self.selected_black_point_text = tk.StringVar(value="0.00")
         self.selected_feather = tk.IntVar(value=10)
         self.selected_source_mode = tk.StringVar(value="对齐图")
         self.loading_selected_adjustments = False
@@ -2257,6 +2261,9 @@ class MeteorComposer(tk.Tk):
         self.object_drag_last_render = 0.0
         self.object_handle_centers: dict[str, tuple[float, float]] = {}
         self.object_overlay_items: list[int] = []
+        self.mask_choke_preview_item: int | None = None
+        self.mask_choke_preview_photo: ImageTk.PhotoImage | None = None
+        self.mask_choke_preview_after_id: str | None = None
         self.hover_candidate_index: int | None = None
         self.hover_candidate_items: list[int] = []
         self.work_queue: queue.Queue = queue.Queue()
@@ -2597,6 +2604,19 @@ class MeteorComposer(tk.Tk):
         selected_scale(8, "饱和度%", self.selected_saturation, 0, 200)
         selected_scale(12, "蒙版内去星%", self.selected_star_removal, 0, 100)
         selected_scale(15, "蒙版收缩%", self.selected_mask_choke, 0, 80)
+        ttk.Label(selected_tools, text="黑场").grid(row=3, column=2, sticky="e")
+        black_scale = ttk.Scale(
+            selected_tools, from_=0, to=20, variable=self.selected_black_point,
+            orient="horizontal", state="disabled", length=80,
+            command=self._selected_black_point_scale_changed,
+        )
+        black_scale.grid(row=3, column=3, sticky="ew", padx=4)
+        black_entry = ttk.Entry(selected_tools, textvariable=self.selected_black_point_text,
+                                width=6, state="disabled")
+        black_entry.grid(row=3, column=4, sticky="w")
+        black_entry.bind("<Return>", self._commit_selected_black_point)
+        black_entry.bind("<FocusOut>", self._commit_selected_black_point)
+        self.selected_object_controls.extend((black_scale, black_entry))
         preserve = ttk.Checkbutton(
             selected_tools, text="保持亮部", variable=self.selected_preserve,
             state="disabled", command=lambda: self._selected_adjustment_changed(self.selected_preserve),
@@ -3775,6 +3795,7 @@ F1：显示本快捷键表""")
         stroke.auto_blend_enabled = True
         stroke.brightness_override = None
         stroke.background_cleanup_override = None
+        stroke.black_point_override = None
         if self.selected_object:
             self._sync_matching_candidate(self.selected_object[0], stroke)
             key, index = self.selected_object
@@ -3799,6 +3820,7 @@ F1：显示本快捷键表""")
             return
         before = replace(stroke, points=stroke.points.copy())
         stroke.auto_blend_enabled = False
+        stroke.black_point_override = None
         if self.selected_object:
             self._sync_matching_candidate(self.selected_object[0], stroke)
             key, index = self.selected_object
@@ -4474,6 +4496,7 @@ F1：显示本快捷键表""")
                 item.auto_cleanup, item.auto_brightness,
                 (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale)))),
                 source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
+                black_point_override=item.black_point_override,
             ))
         live_stroke = self.live_erase_stroke
         if live_stroke is not None:
@@ -4794,6 +4817,7 @@ F1：显示本快捷键表""")
                 item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
                 item.auto_cleanup, item.auto_brightness, item.auto_feather,
                 source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
+                black_point_override=item.black_point_override,
             ) for item in values]
             for key, values in self.strokes.items()
             if key in self.pairs and values
@@ -4881,6 +4905,7 @@ F1：显示本快捷键表""")
                 item.auto_cleanup, item.auto_brightness,
                 (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale_to_preview)))),
                 source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
+                black_point_override=item.black_point_override,
             ) for item in strokes]
             adjustment = {**adjustment_defaults, **adjustments.get(str(source_path), {})}
             result, mask = compose_meteor_sources(
@@ -4941,6 +4966,7 @@ F1：显示本快捷键表""")
             item.auto_cleanup, item.auto_brightness,
             (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale_to_preview)))),
             source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
+            black_point_override=item.black_point_override,
         ) for item in self.strokes.get(str(self.current_path), [])]
         preview_mask_strokes = scaled_strokes
         live_stroke = self.live_erase_stroke
@@ -5825,6 +5851,7 @@ F1：显示本快捷键表""")
                 stroke.brightness_override, stroke.background_cleanup_override,
                 stroke.saturation_override, stroke.preserve_brightness_override,
                 stroke.match_exposure_override, stroke.blend_mode_override,
+                stroke.black_point_override,
             )) or stroke.star_removal > 0 or stroke.mask_choke > 0
             ordinal = 1 + sum(
                 1 for item in self.strokes.get(key, [])[:index]
@@ -5885,6 +5912,15 @@ F1：显示本快捷键表""")
             self.selected_feather.set(int(stroke.feather))
             self.selected_star_removal.set(round(stroke.star_removal))
             self.selected_mask_choke.set(round(stroke.mask_choke))
+            automatic_black = (
+                float(stroke.auto_black_point)
+                if self.adjustment_defaults.get("auto_optimize", True)
+                and stroke.auto_blend_enabled and stroke.auto_black_point is not None
+                else 0.0
+            )
+            black = automatic_black if stroke.black_point_override is None else stroke.black_point_override
+            self.selected_black_point.set(float(np.clip(black, 0.0, 20.0)))
+            self.selected_black_point_text.set(f"{self.selected_black_point.get():.2f}")
             self._set_selected_controls_state(True, independent)
         finally:
             self.loading_selected_adjustments = False
@@ -5953,6 +5989,7 @@ F1：显示本快捷键表""")
             stroke.blend_mode_override = None
             stroke.star_removal = 0.0
             stroke.mask_choke = 0.0
+            stroke.black_point_override = None
         key, index = self.selected_object
         self._sync_matching_candidate(key, stroke)
         after = replace(stroke, points=stroke.points.copy())
@@ -5977,6 +6014,22 @@ F1：显示本快捷键表""")
             if self.selected_override_enabled.get() else "所选流星已恢复跟随当前图片"
         )
 
+    def _selected_black_point_scale_changed(self, value: str) -> None:
+        self.selected_black_point_text.set(f"{float(value):.2f}")
+        self._selected_adjustment_changed(self.selected_black_point)
+
+    def _commit_selected_black_point(self, _event=None) -> None:
+        if self.loading_selected_adjustments or not self.selected_override_enabled.get():
+            return
+        try:
+            value = float(self.selected_black_point_text.get())
+        except ValueError:
+            value = self.selected_black_point.get()
+        value = round(float(np.clip(value, 0.0, 20.0)), 2)
+        self.selected_black_point_text.set(f"{value:.2f}")
+        self.selected_black_point.set(value)
+        self._selected_adjustment_changed(self.selected_black_point)
+
     def _selected_adjustment_changed(self, edited: tk.Variable) -> None:
         if self.loading_selected_adjustments or not self.selected_override_enabled.get():
             return
@@ -5993,6 +6046,7 @@ F1：显示本快捷键表""")
             (self.selected_feather, "feather", lambda value: int(round(value))),
             (self.selected_star_removal, "star_removal", float),
             (self.selected_mask_choke, "mask_choke", float),
+            (self.selected_black_point, "black_point_override", lambda value: round(float(value), 2)),
         )
         matching = next(((field, convert) for variable, field, convert in fields if edited is variable), None)
         if matching is None:
@@ -6007,6 +6061,10 @@ F1：显示本快捷键表""")
         self._sync_matching_candidate(key, stroke)
         after = replace(stroke, points=stroke.points.copy())
         self._record_or_coalesce_adjustment(key, index, before, after)
+        if edited in (self.selected_mask_choke, self.selected_star_removal):
+            self._show_mask_choke_preview(stroke)
+            if edited is self.selected_star_removal and stroke.mask_choke >= 50:
+                self.status.set(f"蒙版已收缩 {stroke.mask_choke:.0f}%；去星仅作用于淡蓝色范围内")
         from incremental_parameters import schedule
         if schedule(self, before):
             self._schedule_autosave()
@@ -6022,16 +6080,77 @@ F1：显示本快捷键表""")
             self._render_preview()
         self._schedule_autosave()
 
+    def _clear_mask_choke_preview(self) -> None:
+        if self.mask_choke_preview_after_id is not None:
+            self.after_cancel(self.mask_choke_preview_after_id)
+            self.mask_choke_preview_after_id = None
+        if self.mask_choke_preview_item is not None:
+            self.canvas.delete(self.mask_choke_preview_item)
+            self.mask_choke_preview_item = None
+        self.mask_choke_preview_photo = None
+
+    def _show_mask_choke_preview(self, stroke: Stroke) -> None:
+        """Temporarily overlay the effective mask on the current viewport."""
+        self._clear_mask_choke_preview()
+        if (
+            self.selected_object is None or self.preview_base is None
+            or self.preview_rgb is None or self.view_mode.get() not in {"blend", "labeled"}
+        ):
+            return
+        key, _ = self.selected_object
+        prepared = auto_optimized_stroke(
+            self._preview_clone(stroke, self._object_canvas_width(key)),
+            bool(self.adjustment_defaults.get("auto_optimize", True)),
+        )
+        transformed = transformed_object_crop(
+            self.preview_base[:, :, 0], replace(prepared, star_removal=0.0), fast=True,
+        )
+        if transformed is None:
+            return
+        _, alpha, _, (x0, y0, x1, y1) = transformed
+        if alpha is None:
+            return
+        canvas_w, canvas_h = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
+        origin_x, origin_y = self._canvas_view_origin()
+        crop_x0, crop_y0 = max(0, int(np.floor(origin_x))), max(0, int(np.floor(origin_y)))
+        vx0 = max(x0, crop_x0)
+        vy0 = max(y0, crop_y0)
+        vx1 = min(x1, int(np.ceil(origin_x + canvas_w / self.canvas_zoom)))
+        vy1 = min(y1, int(np.ceil(origin_y + canvas_h / self.canvas_zoom)))
+        if vx1 <= vx0 or vy1 <= vy0:
+            return
+        dx0 = int(round((vx0 - crop_x0) * self.canvas_zoom))
+        dy0 = int(round((vy0 - crop_y0) * self.canvas_zoom))
+        dx1 = int(round((vx1 - crop_x0) * self.canvas_zoom))
+        dy1 = int(round((vy1 - crop_y0) * self.canvas_zoom))
+        if dx1 <= dx0 or dy1 <= dy0:
+            return
+        local_alpha = alpha[vy0 - y0:vy1 - y0, vx0 - x0:vx1 - x0]
+        coverage = np.clip(cv2.resize(local_alpha, (dx1 - dx0, dy1 - dy0), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+        boundary = cv2.morphologyEx((coverage > 0.12).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        rgba = np.empty((*coverage.shape, 4), dtype=np.uint8)
+        rgba[:, :, :3] = (72, 184, 255)
+        rgba[:, :, 3] = np.maximum((coverage * 32).astype(np.uint8), boundary * 90)
+        self.mask_choke_preview_photo = ImageTk.PhotoImage(Image.fromarray(rgba, "RGBA"), master=self.canvas)
+        self.mask_choke_preview_item = self.canvas.create_image(
+            dx0, dy0, anchor="nw", image=self.mask_choke_preview_photo, tags=("mask_choke_preview",)
+        )
+        if self.object_overlay_items:
+            self.canvas.tag_lower(self.mask_choke_preview_item, self.object_overlay_items[0])
+        self.mask_choke_preview_after_id = self.after(850, self._clear_mask_choke_preview)
+
     def _draw_selected_object_overlay(self) -> None:
         for item in self.object_overlay_items:
             self.canvas.delete(item)
         self.object_overlay_items = []
         self.object_handle_centers = {}
         if self.view_mode.get() not in {"blend", "labeled"} or self.selected_object is None:
+            self._clear_mask_choke_preview()
             self._load_selected_object_adjustments()
             return
         stroke = self._selected_stroke()
         if stroke is None:
+            self._clear_mask_choke_preview()
             self._load_selected_object_adjustments()
             return
         geometry = self._object_canvas_geometry(self.selected_object)
@@ -6159,6 +6278,7 @@ F1：显示本快捷键表""")
             stroke.auto_cleanup, stroke.auto_brightness,
             (None if stroke.auto_feather is None else max(1, int(round(stroke.auto_feather * scale)))),
             source_mode=stroke.source_mode, star_removal=stroke.star_removal, mask_choke=stroke.mask_choke,
+            black_point_override=stroke.black_point_override,
         )
 
     def _object_composite_settings(self, key: str) -> tuple:
@@ -6913,6 +7033,7 @@ F1：显示本快捷键表""")
         candidate.auto_blend_enabled = stroke.auto_blend_enabled
         candidate.auto_strength = stroke.auto_strength
         candidate.auto_black_point = stroke.auto_black_point
+        candidate.black_point_override = stroke.black_point_override
         candidate.auto_cleanup = stroke.auto_cleanup
         candidate.auto_brightness = stroke.auto_brightness
         candidate.auto_feather = stroke.auto_feather
@@ -7222,6 +7343,7 @@ F1：显示本快捷键表""")
 
     def _clear_object_selection(self) -> None:
         self._clear_live_object_drag()
+        self._clear_mask_choke_preview()
         self.selected_object = None
         self.object_drag_mode = None
         self.object_drag_start = None
@@ -8486,6 +8608,10 @@ F1：显示本快捷键表""")
                         None if item.get("auto_black_point") is None
                         else float(item["auto_black_point"])
                     ),
+                    black_point_override=(
+                        None if item.get("black_point_override") is None
+                        else float(item["black_point_override"])
+                    ),
                     auto_cleanup=(
                         None if item.get("auto_cleanup") is None else float(item["auto_cleanup"])
                     ),
@@ -8652,6 +8778,7 @@ F1：显示本快捷键表""")
                 item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
                 item.auto_cleanup, item.auto_brightness, item.auto_feather,
                 source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
+                black_point_override=item.black_point_override,
             ) for item in value]
             for key, value in self.strokes.items()
             if key in self.pairs and value
@@ -9242,6 +9369,7 @@ F1：显示本快捷键表""")
                         # manual overrides otherwise silently hide both values.
                         stroke.background_cleanup_override = None
                         stroke.brightness_override = None
+                        stroke.black_point_override = None
                         self._sync_matching_candidate(key, stroke)
                         after = replace(stroke, points=stroke.points.copy())
                         if before != after:

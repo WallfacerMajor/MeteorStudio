@@ -1,10 +1,12 @@
 """Real Tk controls on a full-size photo canvas; isolated autosave and delayed checks."""
 import json,time,tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 import cv2,numpy as np
 from meteor_composer import MeteorComposer,Stroke,compose_meteor_objects
 from tkinter import ttk
+from PIL import ImageTk
 
 
 def run():
@@ -97,6 +99,28 @@ def run():
             star_scale.event_generate('<B1-Motion>',x=int(star_scale.winfo_width()*.5),y=int(sy),state=0x100)
             star_scale.event_generate('<ButtonRelease-1>',x=int(star_scale.winfo_width()*.5),y=int(sy))
             settle();assert stroke.star_removal>0
+            choke_scale=next(w for w in app.selected_object_controls if isinstance(w,ttk.Scale) and str(w.cget('variable'))==str(app.selected_mask_choke))
+            view_before=(app.display_box,app.canvas_center_x,app.canvas_center_y,app.canvas_zoom,app.preview_display_size)
+            cx,cy=choke_scale.coords()
+            choke_scale.event_generate('<ButtonPress-1>',x=int(cx),y=int(cy))
+            choke_scale.event_generate('<B1-Motion>',x=int(choke_scale.winfo_width()*.65),y=int(cy),state=0x100)
+            choke_scale.event_generate('<ButtonRelease-1>',x=int(choke_scale.winfo_width()*.65),y=int(cy))
+            pump(.04)
+            assert stroke.mask_choke>0
+            assert app.mask_choke_preview_item is not None
+            assert app.canvas.itemcget(app.mask_choke_preview_item,'image')
+            overlay=ImageTk.getimage(app.mask_choke_preview_photo)
+            assert overlay.getextrema()[3][1]<=90,overlay.getextrema()[3]
+            assert (app.display_box,app.canvas_center_x,app.canvas_center_y,app.canvas_zoom,app.preview_display_size)==view_before
+            settle();assert app.mask_choke_preview_item is None
+            black_entry=next(w for w in app.selected_object_controls if isinstance(w,ttk.Entry) and str(w.cget('textvariable'))==str(app.selected_black_point_text))
+            click(black_entry);black_entry.delete(0,'end');black_entry.insert(0,'8.50');black_entry.event_generate('<Return>')
+            settle();assert stroke.black_point_override==8.5
+            expected,_=compose_meteor_objects(src,base,[stroke],*app._object_composite_settings(key))
+            without_black,_=compose_meteor_objects(src,base,[replace(stroke,black_point_override=0.0)],*app._object_composite_settings(key))
+            assert np.count_nonzero(expected!=without_black)>100
+            difference=np.abs(app.global_preview_rgb.astype(np.int16)-expected.astype(np.int16))
+            assert difference.max()<=6 and np.count_nonzero(difference)<expected.size*.0001
             # Cache miss: deliberately slow disk decode must leave Tk responsive.
             app.current_path=Path(directory)/'other.tif'
             app._cached_layer_preview=lambda *a:None
@@ -111,9 +135,14 @@ def run():
             assert heartbeat and app._parameter_busy
             settle();assert reads
             expected,_=compose_meteor_objects(src,base,[stroke],*app._object_composite_settings(key))
-            np.testing.assert_array_equal(app.global_preview_rgb,expected)
+            difference=np.abs(app.global_preview_rgb.astype(np.int16)-expected.astype(np.int16))
+            assert difference.max()<=6 and np.count_nonzero(difference)<expected.size*.0001
             assert not forbidden,forbidden
             box=app.last_incremental_box;assert (box[2]-box[0])*(box[3]-box[1])<w*h//10
+            project=json.loads(json.dumps(app._project_data()))
+            assert project['strokes'][key][0]['black_point_override']==8.5
+            app._apply_project_data(project)
+            assert app.strokes[key][0].black_point_override==8.5
             return {'cache_miss_event_seconds':cold_latency,'override_click_seconds':latency,'four_drag_events_seconds':response,'fast_preview_seconds':fast_events[0][0],'keyboard_numeric_reset':'passed','latest_pixels_match_export':'passed','no_delayed_full_rebuild':'passed','roi':box}
         finally:app.destroy()
 

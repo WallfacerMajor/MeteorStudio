@@ -833,6 +833,24 @@ class MeteorBrightnessTests(unittest.TestCase):
         self.assertGreater(strong["black_point"], 0)
         self.assertGreater(strong["snr"], 3)
 
+    def test_manual_black_point_changes_16_bit_composite_without_auto_optimization(self):
+        from dataclasses import replace
+        base = np.full((96, 180, 3), 5000, dtype=np.uint16)
+        source = np.clip(base.astype(np.int32) + 900, 0, 65535).astype(np.uint16)
+        cv2.line(source, (25, 51), (150, 43), (40000, 43000, 47000), 5, cv2.LINE_AA)
+        stroke = Stroke([(25 / 179, 51 / 95), (150 / 179, 43 / 95)], 22, 5)
+        low, _ = compose_meteor_objects(
+            source, base, [replace(stroke, black_point_override=0.0)],
+            False, False, 0, 0, "滤色", True, 100, 0, False,
+        )
+        high, _ = compose_meteor_objects(
+            source, base, [replace(stroke, black_point_override=8.0)],
+            False, False, 0, 0, "滤色", True, 100, 0, False,
+        )
+        self.assertEqual(low.dtype, np.uint16)
+        self.assertGreater(np.count_nonzero(low != high), 100)
+        self.assertGreater(np.sum(low.astype(np.int64)), np.sum(high.astype(np.int64)))
+
     def test_automatic_object_blend_reduces_hard_edge_residual(self):
         base = np.full((110, 200, 3), (32, 38, 48), dtype=np.uint8)
         source = base.copy()
