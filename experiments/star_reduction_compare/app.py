@@ -58,8 +58,6 @@ class App(tk.Tk):
         if self.toolbox_mode:
             self.home_button=self.button(top,'←','返回工具箱',self.close);self.home_button.pack(side='left',padx=(0,8))
         self.open_button=self.button(top,'＋','打开照片',self.open_image);self.open_button.pack(side='left')
-        self.pair_button=self.button(top,'✦','导入 Siril 星点蒙版和无星图',self.open_pair)
-        self.pair_button.pack(side='left',padx=(5,0))
         self.export_button=self.button(top,'↓','导出当前强度 · 16 位 TIFF',self.export);self.export_button.pack(side='left',padx=5)
         self.export_button.configure(state='disabled')
         self.fit_button=self.button(top,'□','适合窗口',self.fit);self.fit_button.pack(side='left',padx=5)
@@ -85,7 +83,11 @@ class App(tk.Tk):
         self.result_label=ttk.Label(right,text='',wraplength=220);self.result_label.pack(fill='x',pady=20)
         self.canvas=tk.Canvas(body,bg='#171717',highlightthickness=0)
         self.canvas.pack(fill='both',expand=True)
-        self.empty_button=ttk.Button(self.canvas,text='打开一张照片',command=self.open_image)
+        self.empty_actions=tk.Frame(self.canvas,bg='#171717')
+        self.empty_button=ttk.Button(self.empty_actions,text='打开一张照片',command=self.open_image)
+        self.empty_button.pack(side='left',padx=6)
+        self.empty_pair_button=ttk.Button(self.empty_actions,text='导入星点图与无星图',command=self.open_pair)
+        self.empty_pair_button.pack(side='left',padx=6)
         self.canvas.bind('<Configure>',lambda e:self.draw())
         self.canvas.bind('<MouseWheel>',self.wheel)
         self.canvas.bind('<Button-4>',lambda e:self.wheel(e,1.2))
@@ -180,7 +182,7 @@ class App(tk.Tk):
         path=filedialog.askopenfilename(parent=self,title='打开缩星照片',filetypes=[('照片','*.tif *.tiff *.png *.jpg *.jpeg')])
         if not path:return
         self.running=True
-        for button in (self.open_button,self.pair_button,self.empty_button,self.run_button):button.configure(state='disabled')
+        for button in (self.open_button,self.empty_button,self.empty_pair_button,self.run_button):button.configure(state='disabled')
         self.status.set('正在读取照片…')
         def load():
             try:self.events.put(('loaded',Path(path),self.display_image(path)))
@@ -204,7 +206,7 @@ class App(tk.Tk):
         session=Path(workspace.name)
         siril,config=self.siril.get(),self.config.get()
         self.running=True
-        for button in (self.open_button,self.pair_button,self.empty_button,self.run_button,self.export_button):
+        for button in (self.open_button,self.empty_button,self.empty_pair_button,self.run_button,self.export_button):
             button.configure(state='disabled')
         self.status.set('正在读取星点图与无星图…')
         def load():
@@ -231,7 +233,7 @@ class App(tk.Tk):
             workspace=tempfile.TemporaryDirectory(prefix='meteor-star-')
             self.workspaces.append(workspace);self.session=Path(workspace.name)
         self.running=True;self.run_button.configure(state='disabled');self.open_button.configure(state='disabled')
-        self.pair_button.configure(state='disabled')
+        self.empty_pair_button.configure(state='disabled')
         source,session,siril,config=self.source,self.session,self.siril.get(),self.config.get()
         amount=self.amount.get()/100;mode=self.mode.get()
         generation=self.live_generation
@@ -266,7 +268,7 @@ class App(tk.Tk):
         starless_source=self.starless_source
         amount=self.amount.get()/100;mode=self.mode.get();pair=self.live_pair
         self.running=True
-        for button in (self.run_button,self.open_button,self.pair_button,self.export_button):button.configure(state='disabled')
+        for button in (self.run_button,self.open_button,self.empty_pair_button,self.export_button):button.configure(state='disabled')
         self.status.set('正在导出 16 位 TIFF…')
         def work():
             try:
@@ -319,7 +321,7 @@ class App(tk.Tk):
                     self.live_generation+=1;self.live_pair=(event[4],event[5])
                     self.live_key=None;self.live_tiles={}
                     self.filename.configure(text=f'{self.source.name} + {self.starless_source.name}')
-                    for button in (self.open_button,self.pair_button,self.empty_button):
+                    for button in (self.open_button,self.empty_button,self.empty_pair_button):
                         button.configure(state='normal')
                     self.run_button.configure(state='disabled')
                     self.export_button.configure(state='normal')
@@ -327,15 +329,15 @@ class App(tk.Tk):
                     self.status.set('星点图与无星图已载入')
                 elif event[0]=='pair_error':
                     self.running=False
-                    for button in (self.open_button,self.pair_button,self.empty_button):
+                    for button in (self.open_button,self.empty_button,self.empty_pair_button):
                         button.configure(state='normal')
-                    self.run_button.configure(state='disabled' if self.starless_source else 'normal')
+                    self.run_button.configure(state='disabled' if self.starless_source or not self.images else 'normal')
                     self.export_button.configure(state='normal' if self.live_pair is not None else 'disabled')
                     self.error_details=event[2]
                     self.status.set('导入失败：'+event[1]);self.show_log()
                 elif event[0] in ('loaded','load_error'):
                     self.running=False
-                    for button in (self.open_button,self.pair_button,self.empty_button,self.run_button):button.configure(state='normal')
+                    for button in (self.open_button,self.empty_button,self.empty_pair_button,self.run_button):button.configure(state='normal')
                     if event[0]=='loaded':
                         self.source=event[1]
                         self.starless_source=None
@@ -356,7 +358,7 @@ class App(tk.Tk):
                 elif event[0] in ('ready','done','error'):
                     self.running=False
                     self.run_button.configure(state='disabled' if self.starless_source else 'normal')
-                    self.open_button.configure(state='normal');self.pair_button.configure(state='normal')
+                    self.open_button.configure(state='normal');self.empty_pair_button.configure(state='normal')
                     self.export_button.configure(state='normal' if self.live_pair is not None else 'disabled')
                     if event[0]=='ready':
                         self.status.set('预览已就绪');self.amount_changed()
@@ -444,7 +446,7 @@ class App(tk.Tk):
     def draw(self):
         self.canvas.delete('all');self.handles=[]
         if not self.images:
-            self.canvas.create_window(self.canvas.winfo_width()/2,self.canvas.winfo_height()/2,window=self.empty_button)
+            self.canvas.create_window(self.canvas.winfo_width()/2,self.canvas.winfo_height()/2,window=self.empty_actions)
             return
         names=self.names();pw=max(1,self.canvas.winfo_width()//len(names));ph=max(1,self.canvas.winfo_height()-30)
         cx,cy=self.center

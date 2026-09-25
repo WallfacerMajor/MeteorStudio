@@ -41,17 +41,28 @@ def run(app):
         height,width=112,160
         yy,xx=np.mgrid[:height,:width]
         background=np.full((height,width,3),.16,np.float32)
+        background[:7]=.27
+        background[-9:]=.08
         original=background.copy()
         radius=(xx-75)**2+(yy-53)**2
         original+=np.exp(-radius/72)[...,None]*np.array([.54,.59,.63],np.float32)
         original[10:15,10:30]-=.015
         stars_path,starless_path=root/'stars.fit',root/'starless.fit'
-        fits.writeto(stars_path,(original-background).transpose(2,0,1))
-        fits.writeto(starless_path,background.transpose(2,0,1))
+        fits.writeto(stars_path,np.flipud(original-background).transpose(2,0,1))
+        fits.writeto(starless_path,np.flipud(background).transpose(2,0,1))
         original_hashes=(hashlib.sha256(stars_path.read_bytes()).hexdigest(),
                          hashlib.sha256(starless_path.read_bytes()).hexdigest())
+        assert app.empty_button.winfo_ismapped() and app.empty_pair_button.winfo_ismapped()
+        assert app.empty_button.master is app.empty_pair_button.master
+        wrong=root/'wrong.fit'
+        fits.writeto(wrong,np.zeros((3,height-1,width),np.float32))
+        with patch('app.filedialog.askopenfilename',side_effect=[str(stars_path),str(wrong)]):
+            click(app.empty_pair_button)
+            wait_idle()
+        assert app.live_pair is None and not app.images
+        assert '尺寸' in app.status.get()
         with patch('app.filedialog.askopenfilename',side_effect=[str(stars_path),str(starless_path)]) as picker:
-            click(app.pair_button)
+            click(app.empty_pair_button)
             wait_idle()
             assert picker.call_count==2
         assert app.starless_source==starless_path and app.source==stars_path
@@ -88,14 +99,6 @@ def run(app):
                 wait_idle()
         assert (app.export_directory/'local-result.tif').is_file()
         assert not (app.export_directory/'siril-result.tif').exists()
-        wrong=root/'wrong.fit'
-        fits.writeto(wrong,np.zeros((3,height-1,width),np.float32))
-        old_pair=app.live_pair
-        with patch('app.filedialog.askopenfilename',side_effect=[str(stars_path),str(wrong)]):
-            click(app.pair_button)
-            wait_idle()
-        assert app.live_pair is old_pair and app.source==stars_path
-        assert '尺寸' in app.status.get()
         session=app.session
         app.load_session(session)
         deadline=time.monotonic()+8

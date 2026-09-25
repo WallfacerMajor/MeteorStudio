@@ -30,7 +30,8 @@ def read_rgb(path, *, clip=True):
             else:
                 raise ValueError('仅支持单色或 RGB FITS 图像')
             maximum = np.iinfo(pixels.dtype).max if pixels.dtype.kind in 'ui' else 1
-            normalized = pixels.astype(np.float32) / maximum
+            # FITS stores its first row at the bottom; Siril's TIFF export is top-down.
+            normalized = np.flipud(pixels.astype(np.float32) / maximum)
             return (np.clip(normalized, 0, 1) if clip else normalized), None
     if path.suffix.lower() in ('.tif', '.tiff'):
         with tifffile.TiffFile(path) as tf:
