@@ -21,7 +21,8 @@ def run(app):
             time.sleep(.01)
 
     def click(widget):
-        app.lift();app.focus_force();pump(.05)
+        window=widget.winfo_toplevel()
+        window.lift();window.focus_force();pump(.05)
         x,y=widget.winfo_width()//2,widget.winfo_height()//2
         assert widget.winfo_ismapped() and x>0 and y>0
         assert app.winfo_containing(widget.winfo_rootx()+x,widget.winfo_rooty()+y)==widget
@@ -54,18 +55,39 @@ def run(app):
                          hashlib.sha256(starless_path.read_bytes()).hexdigest())
         assert app.empty_button.winfo_ismapped() and app.empty_pair_button.winfo_ismapped()
         assert app.empty_button.master is app.empty_pair_button.master
+        assert app.empty_pair_button.cget('text')=='导入无星图和星点图'
         wrong=root/'wrong.fit'
         fits.writeto(wrong,np.zeros((3,height-1,width),np.float32))
-        with patch('app.filedialog.askopenfilename',side_effect=[str(stars_path),str(wrong)]):
-            click(app.empty_pair_button)
-            wait_idle()
+        click(app.empty_pair_button)
+        assert app.pair_dialog.title()=='导入无星图和星点图'
+        assert app.pair_import_button.instate(['disabled'])
+        with patch('app.filedialog.askopenfilename',side_effect=[str(wrong),str(stars_path)]) as picker:
+            click(app.pair_pick_buttons['starless'])
+            assert app.pair_paths['starless'].get()==str(wrong)
+            assert app.pair_import_button.instate(['disabled'])
+            click(app.pair_pick_buttons['stars'])
+            assert app.pair_import_button.instate(['!disabled'])
+            assert '无星图' in picker.call_args_list[0].kwargs['title']
+            assert '星点图' in picker.call_args_list[1].kwargs['title']
+        click(app.pair_import_button)
+        wait_idle()
         assert app.live_pair is None and not app.images
         assert '尺寸' in app.status.get()
-        with patch('app.filedialog.askopenfilename',side_effect=[str(stars_path),str(starless_path)]) as picker:
-            click(app.empty_pair_button)
-            wait_idle()
+        click(app.empty_pair_button)
+        with patch('app.filedialog.askopenfilename',side_effect=[str(starless_path),str(stars_path)]) as picker:
+            click(app.pair_pick_buttons['starless'])
+            click(app.pair_pick_buttons['stars'])
             assert picker.call_count==2
+        assert Path(app.pair_paths['starless'].get()).name=='starless.fit'
+        assert Path(app.pair_paths['stars'].get()).name=='stars.fit'
+        app.pair_paths['stars'].set(str(starless_path))
+        click(app.pair_import_button)
+        assert app.pair_error.get() and app.pair_dialog.winfo_exists() and not app.running
+        app.pair_paths['stars'].set(str(stars_path))
+        click(app.pair_import_button)
+        wait_idle()
         assert app.starless_source==starless_path and app.source==stars_path
+        assert app.filename.cget('text')==f'无星图 {starless_path.name} · 星点图 {stars_path.name}'
         assert app.live_pair is not None and app.export_button.instate(['!disabled'])
         assert app.run_button.instate(['disabled'])
         assert not (app.session/'separate.ssf').exists()

@@ -86,7 +86,7 @@ class App(tk.Tk):
         self.empty_actions=tk.Frame(self.canvas,bg='#171717')
         self.empty_button=ttk.Button(self.empty_actions,text='打开一张照片',command=self.open_image)
         self.empty_button.pack(side='left',padx=6)
-        self.empty_pair_button=ttk.Button(self.empty_actions,text='导入星点图与无星图',command=self.open_pair)
+        self.empty_pair_button=ttk.Button(self.empty_actions,text='导入无星图和星点图',command=self.open_pair)
         self.empty_pair_button.pack(side='left',padx=6)
         self.canvas.bind('<Configure>',lambda e:self.draw())
         self.canvas.bind('<MouseWheel>',self.wheel)
@@ -152,8 +152,12 @@ class App(tk.Tk):
         self.live_generation+=1;self.live_pair=None;self.live_tiles={};self.live_key=None
         self.session=directory
         meta=json.loads((directory/'input.json').read_text(encoding='utf-8'))
-        self.source=Path(meta['source']);self.filename.configure(text=self.source.name)
+        self.source=Path(meta['source'])
         self.starless_source=Path(meta['starless_source']) if meta.get('starless_source') else None
+        self.filename.configure(text=(
+            f'无星图 {self.starless_source.name} · 星点图 {self.source.name}'
+            if self.starless_source else self.source.name
+        ))
         self.run_button.configure(state='disabled' if self.starless_source else 'normal')
         self.images={}
         for label,name in (('原图','input.tif'),('本地方案','local-result.tif'),('Siril','siril-result.tif')):
@@ -193,14 +197,49 @@ class App(tk.Tk):
 
     def open_pair(self):
         if self.running:return
+        dialog=tk.Toplevel(self)
+        self.pair_dialog=dialog
+        dialog.title('导入无星图和星点图')
+        dialog.resizable(False,False)
+        dialog.transient(self)
+        panel=ttk.Frame(dialog,padding=18);panel.pack(fill='both',expand=True)
+        self.pair_paths={'starless':tk.StringVar(), 'stars':tk.StringVar()}
+        self.pair_pick_buttons={}
+        for key,label in (('starless','无星图'),('stars','星点图（Siril 蒙版）')):
+            row=ttk.Frame(panel);row.pack(fill='x',pady=5)
+            ttk.Label(row,text=label,width=19).pack(side='left')
+            ttk.Entry(row,textvariable=self.pair_paths[key],width=46,state='readonly').pack(side='left',padx=(0,8))
+            button=ttk.Button(row,text='选择…',command=lambda item=key:self.pick_pair_file(item))
+            button.pack(side='left');self.pair_pick_buttons[key]=button
+        self.pair_error=tk.StringVar(value='')
+        ttk.Label(panel,textvariable=self.pair_error,foreground='#df8a8a').pack(anchor='w',pady=(4,0))
+        actions=ttk.Frame(panel);actions.pack(anchor='e',pady=(8,0))
+        ttk.Button(actions,text='取消',command=dialog.destroy).pack(side='left',padx=(0,8))
+        self.pair_import_button=ttk.Button(actions,text='导入',command=self.import_pair,state='disabled')
+        self.pair_import_button.pack(side='left')
+        dialog.protocol('WM_DELETE_WINDOW',dialog.destroy)
+        dialog.update_idletasks()
+        dialog.grab_set()
+        dialog.focus_force()
+
+    def pick_pair_file(self,key):
         filters=[('星空图像','*.fit *.fits *.fts *.tif *.tiff *.png *.jpg *.jpeg')]
-        stars=filedialog.askopenfilename(parent=self,title='选择 Siril 星点蒙版',filetypes=filters)
-        if not stars:return
-        starless=filedialog.askopenfilename(parent=self,title='选择对应的无星图',filetypes=filters)
-        if not starless:return
+        label='无星图' if key=='starless' else '星点图（Siril 蒙版）'
+        path=filedialog.askopenfilename(parent=self.pair_dialog,title=f'选择{label}',filetypes=filters)
+        if path:self.pair_paths[key].set(path)
+        self.pair_error.set('')
+        self.pair_import_button.configure(state='normal' if all(value.get() for value in self.pair_paths.values()) else 'disabled')
+
+    def import_pair(self):
+        starless,stars=(self.pair_paths[key].get() for key in ('starless','stars'))
+        if not starless or not stars:return
         if Path(stars).resolve()==Path(starless).resolve():
-            self.status.set('星点图与无星图不能是同一个文件')
+            self.pair_error.set('请选择两张不同的图像')
             return
+        self.pair_dialog.destroy()
+        self.start_pair_load(starless,stars)
+
+    def start_pair_load(self,starless,stars):
         workspace=tempfile.TemporaryDirectory(prefix='meteor-star-pair-')
         self.workspaces.append(workspace)
         session=Path(workspace.name)
@@ -320,7 +359,7 @@ class App(tk.Tk):
                     self.images={'原图':event[6]};self.amounts={}
                     self.live_generation+=1;self.live_pair=(event[4],event[5])
                     self.live_key=None;self.live_tiles={}
-                    self.filename.configure(text=f'{self.source.name} + {self.starless_source.name}')
+                    self.filename.configure(text=f'无星图 {self.starless_source.name} · 星点图 {self.source.name}')
                     for button in (self.open_button,self.empty_button,self.empty_pair_button):
                         button.configure(state='normal')
                     self.run_button.configure(state='disabled')
