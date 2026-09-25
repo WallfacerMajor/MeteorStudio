@@ -23,4 +23,4 @@ a reproduction of RC-Astro StarShrink, and is not claimed to outperform Siril.
 
 Packaged Python dependencies retain their own licenses in the distribution.
 Python: PSF license; NumPy: BSD; Pillow: HPND; tifffile: BSD-3-Clause;
-OpenCV: Apache-2.0. Source is supplied alongside the standalone build.
+Astropy: BSD-3-Clause; OpenCV: Apache-2.0. Source is supplied alongside the standalone build.

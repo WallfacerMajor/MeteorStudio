@@ -12,8 +12,26 @@ import tifffile
 from PIL import Image
 
 
-def read_rgb(path):
+def read_rgb(path, *, clip=True):
     path = Path(path)
+    if path.suffix.lower() in ('.fit', '.fits', '.fts'):
+        from astropy.io import fits
+        with fits.open(path, memmap=True) as hdus:
+            data = next((hdu.data for hdu in hdus if hdu.data is not None), None)
+            if data is None:
+                raise ValueError('FITS 中没有图像数据')
+            pixels = np.asarray(data).squeeze()
+            if pixels.ndim == 3 and pixels.shape[0] in (3, 4):
+                pixels = pixels[:3].transpose(1, 2, 0)
+            elif pixels.ndim == 3 and pixels.shape[-1] in (3, 4):
+                pixels = pixels[..., :3]
+            elif pixels.ndim == 2:
+                pixels = np.repeat(pixels[..., None], 3, axis=2)
+            else:
+                raise ValueError('仅支持单色或 RGB FITS 图像')
+            maximum = np.iinfo(pixels.dtype).max if pixels.dtype.kind in 'ui' else 1
+            normalized = pixels.astype(np.float32) / maximum
+            return (np.clip(normalized, 0, 1) if clip else normalized), None
     if path.suffix.lower() in ('.tif', '.tiff'):
         with tifffile.TiffFile(path) as tf:
             try:
@@ -33,7 +51,8 @@ def read_rgb(path):
             pixels = np.repeat(pixels[..., None], 3, axis=2)
         pixels = pixels[..., :3]
         maximum = np.iinfo(pixels.dtype).max if pixels.dtype.kind in 'ui' else 1
-        return np.clip(pixels.astype(np.float32)/maximum, 0, 1), profile
+        normalized = pixels.astype(np.float32)/maximum
+        return (np.clip(normalized, 0, 1) if clip else normalized), profile
     with Image.open(path) as im:
         return np.asarray(im.convert('RGB'), np.float32)/255, im.info.get('icc_profile')
 
@@ -90,10 +109,13 @@ def reduce_local(original, starless, amount):
 
 
 class Comparison:
-    def __init__(self, source, directory, siril=None, config=None):
+    def __init__(self, source, directory, siril=None, config=None, starless_source=None):
         self.source = Path(source).resolve()
+        self.starless_source = Path(starless_source).resolve() if starless_source else None
         self.directory = Path(directory).resolve()
-        if self.directory == self.source.parent:
+        if self.directory == self.source.parent or (
+            self.starless_source is not None and self.directory == self.starless_source.parent
+        ):
             raise ValueError('请选择独立输出目录')
         self.directory.mkdir(parents=True, exist_ok=True)
         self.siril = Path(siril or r'C:\Program Files\Siril\bin\siril-cli.exe')
@@ -132,6 +154,8 @@ class Comparison:
             raise RuntimeError(f'Siril 处理失败，请查看 {name}.log')
 
     def prepare(self, progress=lambda value: None):
+        if self.starless_source is not None:
+            return self.prepare_pair(progress)
         progress('读取原图')
         pixels, profile = read_rgb(self.source)
         with self.source.open('rb') as source_file:
@@ -148,9 +172,43 @@ class Comparison:
             raise RuntimeError('Siril 未生成无星图，请检查 separate.log')
         return pixels, read_rgb(self.directory/'starless.tif')[0], profile
 
+    def prepare_pair(self, progress=lambda value: None):
+        progress('读取星点图与无星图')
+        stars, star_profile = read_rgb(self.source, clip=False)
+        starless, profile = read_rgb(self.starless_source)
+        if stars.shape != starless.shape:
+            raise ValueError('星点图与无星图的尺寸或通道数不一致')
+        if star_profile and profile and star_profile != profile:
+            raise ValueError('两张图的 ICC 色彩配置不一致，请先转换到同一色彩空间')
+        profile = profile or star_profile
+        # Siril/StarNet's star mask is original minus starless, not a screen layer.
+        np.add(stars, starless, out=stars)
+        np.clip(stars, 0, 1, out=stars)
+        with self.source.open('rb') as source_file, self.starless_source.open('rb') as background_file:
+            fingerprint = hashlib.sha256(
+                hashlib.file_digest(source_file, 'sha256').digest()
+                + hashlib.file_digest(background_file, 'sha256').digest()
+            ).hexdigest()
+        meta_path = self.directory/'input.json'
+        if meta_path.exists() and json.loads(meta_path.read_text(encoding='utf-8')).get('sha256') != fingerprint:
+            raise ValueError('此工作目录属于另一组星点图和无星图')
+        write_rgb(self.directory/'input.tif', stars, profile)
+        write_rgb(self.directory/'starless.tif', starless, profile)
+        meta_path.write_text(json.dumps({
+            'source': str(self.source), 'starless_source': str(self.starless_source),
+            'source_mode': 'siril-star-mask', 'sha256': fingerprint,
+            'shape': list(stars.shape), 'nonlinear_input': True,
+        }, ensure_ascii=False, indent=2), encoding='utf-8')
+        return stars, starless, profile
+
     def siril_reduce(self, amount, profile=None, progress=lambda value: None):
         # DSA-Star_Reduction transfer expression, executed by real Siril PixelMath.
         # The original script is GPL-3.0-or-later; see THIRD_PARTY.md.
+        if self.starless_source is not None and not (
+            (self.directory/'original.fits').is_file() and (self.directory/'starless.fits').is_file()
+        ):
+            self.run_siril('pair-import',
+                           'load input.tif\nsave original\nload starless.tif\nsave starless', progress)
         s = .5-.45*float(np.clip(amount, 0, 1))
         expression = f'~((~mtf(~{s:.8f},$original$)/~mtf(~{s:.8f},$starless$))*~$starless$)'
         self.run_siril('siril-reduce', f'load original.fits\npm "{expression}"\nsavetif siril-result',progress)

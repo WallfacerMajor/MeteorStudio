@@ -51,12 +51,15 @@ class App(tk.Tk):
         self.live_pair=None;self.live_tiles={};self.live_key=None;self.live_after=None;self.live_future=None
         self.live_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='star-preview')
         self.live_generation=0
+        self.starless_source=None
         self.export_directory=None;self.workspaces=[]
         top=ttk.Frame(self,padding=8);top.pack(fill='x')
         self.global_log_button=install_log_access(self,top)
         if self.toolbox_mode:
             self.home_button=self.button(top,'←','返回工具箱',self.close);self.home_button.pack(side='left',padx=(0,8))
         self.open_button=self.button(top,'＋','打开照片',self.open_image);self.open_button.pack(side='left')
+        self.pair_button=self.button(top,'✦','导入 Siril 星点蒙版和无星图',self.open_pair)
+        self.pair_button.pack(side='left',padx=(5,0))
         self.export_button=self.button(top,'↓','导出当前强度 · 16 位 TIFF',self.export);self.export_button.pack(side='left',padx=5)
         self.export_button.configure(state='disabled')
         self.fit_button=self.button(top,'□','适合窗口',self.fit);self.fit_button.pack(side='left',padx=5)
@@ -134,7 +137,10 @@ class App(tk.Tk):
 
     def display_image(self,path):
         array,profile=read_rgb(path)
-        im=Image.fromarray(np.rint(array*255).astype(np.uint8))
+        return self.display_array(array,profile)
+
+    def display_array(self,array,profile=None):
+        im=Image.fromarray(np.rint(np.clip(array,0,1)*255).astype(np.uint8))
         if profile:
             try:im=ImageCms.profileToProfile(im,ImageCms.ImageCmsProfile(io.BytesIO(profile)),ImageCms.createProfile('sRGB'),outputMode='RGB')
             except (ValueError,OSError):pass
@@ -145,6 +151,8 @@ class App(tk.Tk):
         self.session=directory
         meta=json.loads((directory/'input.json').read_text(encoding='utf-8'))
         self.source=Path(meta['source']);self.filename.configure(text=self.source.name)
+        self.starless_source=Path(meta['starless_source']) if meta.get('starless_source') else None
+        self.run_button.configure(state='disabled' if self.starless_source else 'normal')
         self.images={}
         for label,name in (('原图','input.tif'),('本地方案','local-result.tif'),('Siril','siril-result.tif')):
             if (directory/name).is_file():self.images[label]=self.display_image(directory/name)
@@ -172,7 +180,7 @@ class App(tk.Tk):
         path=filedialog.askopenfilename(parent=self,title='打开缩星照片',filetypes=[('照片','*.tif *.tiff *.png *.jpg *.jpeg')])
         if not path:return
         self.running=True
-        for button in (self.open_button,self.empty_button,self.run_button):button.configure(state='disabled')
+        for button in (self.open_button,self.pair_button,self.empty_button,self.run_button):button.configure(state='disabled')
         self.status.set('正在读取照片…')
         def load():
             try:self.events.put(('loaded',Path(path),self.display_image(path)))
@@ -181,8 +189,41 @@ class App(tk.Tk):
                 self.events.put(('load_error',str(exc),traceback.format_exc()))
         threading.Thread(target=load,daemon=True).start()
 
+    def open_pair(self):
+        if self.running:return
+        filters=[('星空图像','*.fit *.fits *.fts *.tif *.tiff *.png *.jpg *.jpeg')]
+        stars=filedialog.askopenfilename(parent=self,title='选择 Siril 星点蒙版',filetypes=filters)
+        if not stars:return
+        starless=filedialog.askopenfilename(parent=self,title='选择对应的无星图',filetypes=filters)
+        if not starless:return
+        if Path(stars).resolve()==Path(starless).resolve():
+            self.status.set('星点图与无星图不能是同一个文件')
+            return
+        workspace=tempfile.TemporaryDirectory(prefix='meteor-star-pair-')
+        self.workspaces.append(workspace)
+        session=Path(workspace.name)
+        siril,config=self.siril.get(),self.config.get()
+        self.running=True
+        for button in (self.open_button,self.pair_button,self.empty_button,self.run_button,self.export_button):
+            button.configure(state='disabled')
+        self.status.set('正在读取星点图与无星图…')
+        def load():
+            try:
+                engine=Comparison(stars,session,siril,config,starless_source=starless)
+                original,background,profile=engine.prepare()
+                levels=preview_levels(original,background)
+                image=self.display_array(original,profile)
+                self.events.put(('pair_loaded',Path(stars),Path(starless),session,levels,profile,image))
+            except Exception as exc:
+                import traceback
+                self.events.put(('pair_error',str(exc),traceback.format_exc()))
+        threading.Thread(target=load,daemon=True).start()
+
     def run(self):
         if self.running or not self.images:return
+        if self.starless_source is not None and self.live_pair is not None:
+            self.amount_changed()
+            return
         if not Path(self.siril.get()).is_file() or not Path(self.config.get()).is_file():
             self.status.set('请选择 Siril 命令行程序和已配置 StarNet 的 Siril 配置文件')
             self.settings();return
@@ -190,6 +231,7 @@ class App(tk.Tk):
             workspace=tempfile.TemporaryDirectory(prefix='meteor-star-')
             self.workspaces.append(workspace);self.session=Path(workspace.name)
         self.running=True;self.run_button.configure(state='disabled');self.open_button.configure(state='disabled')
+        self.pair_button.configure(state='disabled')
         source,session,siril,config=self.source,self.session,self.siril.get(),self.config.get()
         amount=self.amount.get()/100;mode=self.mode.get()
         generation=self.live_generation
@@ -211,19 +253,25 @@ class App(tk.Tk):
 
     def export(self):
         if self.running or self.live_pair is None:return
+        if self.mode.get()!='仅本地方案' and (
+            not Path(self.siril.get()).is_file() or not Path(self.config.get()).is_file()
+        ):
+            self.status.set('请先设置 Siril 命令行程序和配置文件')
+            self.settings();return
         output=filedialog.askdirectory(parent=self,title='选择缩星结果的保存位置')
         if not output:return
         from datetime import datetime
         destination=Path(output)/datetime.now().strftime('缩星_%Y%m%d_%H%M%S_%f')
         source,session,siril,config=self.source,self.session,self.siril.get(),self.config.get()
+        starless_source=self.starless_source
         amount=self.amount.get()/100;mode=self.mode.get();pair=self.live_pair
         self.running=True
-        for button in (self.run_button,self.open_button,self.export_button):button.configure(state='disabled')
+        for button in (self.run_button,self.open_button,self.pair_button,self.export_button):button.configure(state='disabled')
         self.status.set('正在导出 16 位 TIFF…')
         def work():
             try:
                 original,starless=pair[0][0];profile=pair[1]
-                engine=Comparison(source,session,siril,config)
+                engine=Comparison(source,session,siril,config,starless_source=starless_source)
                 destination.mkdir(parents=True,exist_ok=False)
                 if mode != '仅 Siril':
                     result=np.empty_like(original)
@@ -233,8 +281,11 @@ class App(tk.Tk):
                 if mode != '仅本地方案':
                     engine.siril_reduce(amount,profile,lambda s:self.events.put(('status',s)))
                     shutil.copyfile(session/'siril-result.tif',destination/'siril-result.tif')
-                (destination/'comparison.json').write_text(json.dumps({'source':str(source),'amount':amount,
-                    'mode':mode,'siril_value':.5-.45*amount},ensure_ascii=False,indent=2),encoding='utf-8')
+                (destination/'comparison.json').write_text(json.dumps({
+                    'source':str(source),
+                    'starless_source':str(starless_source) if starless_source else None,
+                    'amount':amount,'mode':mode,'siril_value':.5-.45*amount,
+                },ensure_ascii=False,indent=2),encoding='utf-8')
                 self.events.put(('done',amount,mode,destination))
             except Exception as error:
                 import traceback
@@ -260,11 +311,34 @@ class App(tk.Tk):
                     self.export_button.configure(state='normal')
                     self.algorithm_changed()
                     self.draw()
+                elif event[0]=='pair_loaded':
+                    self.running=False
+                    self.source,self.starless_source,self.session=event[1:4]
+                    self.export_directory=None;self.error_details=''
+                    self.images={'原图':event[6]};self.amounts={}
+                    self.live_generation+=1;self.live_pair=(event[4],event[5])
+                    self.live_key=None;self.live_tiles={}
+                    self.filename.configure(text=f'{self.source.name} + {self.starless_source.name}')
+                    for button in (self.open_button,self.pair_button,self.empty_button):
+                        button.configure(state='normal')
+                    self.run_button.configure(state='disabled')
+                    self.export_button.configure(state='normal')
+                    self.algorithm_changed();self.fit()
+                    self.status.set('星点图与无星图已载入')
+                elif event[0]=='pair_error':
+                    self.running=False
+                    for button in (self.open_button,self.pair_button,self.empty_button):
+                        button.configure(state='normal')
+                    self.run_button.configure(state='disabled' if self.starless_source else 'normal')
+                    self.export_button.configure(state='normal' if self.live_pair is not None else 'disabled')
+                    self.error_details=event[2]
+                    self.status.set('导入失败：'+event[1]);self.show_log()
                 elif event[0] in ('loaded','load_error'):
                     self.running=False
-                    for button in (self.open_button,self.empty_button,self.run_button):button.configure(state='normal')
+                    for button in (self.open_button,self.pair_button,self.empty_button,self.run_button):button.configure(state='normal')
                     if event[0]=='loaded':
                         self.source=event[1]
+                        self.starless_source=None
                         self.session=None;self.export_directory=None
                         self.export_button.configure(state='disabled')
                         self.view.set('原图')
@@ -280,7 +354,9 @@ class App(tk.Tk):
                 elif event[0]=='image':
                     self.images[event[1]]=self.display_image(event[2]);self.amounts[event[1]]=event[3];self.draw()
                 elif event[0] in ('ready','done','error'):
-                    self.running=False;self.run_button.configure(state='normal');self.open_button.configure(state='normal')
+                    self.running=False
+                    self.run_button.configure(state='disabled' if self.starless_source else 'normal')
+                    self.open_button.configure(state='normal');self.pair_button.configure(state='normal')
                     self.export_button.configure(state='normal' if self.live_pair is not None else 'disabled')
                     if event[0]=='ready':
                         self.status.set('预览已就绪');self.amount_changed()
@@ -432,7 +508,22 @@ if __name__=='__main__':
         import ctypes
         try:ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         except (AttributeError,OSError):pass
-    if os.environ.get('STAR_COMPARE_SMOKE_REPORT'):
+    if os.environ.get('STAR_COMPARE_PAIR_SMOKE_REPORT'):
+        from pair_smoke import run
+        import traceback
+        application=App()
+        try:
+            result=run(application)
+            Path(os.environ['STAR_COMPARE_PAIR_SMOKE_REPORT']).write_text(
+                json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+        except Exception:
+            Path(os.environ['STAR_COMPARE_PAIR_SMOKE_REPORT']).write_text(
+                traceback.format_exc(),encoding='utf-8')
+            raise SystemExit(1)
+        finally:
+            try:application.destroy()
+            except tk.TclError:pass
+    elif os.environ.get('STAR_COMPARE_SMOKE_REPORT'):
         from smoke import run
         import traceback
         application=App()
