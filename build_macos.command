@@ -36,6 +36,8 @@ args=(
   --hidden-import gui_interaction_smoke
   --hidden-import editable_composite_smoke
   --hidden-import project_import_smoke
+  --hidden-import control_points_workspace
+  --hidden-import control_points_smoke
   --exclude-module torch
   --exclude-module torchvision
   --exclude-module transformers

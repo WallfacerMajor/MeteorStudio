@@ -2706,7 +2706,7 @@ class MeteorComposer(tk.Tk):
     def navigate_tool(self, spec, menu_path) -> None:
         # A submenu can be used from any workspace. Honour its close/save and
         # cancellation flow before creating the next one.
-        for attribute in ("alignment_window", "screening_window", "video_window", "laboratory_window", "white_balance_window", "light_pollution_window"):
+        for attribute in ("alignment_window", "control_points_window", "screening_window", "video_window", "laboratory_window", "white_balance_window", "light_pollution_window"):
             window = getattr(self, attribute, None)
             if window is not None and window.winfo_exists():
                 close = getattr(window, "_request_close", None) or getattr(window, "_close_window", None) or window.destroy
@@ -2717,7 +2717,13 @@ class MeteorComposer(tk.Tk):
         getattr(self, spec.action)()
 
     def open_control_points_workspace(self) -> None:
-        self.open_alignment_workspace(control_points_only=True)
+        from control_points_workspace import ControlPointsWindow
+        previous = getattr(self, 'control_points_window', None)
+        if previous is not None and previous.winfo_exists():
+            previous.lift()
+            return
+        self.control_points_window = ControlPointsWindow(self)
+        self._activate_child_workspace(self.control_points_window, 'control_points_window')
 
     def open_lab_trails(self):
         self._open_laboratory("trails")
@@ -9591,7 +9597,20 @@ if __name__ == "__main__":
     smoke_project = os.environ.get("METEOR_INTERACTION_SMOKE_PROJECT")
     editable_smoke_report = os.environ.get("METEOR_EDITABLE_SMOKE_REPORT")
     real_pointer_smoke_report = os.environ.get("METEOR_REAL_POINTER_SMOKE_REPORT")
-    if os.environ.get("METEOR_PROJECT_IMPORT_SMOKE_REPORT"):
+    if os.environ.get('METEOR_CONTROL_POINTS_SMOKE_REPORT'):
+        from control_points_smoke import run
+        from unittest.mock import patch
+        with patch.object(MeteorComposer, '_restore_autosave'), patch.object(MeteorComposer, '_setup_autosave'):
+            application = MeteorComposer()
+        try:
+            result = run(application)
+            Path(os.environ['METEOR_CONTROL_POINTS_SMOKE_REPORT']).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            Path(os.environ['METEOR_CONTROL_POINTS_SMOKE_REPORT']).write_text(json.dumps({'failure': traceback.format_exc()}), encoding='utf-8')
+            raise SystemExit(1)
+        finally:
+            application.destroy()
+    elif os.environ.get("METEOR_PROJECT_IMPORT_SMOKE_REPORT"):
         from project_import_smoke import run
         try:
             result = run()

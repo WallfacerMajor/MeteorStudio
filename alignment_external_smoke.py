@@ -41,7 +41,7 @@ def run():
     errors = []
     reports = []
     try:
-        app.open_control_points_workspace()
+        app.open_alignment_workspace(control_points_only=True)
         window = app.alignment_window
         window.base_path.set(str(base))
         window.meteor_dir.set(str(source))

@@ -284,6 +284,15 @@ def run_smoke(app):
         pump(app, 1.4)
     app.show_toolbox()
     click(app, app.toolbox_home.tool_buttons["control_points"])
+    control_window = app.control_points_window
+    assert app.state() == 'withdrawn' and not hasattr(control_window, 'base_path')
+    assert control_window.mode.get() == '有序优先＋全局补配'
+    capture(control_window, 'control-points.png')
+    back = next(w for w in widgets(control_window) if isinstance(w, ttk.Button) and w.cget('text') == '← 工具箱')
+    click(app, back)
+    pump(app, 1.4)
+    assert app.control_points_window is None
+    app.open_alignment_workspace(control_points_only=True)
     window = app.alignment_window
     assert app.state() == "withdrawn" and window.control_points_only.get()
     pump(app, 0.3)

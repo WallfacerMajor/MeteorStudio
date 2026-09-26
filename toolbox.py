@@ -27,7 +27,7 @@ class WorkspaceSpec:
 
 WORKSPACES = (
     WorkspaceSpec("screening", "流星批量筛选", "时序分析 · RAW 预览 · 候选确认", "open_screening_workspace"),
-    WorkspaceSpec("control_points", "Siril + PTGui 控制点", "星点匹配 · 每张独立工程 · 无需导出图层", "open_control_points_workspace"),
+    WorkspaceSpec("control_points", "Siril + PTGui 控制点", "整组照片匹配 · 已有工程追加 · 有序优先与全局补配", "open_control_points_workspace"),
     WorkspaceSpec("alignment", "星空对齐", "独立镜头参数 · 16 位图层 · 对齐结果回载", "open_alignment_workspace"),
     WorkspaceSpec("composite", "流星合成功能", "手绘蒙版 · 逐颗融合 · 原始像素导出", "show_composite_workspace"),
     WorkspaceSpec("video", "视频动态", "流星慢放 · 时间曲线 · 高质量视频", "open_video_workspace"),

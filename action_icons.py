@@ -18,6 +18,7 @@ def action_key(text):
         return TOOLS[plain]
     if plain == '设置':return 'gear'
     if plain == '最近项目':return 'history'
+    if plain == '在 PTGui 打开结果':return 'open'
     if plain == '恢复自动值':return 'spark'
     if plain == '恢复原始融合':return 'reset'
     for words, key in (
