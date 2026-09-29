@@ -45,7 +45,7 @@ def run_smoke(app) -> dict:
     required_controls = {
         "B ✎ 画笔", "E ▱ 橡皮擦", "检测当前照片", "自动检测全部",
         "保存项目", "载入项目", "自动优化当前流星", "自动优化全部流星",
-        "重置底图曝光", "恢复自动值", "恢复原始融合", "导出合成结果",
+        "重置底图曝光", "导出合成结果",
         "↶ 撤销", "↷ 重做", "历史记录",
     }
     available_controls = set()
@@ -62,6 +62,12 @@ def run_smoke(app) -> dict:
     missing_controls = required_controls - available_controls
     if missing_controls:
         raise AssertionError(f"UI reorganization hid controls: {sorted(missing_controls)}")
+    restore_buttons = getattr(app, "selected_restore_buttons", ())
+    if len(restore_buttons) != 2 or any(
+        not button.winfo_exists() or not button.cget("image") or not button.cget("command")
+        for button in restore_buttons
+    ):
+        raise AssertionError("Selected-meteor restore actions are not available as icon buttons")
     removed_exact_controls = {
         "生成并打开导出级精确预览", "打开已生成预览",
     } & available_controls
@@ -214,8 +220,8 @@ def run_smoke(app) -> dict:
         )
     app.canvas.event_generate("<ButtonRelease-1>", x=next_end_canvas[0], y=next_end_canvas[1])
     app.update()
-    if len(app.strokes[key]) != shift_sequence_start + 3:
-        raise AssertionError("Click/Shift-click/next-click did not accumulate three paint strokes")
+    if len(app.strokes[key]) != shift_sequence_start + 2:
+        raise AssertionError("Click/Shift-click must share one stroke; the next ordinary stroke must remain separate")
 
     # Regression: a stale/spurious Control modifier must never reinterpret a
     # left-button brush press as "delete nearest mask". Left paint owns the
@@ -659,8 +665,8 @@ def run_smoke(app) -> dict:
 
     app.selected_object = selected
     app._load_selected_object_adjustments()
-    # Toggling one meteor's independent controls must remain an ROI update. It
-    # must not launch a fast full rebuild followed by a second exact rebuild.
+    # Editing one selected field must remain an ROI update and leave the other
+    # fields inherited, without a fast or delayed full rebuild.
     app.exact_preview_full_rgb = app.global_preview_rgb.copy()
     app.exact_labeled_preview_full_rgb = app.global_preview_rgb.copy()
     app.exact_preview_signature = app._exact_preview_state_signature()
@@ -669,9 +675,18 @@ def run_smoke(app) -> dict:
     real_begin_override_exact = app._begin_exact_preview
     app._request_global_preview = lambda signature: full_override_rebuilds.append(("global", signature))
     app._begin_exact_preview = lambda signature, open_when_ready=False: full_override_rebuilds.append(("exact", signature))
-    app.selected_override_enabled.set(True)
-    app._selected_override_changed()
-    app.update()
+    prior_cleanup_override = app.strokes[key][0].background_cleanup_override
+    app.selected_brightness.set(136)
+    app._selected_adjustment_changed(app.selected_brightness)
+    override_deadline = time.monotonic() + 1.45
+    while time.monotonic() < override_deadline:
+        app.update_idletasks()
+        app.update()
+        time.sleep(0.01)
+    if app.strokes[key][0].brightness_override != 136:
+        raise AssertionError("Selected brightness adjustment was not committed")
+    if app.strokes[key][0].background_cleanup_override != prior_cleanup_override:
+        raise AssertionError("Editing brightness unexpectedly froze background cleanup")
     if full_override_rebuilds:
         raise AssertionError(
             f"Per-meteor override launched full rebuilds: {len(full_override_rebuilds)}; "

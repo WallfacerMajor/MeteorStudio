@@ -275,6 +275,81 @@ def frame_candidates(
     return result
 
 
+def refine_event_frames_with_pretrained(
+    video_path: Path, clean_video_path: Path | None,
+    raw_candidates: list[tuple[int, float, list[float]]],
+    ignore_bottom_percent: float,
+) -> list[tuple[int, float, list[float]]]:
+    """Use the photo model on a bounded set of temporal event frames only."""
+    from pretrained_detection import detect_pretrained, sky_mask
+    if not raw_candidates:
+        return raw_candidates
+    strongest: dict[int, float] = {}
+    for frame, score, _ in raw_candidates:
+        strongest[frame] = max(score, strongest.get(frame, 0.0))
+    selected = sorted(strongest, key=strongest.get, reverse=True)[:16]
+    source = cv2.VideoCapture(str(video_path))
+    clean = cv2.VideoCapture(str(clean_video_path)) if clean_video_path else None
+
+    def read_at(capture, frame):
+        capture.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ok, image = capture.read()
+        return image if ok else None
+
+    try:
+        for frame in selected:
+            target = read_at(source, frame)
+            if target is None:
+                continue
+            if clean is not None:
+                background = read_at(clean, frame)
+            else:
+                before, after = read_at(source, max(0, frame - 1)), read_at(source, frame + 1)
+                background = ((before.astype(np.uint16) + after.astype(np.uint16)) // 2).astype(np.uint8) if before is not None and after is not None else None
+            if background is None:
+                continue
+            scale = min(1., 960. / max(target.shape[:2]))
+            size = (max(320, round(target.shape[1] * scale)), max(240, round(target.shape[0] * scale)))
+            current = cv2.resize(target, size, interpolation=cv2.INTER_AREA)
+            reference = cv2.resize(background, size, interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(current, cv2.COLOR_BGR2RGB)
+            allowed = np.ones(rgb.shape[:2], dtype=np.uint8) * 255
+            ignored = round(allowed.shape[0] * np.clip(ignore_bottom_percent, 0., 80.) / 100.)
+            if ignored:
+                allowed[-ignored:] = 0
+            semantic = sky_mask(rgb)
+            if semantic is not None:
+                allowed = cv2.bitwise_and(allowed, semantic)
+            trails = detect_pretrained(rgb, allowed)
+            if trails is None or not trails:
+                continue
+            delta = current.astype(np.float32) - reference.astype(np.float32)
+            temporal = np.maximum(0., delta[..., 0] * .114 + delta[..., 1] * .587 + delta[..., 2] * .299)
+            temporal = cv2.GaussianBlur(temporal, (0, 0), .7)
+            gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            spatial = np.maximum(0., gray - cv2.GaussianBlur(gray, (0, 0), 3.))
+            for start, end, model_score in trails:
+                line = np.asarray((*start, *end), dtype=np.float32)
+                evidence, _ = line_metrics(temporal, spatial, allowed, line)
+                if evidence <= .8:
+                    continue
+                normalized = [float(line[0] / max(1, size[0] - 1)), float(line[1] / max(1, size[1] - 1)),
+                              float(line[2] / max(1, size[0] - 1)), float(line[3] / max(1, size[1] - 1))]
+                center = np.mean(np.asarray(normalized).reshape(2, 2), axis=0)
+                same = next((index for index, (candidate_frame, _score, existing) in enumerate(raw_candidates)
+                             if candidate_frame == frame and np.linalg.norm(center - np.mean(np.asarray(existing).reshape(2, 2), axis=0)) < .04), None)
+                if same is None:
+                    raw_candidates.append((frame, evidence * (1 + .25 * model_score / 100.), normalized))
+                else:
+                    old_frame, old_score, old_line = raw_candidates[same]
+                    raw_candidates[same] = (old_frame, max(old_score, evidence) * (1 + .25 * model_score / 100.), old_line)
+    finally:
+        source.release()
+        if clean is not None:
+            clean.release()
+    return raw_candidates
+
+
 def analyze_video(
     video_path: Path,
     clean_video_path: Path | None,
@@ -329,6 +404,8 @@ def analyze_video(
 
     if not raw_candidates:
         return info, []
+    raw_candidates = refine_event_frames_with_pretrained(
+        video_path, clean_video_path, raw_candidates, ignore_bottom_percent)
 
     # Static foreground edges recur at nearly the same position and angle in many
     # frames. Penalize that recurrence; a meteor is normally a one-off transient.

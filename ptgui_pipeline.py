@@ -246,6 +246,8 @@ def make_sky_proxy(
     # deliberately left to its star finder; sharpening here turns stars into
     # rings and makes the PSF rejection unreliable.
     proxy_rgb = proxy
+    from pretrained_detection import write_alignment_sky_sidecar
+    write_alignment_sky_sidecar(proxy_rgb, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     ok, encoded = cv2.imencode(".png", cv2.cvtColor(proxy_rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
     if not ok:
@@ -307,17 +309,12 @@ def make_ptgui_sky_proxy(
     feather = cv2.GaussianBlur(mask, (0, 0), max(2.0, min(rgb.shape[:2]) / 900.0)).astype(np.float32) / 255.0
     rgb = np.clip(rgb.astype(np.float32) * feather[:, :, None], 0, 255).astype(np.uint8)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    exif_bytes = None
-    try:
-        with Image.open(source) as image:
-            exif = image.getexif()
-            exif_bytes = exif.tobytes() if len(exif) else None
-    except (OSError, ValueError, TypeError):
-        pass
-    save_options = {"quality": 90, "subsampling": 0}
-    if exif_bytes:
-        save_options["exif"] = exif_bytes
-    Image.fromarray(rgb, "RGB").save(destination, **save_options)
+    # These are temporary star-matching pixels, not source photographs. The
+    # pipeline reads each original's EXIF before this call and explicitly sets
+    # both lenses in the sky and final PTGui projects. Copying an entire TIFF
+    # EXIF IFD can exceed JPEG's APP1 limit; copied Orientation would also
+    # rotate JPEG pixels already normalized by _read_rgb8.
+    Image.fromarray(rgb, "RGB").save(destination, quality=90, subsampling=0)
 
 
 def _script_path_text(path: Path) -> str:
@@ -438,6 +435,9 @@ def match_star_pairs(
     # needs their surrounding structure to distinguish near-identical stars.
     meteor_feature_mask = make_star_sky_mask(meteor.shape, meteor_stars, radius=max(20, round(min(meteor.shape) / 40)))
     base_feature_mask = make_star_sky_mask(base.shape, base_stars, radius=max(20, round(min(base.shape) / 40)))
+    from pretrained_detection import constrain_alignment_star_mask
+    meteor_feature_mask = constrain_alignment_star_mask(meteor_feature_mask, meteor_proxy)
+    base_feature_mask = constrain_alignment_star_mask(base_feature_mask, base_proxy)
     # User-confirmed meteors are not stars and must never contribute SIFT
     # control points. Coordinates are normalized, so the sidecar remains valid
     # for RAW/JPEG/TIFF proxies of different sizes.
@@ -1052,7 +1052,10 @@ def run_alignment_pipeline(
     if base_proxy_image is None:
         raise RuntimeError("无法读取对齐参考图星点代理")
     base_stars = filter_sky_stars(base_stars, base_proxy_image.shape)
+    from pretrained_detection import filter_alignment_stars, constrain_alignment_star_mask
+    base_stars = filter_alignment_stars(base_stars, base_proxy)
     base_sky_mask = make_star_sky_mask(base_proxy_image.shape, base_stars)
+    base_sky_mask = constrain_alignment_star_mask(base_sky_mask, base_proxy)
     cv2.imencode(".png", base_sky_mask)[1].tofile(mask_dir / "base_sky_mask.png")
     base_ptgui_proxy = ptgui_proxy_dir / "base_sky_full.jpg"
     make_ptgui_sky_proxy(base, base_ptgui_proxy, base_sky_mask)
@@ -1087,7 +1090,9 @@ def run_alignment_pipeline(
             if proxy_image is None:
                 raise RuntimeError("无法读取当前星点代理")
             stars = filter_sky_stars(stars, proxy_image.shape)
+            stars = filter_alignment_stars(stars, proxy)
             sky_mask = make_star_sky_mask(proxy_image.shape, stars)
+            sky_mask = constrain_alignment_star_mask(sky_mask, proxy)
             item.sky_coverage = float(np.count_nonzero(sky_mask) / sky_mask.size)
             cv2.imencode(".png", sky_mask)[1].tofile(mask_dir / f"{source.stem}_sky_mask.png")
             pairs, median_error = match_star_pairs(

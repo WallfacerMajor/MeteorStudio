@@ -14,10 +14,11 @@ HIDDEN_IMPORTS = (
     "alignment_workspace", "ptgui_pipeline", "meteor_screening",
     "preview_viewer", "gui_interaction_smoke", "editable_composite_smoke",
     "project_import_smoke", "control_points_workspace", "control_points_smoke",
+    "pretrained_detection", "metdetpy_inference",
 )
 EXCLUDED_MODULES = (
     "torch", "torchvision", "transformers", "triton", "llvmlite", "numba",
-    "onnx", "onnxruntime", "matplotlib", "timm", "tokenizers",
+    "onnx", "matplotlib", "timm", "tokenizers",
 )
 
 
@@ -28,6 +29,8 @@ def pyinstaller_arguments(ffmpeg: str | None) -> list[str]:
         "--icon", str(ROOT / "build" / "app-icons" / "nightscape.ico"),
         "--manifest", str(ROOT / "windows.manifest"),
         "--collect-data", "setuptools._vendor.jaraco.text",
+        "--collect-all", "ncnn",
+        "--collect-all", "onnxruntime",
     ]
     for module in HIDDEN_IMPORTS:
         arguments.extend(("--hidden-import", module))
@@ -36,6 +39,10 @@ def pyinstaller_arguments(ffmpeg: str | None) -> list[str]:
     arguments.extend((
         "--add-data", "meteor_ranker.json;.",
         "--add-data", "candidate_dataset.npz;.",
+        "--add-data", "model_assets;model_assets",
+        "--add-data", "third_party_licenses;third_party_licenses",
+        "--add-data", "docs/PRETRAINED_MODELS.md;docs",
+        "--add-data", "metdetpy_inference.py;third_party_source",
         "--add-data", "experiments/star_reduction_compare/dist/StarReductionCompare;star_reduction",
     ))
     if ffmpeg:

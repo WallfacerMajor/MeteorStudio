@@ -1,11 +1,13 @@
 from __future__ import annotations
 from meteor_blending import BLEND_MODES, blend_kind, blend_signal, remove_mask_stars
+from meteor_stroke_groups import connected_components_for_paints, directly_touching_paints, union_group_mask
 
 import json
 import os
 import queue
 import sys
 import threading
+import uuid
 import time
 import traceback
 import gc
@@ -14,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dataclasses import dataclass, asdict, replace
 from pathlib import Path
+from types import SimpleNamespace, MethodType
 from typing import Iterable
 
 import cv2
@@ -44,7 +47,7 @@ from ui_theme import apply_theme
 
 APP_NAME = PRODUCT_NAME
 APP_VERSION = "0.3.5"
-PROJECT_VERSION = 28
+PROJECT_VERSION = 29
 TIFF_SUFFIXES = {".tif", ".tiff"}
 EDIT_HISTORY_LIMIT = 100
 # OpenCV's LSD backend can throw an opaque C++ exception when many independent
@@ -111,6 +114,9 @@ class Stroke:
     auto_cleanup: float | None = None
     auto_brightness: float | None = None
     auto_feather: int | None = None
+    # A deliberate brush/slider feather wins over automatic mask expansion.
+    # Missing in older projects means keep their existing rendered appearance.
+    feather_manual: bool = False
     # Pixel source used by this meteor.  Geometry remains independent, so a
     # meteor extracted from the untouched frame can still be moved onto the
     # aligned clean-base canvas without forcing its neighbours back to raw.
@@ -118,6 +124,14 @@ class Stroke:
     star_removal: float = 0.0
     mask_choke: float = 0.0
     black_point_override: float | None = None
+    group_id: str | None = None
+    group_pivot_x: float | None = None
+    group_pivot_y: float | None = None
+    group_axis_angle: float | None = None
+    # A destination-space circular brush becomes an ellipse in source space
+    # when its meteor is stretched.  This optional inverse linear transform
+    # preserves the circular footprint after the group's forward transform.
+    brush_shape: tuple[float, float, float, float] | None = None
 
 
 # New meteors receive modest off-axis star cleanup. Keep Stroke's neutral
@@ -174,6 +188,37 @@ def reset_stroke_geometry(stroke: Stroke) -> None:
     stroke.rotation = 0.0
     stroke.length_scale = 1.0
     stroke.width_scale = 1.0
+
+
+def scaled_stroke_copy(stroke: Stroke, scale: float) -> Stroke:
+    """Scale pixel-valued mask fields while retaining every object/group field."""
+    return replace(
+        stroke, points=stroke.points.copy(),
+        width=max(1, int(round(stroke.width * scale))),
+        feather=max(0, int(round(stroke.feather * scale))),
+        offset_x=stroke.offset_x * scale, offset_y=stroke.offset_y * scale,
+        auto_feather=(None if stroke.auto_feather is None else
+                      max(1, int(round(stroke.auto_feather * scale)))),
+    )
+
+
+def valid_brush_shape(value) -> tuple[float, float, float, float] | None:
+    """Ignore malformed saved matrices rather than allocating an unbounded ROI."""
+    if value is None:
+        return None
+    try:
+        matrix = np.asarray(value, np.float64).reshape(2, 2)
+        singular = np.linalg.svd(matrix, compute_uv=False)
+        if np.isfinite(matrix).all() and np.all((singular >= 0.05) & (singular <= 20.0)):
+            return tuple(float(v) for v in matrix.flat)
+    except (ValueError, TypeError, np.linalg.LinAlgError):
+        pass
+    return None
+
+
+def brush_shape_extent(stroke: Stroke) -> float:
+    matrix = valid_brush_shape(stroke.brush_shape)
+    return max(1.0, float(np.linalg.norm(np.asarray(matrix).reshape(2, 2), ord=2))) if matrix else 1.0
 
 
 def active_stroke_keys(
@@ -581,7 +626,7 @@ def build_mask_crop(
     all_points = [(x * (width - 1), y * (height - 1)) for s in strokes for x, y in s.points]
     if not all_points:
         return None
-    pad = max(s.width + s.feather * 4 for s in strokes)
+    pad = max((s.width + s.feather * 4) * brush_shape_extent(s) for s in strokes)
     xs, ys = zip(*all_points)
     x0 = max(0, int(min(xs) - pad))
     y0 = max(0, int(min(ys) - pad))
@@ -594,11 +639,45 @@ def build_mask_crop(
             [[int(x * (width - 1)) - x0, int(y * (height - 1)) - y0] for x, y in stroke.points],
             dtype=np.int32,
         )
-        if len(pts) == 1:
+        shape = valid_brush_shape(stroke.brush_shape)
+        if shape is not None:
+            inverse_shape = np.linalg.inv(np.asarray(shape, np.float64).reshape(2, 2))
+            float_points = np.asarray([
+                (x * (width - 1) - x0, y * (height - 1) - y0)
+                for x, y in stroke.points
+            ], np.float64)
+            radius = max(0.5, stroke.width * 0.5)
+            sigma = max(0.5, stroke.feather / 2.5) if stroke.feather else 0.0
+            reach = (radius + max(1.0, 3 * sigma)) * brush_shape_extent(stroke) + 2
+            segments = zip(float_points, float_points[1:]) if len(float_points) > 1 else (
+                (float_points[0], float_points[0]),
+            )
+            for start, end in segments:
+                sx0 = max(0, int(np.floor(min(start[0], end[0]) - reach)))
+                sy0 = max(0, int(np.floor(min(start[1], end[1]) - reach)))
+                sx1 = min(layer.shape[1], int(np.ceil(max(start[0], end[0]) + reach + 1)))
+                sy1 = min(layer.shape[0], int(np.ceil(max(start[1], end[1]) + reach + 1)))
+                if sx1 <= sx0 or sy1 <= sy0:
+                    continue
+                yy, xx = np.mgrid[sy0:sy1, sx0:sx1]
+                dx, dy = xx - start[0], yy - start[1]
+                mx = inverse_shape[0, 0] * dx + inverse_shape[0, 1] * dy
+                my = inverse_shape[1, 0] * dx + inverse_shape[1, 1] * dy
+                vector = inverse_shape @ (end - start)
+                length2 = float(vector @ vector)
+                amount = (np.clip((mx * vector[0] + my * vector[1]) / length2, 0, 1)
+                          if length2 > 1e-12 else 0.0)
+                distance = np.hypot(mx - amount * vector[0], my - amount * vector[1])
+                if sigma:
+                    coverage = np.exp(-0.5 * (np.maximum(distance - radius, 0) / sigma) ** 2)
+                else:
+                    coverage = np.clip(radius + 0.5 - distance, 0, 1)
+                np.maximum(layer[sy0:sy1, sx0:sx1], coverage, out=layer[sy0:sy1, sx0:sx1])
+        elif len(pts) == 1:
             cv2.circle(layer, tuple(pts[0]), max(1, stroke.width // 2), 1.0, -1, cv2.LINE_AA)
         else:
             cv2.polylines(layer, [pts], False, 1.0, max(1, stroke.width), cv2.LINE_AA)
-        if stroke.feather > 0:
+        if stroke.feather > 0 and shape is None:
             sigma = max(0.5, stroke.feather / 2.5)
             layer = cv2.GaussianBlur(layer, (0, 0), sigmaX=sigma, sigmaY=sigma)
         layer = np.clip(layer, 0.0, 1.0)
@@ -740,6 +819,9 @@ def load_meteor_ranker() -> dict | None:
 
 
 def meteor_model_status(model: dict | None) -> str:
+    from pretrained_detection import configured
+    if configured():
+        return "候选模型：MetDetPy · 天空分割：SkySeg"
     if not model:
         return "本地模型：未找到，使用旧评分"
     metrics = model.get("metrics", {})
@@ -875,6 +957,12 @@ def detect_trails(
     # Screening supplies its registered temporal sky mask explicitly.
     if valid_region is None:
         valid_region = estimate_star_sky_mask(source, source)
+    from pretrained_detection import detect_pretrained
+    pretrained = detect_pretrained(source, valid_region)
+    if pretrained is not None:
+        if ranked:
+            return pretrained, 0
+        return [(start, end) for start, end, score in pretrained if score >= 55], 0
     src = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
     dst = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32)
     s2, s98 = np.percentile(src, (2, 98))
@@ -884,7 +972,9 @@ def detect_trails(
     difference = mapped - dst
     sigma = max(12.0, min(src.shape) / 45.0)
     residual = difference - cv2.GaussianBlur(difference, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    magnitude = np.abs(residual)
+    # A meteor adds light. Negative registration/cloud/terrain residuals are
+    # useful model features, but must not propose luminous tracks themselves.
+    magnitude = np.maximum(residual, 0.0)
     height, width = magnitude.shape
     region = None
     if valid_region is not None:
@@ -902,7 +992,10 @@ def detect_trails(
     percentile_pairs = ((97.0, 99.90), (93.0, 99.65), (88.0, 99.30), (80.0, 99.00))
     # One partition pass is substantially cheaper than rescanning the complete
     # image for each detector band. Values and detection behavior are unchanged.
-    percentile_values = np.percentile(magnitude, [value for pair in percentile_pairs for value in pair])
+    sky_values = magnitude[region]
+    if not sky_values.size:
+        return [], 0
+    percentile_values = np.percentile(sky_values, [value for pair in percentile_pairs for value in pair])
     with _LSD_DETECT_LIMIT:
         detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_ADV)
         for band_index, _pair in enumerate(percentile_pairs):
@@ -956,7 +1049,19 @@ def detect_trails(
             continue
         if vertical and (midpoint[0] < width * 0.015 or midpoint[0] > width * 0.985):
             continue
-        line_strength = float(np.percentile(magnitude[ys, xs], 60))
+        # LSD reports the boundary of a line, which can sit outside its faint
+        # luminous core. Use the same five-pixel cross-track support as the
+        # later temporal profile so weak tail fragments are not discarded.
+        support = []
+        normal_x, normal_y = -dy / max(1.0, length), dx / max(1.0, length)
+        for offset in (-2, -1, 0, 1, 2):
+            support_x = np.clip(np.rint(xs + offset * normal_x), 0, width - 1).astype(int)
+            support_y = np.clip(np.rint(ys + offset * normal_y), 0, height - 1).astype(int)
+            support.append(magnitude[support_y, support_x])
+        line_strength = float(np.percentile(np.max(support, axis=0), 60))
+        # Truly unsupported geometry must not reach relative zero/zero ranking.
+        if not np.isfinite(line_strength) or line_strength <= 0.0:
+            continue
         altitude_weight = 1.0 - 0.35 * (midpoint[1] / max(1, height)) ** 2
         score = line_strength * (length ** 2.20) * altitude_weight
         raw_candidates.append((score, length, angle, midpoint, start, end))
@@ -973,7 +1078,7 @@ def detect_trails(
     ranked_meteors = []
     planes = 0
     best_score = candidates[0][0]
-    global_profile_threshold = float(np.percentile(magnitude, 99.65))
+    global_profile_threshold = float(np.percentile(sky_values, 99.65))
     if os.environ.get("METEOR_DEBUG"):
         print("candidates", [(round(c[0], 1), round(c[1], 1), c[4], c[5]) for c in candidates[:10]])
     for score, length, angle, midpoint, start, end in candidates[:60 if ranked else 20]:
@@ -1004,7 +1109,10 @@ def detect_trails(
         starts = np.flatnonzero(np.diff(padded) == 1)
         ends = np.flatnonzero(np.diff(padded) == -1)
         runs = [(a, b) for a, b in zip(starts, ends) if b - a >= max(9, int(min_length * 0.40))]
-        if len(runs) >= 3:
+        # Three separated core/tail pieces are a known real-meteor pattern.
+        # Require at least four pulses before single-frame aircraft rejection;
+        # ambiguous shorter sequences are resolved by temporal motion.
+        if len(runs) >= 4:
             gaps = np.diff([(a + b) * 0.5 for a, b in runs])
             regular = len(gaps) >= 2 and float(np.std(gaps) / max(1.0, np.mean(gaps))) < 0.55
             coverage = sum(b - a for a, b in runs) / max(1, runs[-1][1] - runs[0][0])
@@ -1027,6 +1135,8 @@ def detect_trails(
         if not ranked_meteors:
             return [], planes
         strongest = max(item[2] for item in ranked_meteors)
+        if not np.isfinite(strongest) or strongest <= 0.0:
+            return [], planes
         scored = [
             (start, end, int(np.clip(round(100.0 * (score / strongest) ** 0.35), 1, 100)))
             for start, end, score in ranked_meteors
@@ -1042,9 +1152,9 @@ def locally_match(source: np.ndarray, base: np.ndarray, alpha: np.ndarray) -> np
     ring = (cv2.dilate(hard, kernel) > 0) & (alpha < 0.01)
     if int(ring.sum()) < 300:
         ring = alpha < 0.01
-    corrected = source.astype(np.float32)
-    src = source.astype(np.float32)
-    dst = base.astype(np.float32)
+    src = source.astype(np.float32, copy=False)
+    corrected = src.copy()
+    dst = base.astype(np.float32, copy=False)
     for channel in range(3):
         s = src[..., channel][ring]
         b = dst[..., channel][ring]
@@ -1117,11 +1227,17 @@ def transformed_stroke_points(stroke: Stroke, width: int, height: int) -> list[t
     if not len(points):
         return []
     center = points.mean(axis=0)
+    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
+        center = np.asarray([
+            stroke.group_pivot_x * (width - 1), stroke.group_pivot_y * (height - 1),
+        ], dtype=np.float64)
     if len(points) > 1:
         direction = points[-1] - points[0]
         theta = float(np.arctan2(direction[1], direction[0]))
     else:
         theta = 0.0
+    if stroke.group_axis_angle is not None:
+        theta = float(np.deg2rad(stroke.group_axis_angle))
     def rotation(angle: float) -> np.ndarray:
         return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float32)
     axis = rotation(theta)
@@ -1143,6 +1259,13 @@ def stroke_for_image_crop(
         )
         for x, y in stroke.points
     ])
+    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
+        converted.group_pivot_x = (
+            stroke.group_pivot_x * max(1, full_width - 1) - x0
+        ) / max(1, crop_width - 1)
+        converted.group_pivot_y = (
+            stroke.group_pivot_y * max(1, full_height - 1) - y0
+        ) / max(1, crop_height - 1)
     return converted
 
 
@@ -1167,11 +1290,12 @@ def strokes_for_composite_crop(
             boxes.append(source_box)
     if not boxes:
         return None
-    margin = max(
-        auto_optimized_stroke(item, auto_enabled).width
-        + auto_optimized_stroke(item, auto_enabled).feather * 4
+    margin = int(np.ceil(max(
+        (auto_optimized_stroke(item, auto_enabled).width
+         + auto_optimized_stroke(item, auto_enabled).feather * 4)
+        * brush_shape_extent(item)
         for item in positive
-    ) + 8
+    ) + 8))
     x0 = max(0, min(box[0] for box in boxes) - margin)
     y0 = max(0, min(box[1] for box in boxes) - margin)
     x1 = min(width, max(box[2] for box in boxes) + margin)
@@ -1202,7 +1326,9 @@ def stroke_annotation_box(stroke: Stroke, width: int, height: int) -> tuple[int,
     ], dtype=np.float32)
     radius = max(
         2.0,
-        (stroke.width * max(0.05, stroke.width_scale) + stroke.feather * 2.0) * 0.55,
+        (stroke.width * max(0.05, stroke.width_scale, stroke.length_scale)
+         + stroke.feather * 2.0)
+        * 0.55 * brush_shape_extent(stroke),
     )
     x0 = max(0, int(np.floor(float(pixels[:, 0].min()) - radius)))
     y0 = max(0, int(np.floor(float(pixels[:, 1].min()) - radius)))
@@ -1219,13 +1345,25 @@ def meteor_source_annotations(
     """Build per-meteor labels and original references for transformed objects."""
     annotations = []
     meteor_index = 0
-    for stroke in strokes:
+    ordered = list(strokes)
+    completed_groups: set[str] = set()
+    for stroke in ordered:
         if stroke.erase or not stroke.points:
             continue
+        if stroke.group_id is not None:
+            if stroke.group_id in completed_groups:
+                continue
+            completed_groups.add(stroke.group_id)
+            members = [item for item in ordered if not item.erase and item.points
+                       and item.group_id == stroke.group_id]
+        else:
+            members = [stroke]
         meteor_index += 1
-        box = stroke_annotation_box(stroke, width, height)
-        if box is None:
+        boxes = [box for item in members if (box := stroke_annotation_box(item, width, height)) is not None]
+        if not boxes:
             continue
+        box = (min(part[0] for part in boxes), min(part[1] for part in boxes),
+               max(part[2] for part in boxes), max(part[3] for part in boxes))
         x0, y0, x1, y1 = box
         if active_mask is not None:
             origin_x, origin_y = active_mask_origin
@@ -1237,12 +1375,21 @@ def meteor_source_annotations(
                 active_mask[my0:my1, mx0:mx1] > 0.001
             ):
                 continue
-        transformed = stroke_is_transformed(stroke)
+        transformed = any(stroke_is_transformed(item) for item in members)
         original_box = None
         if transformed:
-            original = replace(stroke, points=stroke.points.copy())
-            reset_stroke_geometry(original)
-            original_box = stroke_annotation_box(original, width, height)
+            original_boxes = []
+            for item in members:
+                original = replace(item, points=item.points.copy())
+                reset_stroke_geometry(original)
+                original_part = stroke_annotation_box(original, width, height)
+                if original_part is not None:
+                    original_boxes.append(original_part)
+            if original_boxes:
+                original_box = (
+                    min(part[0] for part in original_boxes), min(part[1] for part in original_boxes),
+                    max(part[2] for part in original_boxes), max(part[3] for part in original_boxes),
+                )
         annotations.append({
             "source": source_name,
             "boxes": [box],
@@ -1285,13 +1432,14 @@ def transformed_object_crop(
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, tuple[int, int, int, int]] | None:
     height, width = source.shape[:2]
     contraction = 1.0 - float(np.clip(stroke.mask_choke, 0, 80))/100.0 if not stroke.erase else 1.0
-    original = Stroke(stroke.points, max(1, round(stroke.width*contraction)), round(stroke.feather*contraction))
+    original = Stroke(stroke.points, max(1, round(stroke.width*contraction)),
+                      round(stroke.feather*contraction), brush_shape=stroke.brush_shape)
     if not original.points:
         return None
     if bounds_only:
         # Exactly the same padded source rectangle as build_mask_crop, without
         # allocating/blur-filtering a mask or warping pixels just to query bounds.
-        pad = original.width + original.feather * 4
+        pad = (original.width + original.feather * 4) * brush_shape_extent(original)
         xs, ys = zip(*[(x * (width - 1), y * (height - 1)) for x, y in original.points])
         x0, y0 = max(0, int(min(xs) - pad)), max(0, int(min(ys) - pad))
         x1, y1 = min(width, int(max(xs) + pad + 1)), min(height, int(max(ys) + pad + 1))
@@ -1308,8 +1456,15 @@ def transformed_object_crop(
     # cannot change the resampling phase during local edits or undo/redo.
     points = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in stroke.points], dtype=np.float64)
     center = points.mean(axis=0)
+    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
+        center = np.asarray([
+            stroke.group_pivot_x * (width - 1), stroke.group_pivot_y * (height - 1),
+        ], dtype=np.float64)
     direction = points[-1] - points[0] if len(points) > 1 else np.asarray([1.0, 0.0], np.float64)
-    theta = float(np.arctan2(direction[1], direction[0]))
+    theta = (
+        np.deg2rad(stroke.group_axis_angle) if stroke.group_axis_angle is not None
+        else float(np.arctan2(direction[1], direction[0]))
+    )
     def rot(angle: float) -> np.ndarray:
         return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float64)
     axis = rot(theta)
@@ -1329,6 +1484,13 @@ def transformed_object_crop(
         return None
     if bounds_only:
         return None, None, None, (dx0, dy0, dx1, dy1)
+    integer_shift = np.rint(translation).astype(np.int64)
+    if (np.allclose(linear, np.eye(2), rtol=0, atol=1e-10)
+            and np.all(np.abs(translation - integer_shift) < 1e-8)):
+        return _integer_translated_crop(
+            patch, alpha, x0, y0, dx0, dy0, (dx1 - dx0, dy1 - dy0),
+            int(integer_shift[0]), int(integer_shift[1]), stroke.opacity,
+        )
     local = full_matrix.copy()
     local[:, 2] += linear @ np.asarray([x0, y0], np.float64)
     local[:, 2] -= np.asarray([dx0, dy0], np.float64)
@@ -1347,6 +1509,127 @@ def transformed_object_crop(
     )
     warped_alpha = np.clip(warped_alpha * float(np.clip(stroke.opacity, 0.0, 1.0)), 0.0, 1.0)
     return warped_source, warped_alpha, warped_validity, (dx0, dy0, dx1, dy1)
+
+
+def _integer_translated_crop(
+    patch: np.ndarray, alpha: np.ndarray, source_x0: int, source_y0: int,
+    dest_x0: int, dest_y0: int, size: tuple[int, int],
+    shift_x: int, shift_y: int, opacity: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
+    """Paste a source ROI at exact integer coordinates without three affine warps."""
+    dest_width, dest_height = size
+    result = np.zeros((dest_height, dest_width, *patch.shape[2:]), dtype=patch.dtype)
+    result_alpha = np.zeros((dest_height, dest_width), np.float32)
+    validity = np.zeros_like(result_alpha)
+    target_x = source_x0 + shift_x - dest_x0
+    target_y = source_y0 + shift_y - dest_y0
+    src_x0, src_y0 = max(0, -target_x), max(0, -target_y)
+    src_x1 = min(patch.shape[1], dest_width - target_x)
+    src_y1 = min(patch.shape[0], dest_height - target_y)
+    if src_x1 > src_x0 and src_y1 > src_y0:
+        x0, y0 = target_x + src_x0, target_y + src_y0
+        x1, y1 = x0 + src_x1 - src_x0, y0 + src_y1 - src_y0
+        result[y0:y1, x0:x1] = patch[src_y0:src_y1, src_x0:src_x1]
+        result_alpha[y0:y1, x0:x1] = alpha[src_y0:src_y1, src_x0:src_x1]
+        validity[y0:y1, x0:x1] = 1.0
+    result_alpha *= float(np.clip(opacity, 0, 1))
+    return result, result_alpha, validity, (
+        dest_x0, dest_y0, dest_x0 + dest_width, dest_y0 + dest_height,
+    )
+
+
+def transformed_group_crop(
+    source: np.ndarray, strokes: list[Stroke], indices: list[int],
+    *, bounds_only: bool = False, auto_optimize: bool = True, fast: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, tuple[int, int, int, int]] | None:
+    """Warp one connected meteor's ordered paint/erase union about one pivot."""
+    height, width = source.shape[:2]
+    representative = next((strokes[i] for i in indices if not strokes[i].erase), None)
+    if representative is None:
+        return None
+    prepared = []
+    for item in strokes:
+        item = auto_optimized_stroke(item, auto_optimize)
+        if item.erase:
+            prepared.append(item)
+        else:
+            contraction = 1.0 - float(np.clip(item.mask_choke, 0, 80)) / 100.0
+            prepared.append(replace(
+                item, width=max(1, round(item.width * contraction)),
+                feather=round(item.feather * contraction),
+            ))
+    if bounds_only:
+        source_boxes = []
+        for index in indices:
+            item = prepared[index]
+            if item.erase or not item.points:
+                continue
+            radius = (item.width + item.feather * 4) * brush_shape_extent(item)
+            pixels = [(x * (width - 1), y * (height - 1)) for x, y in item.points]
+            source_boxes.append((
+                max(0, int(min(x for x, _ in pixels) - radius)),
+                max(0, int(min(y for _, y in pixels) - radius)),
+                min(width, int(max(x for x, _ in pixels) + radius + 1)),
+                min(height, int(max(y for _, y in pixels) + radius + 1)),
+            ))
+        if not source_boxes:
+            return None
+        x0, y0 = min(box[0] for box in source_boxes), min(box[1] for box in source_boxes)
+        x1, y1 = max(box[2] for box in source_boxes), max(box[3] for box in source_boxes)
+    else:
+        built = union_group_mask(
+            prepared, indices, width, height,
+            lambda item, w, h: build_mask_crop([item], w, h),
+        )
+        if built is None:
+            return None
+        alpha, (x0, y0, x1, y1) = built
+    all_points = [point for i in indices if not strokes[i].erase for point in strokes[i].points]
+    points = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in all_points], dtype=np.float64)
+    center = np.asarray([
+        representative.group_pivot_x * (width - 1), representative.group_pivot_y * (height - 1),
+    ], dtype=np.float64) if representative.group_pivot_x is not None and representative.group_pivot_y is not None else points.mean(axis=0)
+    direction = points[-1] - points[0] if len(points) > 1 else np.asarray([1.0, 0.0])
+    theta = (np.deg2rad(representative.group_axis_angle)
+             if representative.group_axis_angle is not None else float(np.arctan2(direction[1], direction[0])))
+    def rot(angle: float) -> np.ndarray:
+        return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float64)
+    axis = rot(theta)
+    linear = rot(np.deg2rad(representative.rotation)) @ axis @ np.diag([
+        max(0.05, representative.length_scale), max(0.05, representative.width_scale),
+    ]) @ axis.T
+    translation = center + np.asarray([representative.offset_x, representative.offset_y]) - linear @ center
+    corners = np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
+    warped = corners @ linear.T + translation
+    dx0 = max(0, int(np.floor(warped[:, 0].min())) - 2)
+    dy0 = max(0, int(np.floor(warped[:, 1].min())) - 2)
+    dx1 = min(width, int(np.ceil(warped[:, 0].max())) + 2)
+    dy1 = min(height, int(np.ceil(warped[:, 1].max())) + 2)
+    if dx1 <= dx0 or dy1 <= dy0:
+        return None
+    if bounds_only:
+        return None, None, None, (dx0, dy0, dx1, dy1)
+    patch = source[y0:y1, x0:x1]
+    if representative.star_removal > 0:
+        local_points = [(x * (width - 1) - x0, y * (height - 1) - y0) for x, y in all_points]
+        patch = remove_mask_stars(patch, alpha, local_points, representative.width, representative.star_removal)
+    size = (dx1 - dx0, dy1 - dy0)
+    integer_shift = np.rint(translation).astype(np.int64)
+    if (np.allclose(linear, np.eye(2), rtol=0, atol=1e-10)
+            and np.all(np.abs(translation - integer_shift) < 1e-8)):
+        return _integer_translated_crop(patch, alpha, x0, y0, dx0, dy0, size,
+                                        int(integer_shift[0]), int(integer_shift[1]),
+                                        representative.opacity)
+    local = np.column_stack((linear, translation)).astype(np.float64)
+    local[:, 2] += linear @ np.asarray([x0, y0], np.float64) - np.asarray([dx0, dy0], np.float64)
+    source_patch = cv2.warpAffine(patch, local, size,
+                                  flags=cv2.INTER_LINEAR if fast else cv2.INTER_LANCZOS4,
+                                  borderMode=cv2.BORDER_CONSTANT)
+    warped_alpha = cv2.warpAffine(alpha, local, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    validity = cv2.warpAffine(np.ones(alpha.shape, np.float32), local, size,
+                              flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    warped_alpha = np.clip(warped_alpha * float(np.clip(representative.opacity, 0, 1)), 0, 1)
+    return source_patch, warped_alpha, validity, (dx0, dy0, dx1, dy1)
 
 
 def transformed_mask_crop(
@@ -1380,7 +1663,7 @@ def transformed_mask_crop(
 
 def auto_optimized_stroke(stroke: Stroke, enabled: bool = True) -> Stroke:
     """Return a non-destructive mask clone with a safe full-resolution feather."""
-    if not enabled or not stroke.auto_blend_enabled or stroke.erase:
+    if not enabled or not stroke.auto_blend_enabled or stroke.erase or stroke.feather_manual:
         return stroke
     recommended = (
         int(stroke.auto_feather) if stroke.auto_feather is not None
@@ -1401,8 +1684,8 @@ def remove_local_background_cast(
     amount = float(np.clip(strength / 100.0, 0.0, 1.0))
     if amount <= 0.0:
         return source.astype(np.float32)
-    src = source.astype(np.float32)
-    dst = base.astype(np.float32)
+    src = source.astype(np.float32, copy=False)
+    dst = base.astype(np.float32, copy=False)
     difference = src - dst
     height, width = alpha.shape
     valid = np.ones_like(alpha, dtype=bool) if validity is None else validity > 0.98
@@ -1425,17 +1708,21 @@ def remove_local_background_cast(
         nx = (xs.astype(np.float32) / max(1, width - 1) - 0.5) * 2.0
         ny = (ys.astype(np.float32) / max(1, height - 1) - 0.5) * 2.0
         design = np.column_stack((np.ones_like(nx), nx, ny))
-        grid_y, grid_x = np.mgrid[0:height, 0:width].astype(np.float32)
-        grid_x = (grid_x / max(1, width - 1) - 0.5) * 2.0
-        grid_y = (grid_y / max(1, height - 1) - 0.5) * 2.0
-        grid = np.stack((np.ones_like(grid_x), grid_x, grid_y), axis=-1)
         correction = np.empty_like(difference)
-        # All three colour channels share the same design matrix. Factor it
-        # once with three right-hand sides instead of repeating the SVD.
-        coefficients, *_ = np.linalg.lstsq(design, samples, rcond=None)
-        predicted_channels = grid @ coefficients
+        # Solve the same three-channel affine fit from its 3x3 sufficient
+        # statistics. A large ROI previously sent hundreds of thousands of
+        # rows through SVD and allocated a full HxWx3 coordinate grid.
+        design64 = design.astype(np.float64)
+        gram = design64.T @ design64
+        if np.linalg.cond(gram) < 1e8:
+            coefficients = np.linalg.solve(gram, design64.T @ samples.astype(np.float64))
+        else:
+            coefficients, *_ = np.linalg.lstsq(design, samples, rcond=None)
+        grid_x = ((np.arange(width, dtype=np.float32) / max(1, width - 1) - 0.5) * 2.0)[None, :]
+        grid_y = ((np.arange(height, dtype=np.float32) / max(1, height - 1) - 0.5) * 2.0)[:, None]
         for channel in range(3):
-            predicted = predicted_channels[..., channel]
+            predicted = (coefficients[0, channel] + coefficients[1, channel] * grid_x
+                         + coefficients[2, channel] * grid_y)
             low, high = np.percentile(samples[:, channel], (8.0, 92.0))
             correction[..., channel] = np.clip(predicted, low, high)
     return src - correction * amount
@@ -1443,6 +1730,7 @@ def remove_local_background_cast(
 
 def analyze_meteor_blend_parameters(
     source: np.ndarray, base: np.ndarray, stroke: Stroke, strength: str = "标准",
+    group_strokes: list[Stroke] | None = None,
 ) -> dict[str, float | int | str]:
     """Measure one meteor at full resolution and derive non-destructive blend settings."""
     profiles = {
@@ -1457,7 +1745,16 @@ def analyze_meteor_blend_parameters(
     # Auto-detected strokes already carry a transverse-profile feather. Respect
     # that measured value instead of expanding it again from total mask width.
     measured.auto_feather = max(3, int(round(max(3, stroke.feather) * profile["feather"])))
-    transformed = transformed_object_crop(source, auto_optimized_stroke(measured, True))
+    if group_strokes and len(group_strokes) > 1:
+        measured_group = [replace(
+            item, points=item.points.copy(), auto_blend_enabled=True,
+            auto_feather=max(3, int(round(max(3, item.feather) * profile["feather"]))),
+        ) for item in group_strokes]
+        transformed = transformed_group_crop(
+            source, measured_group, list(range(len(measured_group))), auto_optimize=True,
+        )
+    else:
+        transformed = transformed_object_crop(source, auto_optimized_stroke(measured, True))
     if transformed is None:
         return {
             "strength": profile_name, "black_point": 0.75,
@@ -1504,7 +1801,7 @@ def analyze_meteor_blend_parameters(
 
 def dominant_meteor_signal_gate(
     positive_signal: np.ndarray, alpha: np.ndarray, stroke: Stroke,
-    cleanup_strength: float = 70.0,
+    cleanup_strength: float = 70.0, *, linked_group: bool = False,
 ) -> np.ndarray:
     """Keep the meteor while applying an automatic Lighten/Levels-style cutoff."""
     luminance = (
@@ -1593,6 +1890,7 @@ def dominant_meteor_signal_gate(
     # axis. This protects aligned weak head/tail pixels without admitting
     # unrelated blocks elsewhere in a broad hand-painted mask.
     protected = dominant.copy()
+    weak_corridor_weight = None
     dominant_y, dominant_x = np.nonzero(dominant)
     if len(stroke.points) >= 2 and len(dominant_x) >= 5:
         coordinates = np.column_stack((dominant_x, dominant_y)).astype(np.float32)
@@ -1658,14 +1956,29 @@ def dominant_meteor_signal_gate(
                     & (projection_index < chosen_run[1])
                 )
                 protected |= (weak_pixels & axial_support).astype(np.uint8)
+                if np.any(protected != dominant):
+                    # Only the gain from the weak-tail branch needs this narrow
+                    # corridor. The original bright core keeps its normal soft
+                    # support, including off-axis pixels already accepted there.
+                    trusted_radius = float(np.clip(
+                        stroke.width * max(0.05, stroke.width_scale) * 0.14,
+                        1.5, 3.0,
+                    ))
+                    weak_corridor_weight = np.clip(
+                        trusted_radius + 0.5 - across, 0.0, 1.0,
+                    ).astype(np.float32)
     radius = int(np.clip(round(max(2.0, stroke.width * stroke.width_scale) * 0.32), 2, 18))
     kernel_size = radius * 2 + 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    support = cv2.dilate(protected, kernel).astype(np.float32)
     sigma = max(0.8, radius * 0.45)
-    support = cv2.GaussianBlur(support, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    if float(support.max()) > 0:
-        support /= float(support.max())
+    def soft_support(mask: np.ndarray) -> np.ndarray:
+        result = cv2.dilate(mask, kernel).astype(np.float32)
+        result = cv2.GaussianBlur(result, (0, 0), sigmaX=sigma, sigmaY=sigma)
+        peak = float(result.max())
+        if peak > 0:
+            result /= peak
+        return result
+    support = soft_support(dominant)
     # Reproduce the article's "Lighten + Levels + soft black mask" stage. RGB
     # channel-wise positive residuals alone retain weak magenta/green blocks;
     # one luminance gate removes those blocks without changing meteor colour.
@@ -1687,7 +2000,9 @@ def dominant_meteor_signal_gate(
     if extra > 0:
         levels = levels ** (1.0 + extra)
     tonal_gate = (1.0 - amount) + amount * levels
-    if np.any(protected != dominant):
+    baseline_gate = support * tonal_gate
+    if weak_corridor_weight is not None:
+        support = soft_support(protected)
         tail_floor = cv2.GaussianBlur(
             protected.astype(np.float32), (0, 0), sigmaX=1.15
         )
@@ -1697,9 +2012,16 @@ def dominant_meteor_signal_gate(
         # checks above. Do not run them through the 2.7%-at-default dark-end
         # gate again, or a complete hand-painted trail becomes core-only.
         tonal_gate = np.maximum(tonal_gate, tail_floor * 0.32)
+        extended_gate = support * tonal_gate
+        if not linked_group:
+            return np.clip(extended_gate, 0.0, 1.0)
+        return np.clip(
+            baseline_gate + np.maximum(extended_gate - baseline_gate, 0.0)
+            * weak_corridor_weight, 0.0, 1.0,
+        )
     # Alpha is applied later by the compositor. Geometry and tonal rejection
     # belong here; multiplying alpha again would dim the bright core twice.
-    return np.clip(support * tonal_gate, 0.0, 1.0)
+    return np.clip(baseline_gate, 0.0, 1.0)
 
 
 def auto_signal_needs_fallback(
@@ -1727,7 +2049,9 @@ def adjust_composite_base_exposure(
 ) -> np.ndarray:
     """Adjust only the clean base while preserving the extracted meteor signal."""
     if abs(float(exposure_ev)) < 1e-6:
-        return composite.copy()
+        # The caller owns the composite. A zero-EV display needs no 8K copy;
+        # write paths that need isolation already allocate their own result.
+        return composite
     clip_max = 65535.0 if composite.dtype == np.uint16 or base.dtype == np.uint16 else 255.0
     base_float = base.astype(np.float32)
     signal = composite.astype(np.float32) - base_float
@@ -1749,6 +2073,8 @@ def compose_meteor_objects(
     background_cleanup: float = 70.0,
     auto_optimize: bool = True,
     *, background: np.ndarray | None = None,
+    canvas_origin: tuple[int, int] | None = None,
+    context_base: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     clip_max = 65535.0 if base.dtype == np.uint16 or source.dtype == np.uint16 else 255.0
     # Keep the full frame in its native dtype. Only small meteor patches become
@@ -1759,21 +2085,74 @@ def compose_meteor_objects(
     union = np.zeros((height, width), np.float16)
     ordered_strokes = list(strokes)
     erase_after_cache: dict[tuple[int, ...], tuple[np.ndarray, tuple[int, int, int, int]] | None] = {}
+    completed_groups: set[str] = set()
     for stroke_index, stroke in enumerate(ordered_strokes):
         if stroke.erase:
             continue
-        composite_stroke = auto_optimized_stroke(stroke, auto_optimize)
-        transformed = transformed_object_crop(source, composite_stroke)
+        group_id = stroke.group_id
+        group_indices = (
+            [index for index, item in enumerate(ordered_strokes) if item.group_id == group_id]
+            if group_id is not None else [stroke_index]
+        )
+        grouped = group_id is not None and len(group_indices) > 1
+        linked_group = sum(
+            bool(ordered_strokes[index].points) and not ordered_strokes[index].erase
+            for index in group_indices
+        ) > 1
+        if grouped and group_id in completed_groups:
+            continue
+        if grouped:
+            completed_groups.add(group_id)
+            group_points = [point for index in group_indices if not ordered_strokes[index].erase
+                            for point in ordered_strokes[index].points]
+            composite_stroke = replace(auto_optimized_stroke(stroke, auto_optimize), points=group_points)
+            transformed = transformed_group_crop(
+                source, ordered_strokes, group_indices, auto_optimize=auto_optimize,
+            )
+        else:
+            composite_stroke = auto_optimized_stroke(stroke, auto_optimize)
+            transformed = transformed_object_crop(source, composite_stroke)
         if transformed is None:
             continue
         source_patch, alpha, validity, (x0, y0, x1, y1) = transformed
+        object_blend = blend_mode if stroke.blend_mode_override is None else stroke.blend_mode_override
+        # Local edits write only their changed rectangle, but fitting and
+        # signal gates must see the whole meteor against the clean full base.
+        full_context = (
+            canvas_origin is not None and context_base is not None
+            and blend_kind(object_blend) != 'legacy'
+        )
+        if full_context:
+            origin_x, origin_y = canvas_origin
+            if x1 <= origin_x or y1 <= origin_y or x0 >= origin_x + width or y0 >= origin_y + height:
+                continue
+        elif canvas_origin is not None:
+            origin_x, origin_y = canvas_origin
+            x0, x1 = x0 - origin_x, x1 - origin_x
+            y0, y1 = y0 - origin_y, y1 - origin_y
+            # A long transformed trail may only partly overlap a local write
+            # ROI. Keep the source, alpha and validity windows aligned with the
+            # clipped destination; negative NumPy slices silently wrap instead.
+            cx0, cy0 = max(0, x0), max(0, y0)
+            cx1, cy1 = min(width, x1), min(height, y1)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            sx0, sy0 = cx0 - x0, cy0 - y0
+            sx1, sy1 = sx0 + cx1 - cx0, sy0 + cy1 - cy0
+            source_patch = source_patch[sy0:sy1, sx0:sx1]
+            alpha = alpha[sy0:sy1, sx0:sx1]
+            validity = validity[sy0:sy1, sx0:sx1]
+            x0, y0, x1, y1 = cx0, cy0, cx1, cy1
         # Mask edits are chronological, like Photoshop: an eraser affects paint
         # that existed before it, while a later brush stroke can paint the area
         # back. The old implementation combined every eraser last, making it
         # impossible to supplement a mask after any erase operation.
         later_eraser_indices = tuple(
             index for index in range(stroke_index + 1, len(ordered_strokes))
-            if ordered_strokes[index].erase
+            if ordered_strokes[index].erase and (
+                ordered_strokes[index].group_id is None
+                or (not grouped and ordered_strokes[index].group_id == group_id)
+            )
         )
         if later_eraser_indices:
             cache_key = later_eraser_indices
@@ -1784,11 +2163,15 @@ def compose_meteor_objects(
                                 points=ordered_strokes[index].points.copy())
                         for index in later_eraser_indices
                     ],
-                    width, height,
+                    source.shape[1] if canvas_origin is not None else width,
+                    source.shape[0] if canvas_origin is not None else height,
                 )
             erased = erase_after_cache[cache_key]
             if erased is not None:
                 erase_crop, (ex0, ey0, ex1, ey1) = erased
+                if canvas_origin is not None and not full_context:
+                    ex0, ex1 = ex0 - origin_x, ex1 - origin_x
+                    ey0, ey1 = ey0 - origin_y, ey1 - origin_y
                 ox0, oy0 = max(x0, ex0), max(y0, ey0)
                 ox1, oy1 = min(x1, ex1), min(y1, ey1)
                 if ox1 > ox0 and oy1 > oy0:
@@ -1800,8 +2183,10 @@ def compose_meteor_objects(
         # Every meteor must be extracted against the same immutable clean base.
         # Using ``result`` here made local matching and brightness depend on the
         # hidden stroke order whenever two transformed masks overlapped.
-        object_blend = blend_mode if stroke.blend_mode_override is None else stroke.blend_mode_override
-        base_patch = (extraction_base if blend_kind(object_blend) != 'legacy' else base)[y0:y1, x0:x1]
+        base_patch = (
+            context_base[y0:y1, x0:x1] if full_context else
+            (extraction_base if blend_kind(object_blend) != 'legacy' else base)[y0:y1, x0:x1]
+        )
         raw_source = source_patch.astype(np.float32)
         object_cleanup = (
             stroke.background_cleanup_override
@@ -1844,17 +2229,23 @@ def compose_meteor_objects(
             )
         )
         gain = float(np.clip(object_brightness / 100.0, 0.0, 4.0))
-        scaled_positive = positive * gain
+        scaled_positive = positive if gain == 1.0 else positive * gain
         object_saturation = 100.0 if stroke.saturation_override is None else stroke.saturation_override
         saturation = float(np.clip(object_saturation / 100.0, 0.0, 3.0))
-        signal_luma = (
-            scaled_positive[..., 0] * 0.0722
-            + scaled_positive[..., 1] * 0.7152
-            + scaled_positive[..., 2] * 0.2126
-        )[..., None]
-        scaled_positive = np.clip(signal_luma + (scaled_positive - signal_luma) * saturation, 0.0, clip_max)
+        if saturation != 1.0:
+            signal_luma = (
+                scaled_positive[..., 0] * 0.0722
+                + scaled_positive[..., 1] * 0.7152
+                + scaled_positive[..., 2] * 0.2126
+            )[..., None]
+            scaled_positive = np.clip(
+                signal_luma + (scaled_positive - signal_luma) * saturation, 0.0, clip_max,
+            )
+        elif gain != 1.0:
+            scaled_positive = np.clip(scaled_positive, 0.0, clip_max)
         signal_gate = dominant_meteor_signal_gate(
-            scaled_positive, alpha, stroke, object_cleanup
+            scaled_positive, alpha, composite_stroke, object_cleanup,
+            linked_group=linked_group,
         )
         scaled_positive *= signal_gate[..., None]
         if auto_optimize or stroke.black_point_override is not None:
@@ -1930,7 +2321,8 @@ def compose_meteor_objects(
                 0.0, clip_max,
             )
             fallback_gate = dominant_meteor_signal_gate(
-                fallback_positive, alpha, stroke, fallback_cleanup
+                fallback_positive, alpha, composite_stroke, fallback_cleanup,
+                linked_group=linked_group,
             )
             fallback_positive *= fallback_gate[..., None]
             fallback_isolated = (
@@ -2003,8 +2395,18 @@ def compose_meteor_objects(
                 # faint tail smooth. This compensates for alpha and resampling loss.
                 opacity_ceiling = float(np.clip(stroke.opacity, 0, 1)) if blend_kind(object_blend) != 'legacy' else 1.0
                 effective_alpha = alpha + (opacity_ceiling - alpha) * highlight
-        a = effective_alpha[..., None]
-        blended = base_patch * (1.0 - a) + candidate * a
+        if full_context:
+            cx0, cy0 = max(x0, origin_x), max(y0, origin_y)
+            cx1, cy1 = min(x1, origin_x + width), min(y1, origin_y + height)
+            sx0, sy0 = cx0 - x0, cy0 - y0
+            sx1, sy1 = sx0 + cx1 - cx0, sy0 + cy1 - cy0
+            scaled_positive = scaled_positive[sy0:sy1, sx0:sx1]
+            effective_alpha = effective_alpha[sy0:sy1, sx0:sx1]
+            alpha = alpha[sy0:sy1, sx0:sx1]
+            x0, y0, x1, y1 = cx0 - origin_x, cy0 - origin_y, cx1 - origin_x, cy1 - origin_y
+        if blend_kind(object_blend) == 'legacy':
+            a = effective_alpha[..., None]
+            blended = base_patch * (1.0 - a) + candidate * a
         # New modes accumulate isolated signal with the chosen blend formula;
         # existing projects retain the original maximum-lighten merge.
         destination = result[y0:y1, x0:x1]
@@ -2026,6 +2428,8 @@ def compose_meteor_sources(
     base: np.ndarray,
     strokes: Iterable[Stroke],
     *settings, background: np.ndarray | None = None,
+    canvas_origin: tuple[int, int] | None = None,
+    context_base: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Composite one photograph whose meteors may use different pixel sources.
 
@@ -2045,7 +2449,10 @@ def compose_meteor_sources(
         if not any(not item.erase and item.points for item in selected):
             continue
         source_result, source_mask = compose_meteor_objects(
-            sources[mode], result if accumulates else base, selected, *settings, background=base if background is None else background
+            sources[mode], result if accumulates else base, selected, *settings,
+            background=base if background is None else background,
+            canvas_origin=canvas_origin,
+            context_base=context_base,
         )
         result = source_result if accumulates else np.maximum(result, source_result)
         union = np.maximum(union, source_mask)
@@ -2091,7 +2498,12 @@ class MeteorComposer(tk.Tk):
         self.exact_preview_status = tk.StringVar(value="精准预览：自动")
         self.preview_quality_status = tk.StringVar(value="当前画布：原始像素")
         self.selected_object_summary = tk.StringVar(value="尚未选择流星")
-        self.selected_override_enabled = tk.BooleanVar(value=False)
+        self.selected_source_labels = {
+            name: tk.StringVar(value=name) for name in (
+                "亮度%", "背景净化", "饱和度%", "蒙版内去星%", "蒙版收缩%",
+                "黑场", "保持亮部", "局部曝光/颜色匹配", "混合方式", "羽化px",
+            )
+        }
         self.selected_brightness = tk.IntVar(value=100)
         self.selected_cleanup = tk.IntVar(value=70)
         self.selected_saturation = tk.IntVar(value=100)
@@ -2196,7 +2608,9 @@ class MeteorComposer(tk.Tk):
         self.canvas_image_shape: tuple[int, int] | None = None
         self.canvas_pan_start: tuple[int, int, float, float] | None = None
         self.canvas_pan_with_left = False
+        self.canvas_pan_button: int | None = None
         self.space_pan_held = False
+        self.hand_tool = tk.BooleanVar(value=False)
         self.canvas_interactive_after_id: str | None = None
         self.canvas_refine_after_id: str | None = None
         self.last_viewport_render_source = "none"
@@ -2235,15 +2649,30 @@ class MeteorComposer(tk.Tk):
         self.live_erase_stroke: Stroke | None = None
         self.last_live_render = 0.0
         self.shift_anchors: dict[str, tuple[float, float]] = {}
+        self.pending_batch_source: tuple[int, str, str] | None = None
         self.cursor_position: tuple[float, float] | None = None
         self.cursor_items: list[int] = []
         self.last_candidate_hover_time = 0.0
         self.last_candidate_hover_position: tuple[float, float] | None = None
         self.alt_previous_mode: str | None = None
+        # Tk's event.state uses a different Alt/Option bit on each windowing
+        # system: Windows ALT_MASK, Aqua Mod2, X11 usually Mod1. On Windows
+        # 0x0008 is NumLock, not Alt (TkWinGetModifierState).
+        windowing_system = self.tk.call("tk", "windowingsystem")
+        self.alt_state_mask = {"win32": 0x20000, "aqua": 0x0010}.get(windowing_system, 0x0008)
+        # (selected tool, starting width, starting screen x, mouse button).
+        # Alt temporarily reverses edit_mode, so size adjustment must retain
+        # the tool selected before Alt was pressed.
+        self.size_drag: tuple[str, int, int, int] | None = None
+        self.size_drag_origin: tuple[float, float] | None = None
         self.active_action_index = -1
         self.context_stroke_index: int | None = None
         self.context_highlight: int | None = None
         self.selected_object: tuple[str, int] | None = None
+        # The first click selects a meteor; later drags edit its mask.  The
+        # inspector exposes a separate move tool for deliberate transforms.
+        self.selected_canvas_tool = tk.StringVar(value="move")
+        self.active_selected_mask: tuple[str, int] | None = None
         self.object_drag_mode: str | None = None
         self.object_drag_start: tuple[float, float] | None = None
         self.object_drag_original: Stroke | None = None
@@ -2404,9 +2833,27 @@ class MeteorComposer(tk.Tk):
         ttk.Button(exact_bar, text="1:1", width=4, command=self._canvas_actual_size).pack(side="right", padx=(4, 0))
         ttk.Button(exact_bar, text="+", width=3, command=lambda: self._canvas_zoom_by(1.25)).pack(side="right", padx=(4, 0))
         ttk.Button(exact_bar, text="−", width=3, command=lambda: self._canvas_zoom_by(1 / 1.25)).pack(side="right")
+        self.hand_tool_button = ttk.Checkbutton(
+            exact_bar, text="手型平移", variable=self.hand_tool, command=self._hand_tool_changed,
+        )
+        self.hand_tool_button.pack(side="right", padx=(0, 5))
         ttk.Label(exact_bar, textvariable=self.canvas_zoom_label).pack(side="right", padx=(8, 4))
-        self.canvas = tk.Canvas(center, background="#181818", cursor="none", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
+        canvas_host = ttk.Frame(center)
+        canvas_host.pack(fill="both", expand=True)
+        canvas_host.grid_rowconfigure(0, weight=1)
+        canvas_host.grid_columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(canvas_host, background="#181818", cursor="none", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.canvas_y_scrollbar = ttk.Scrollbar(
+            canvas_host, orient="vertical", command=lambda *args: self._canvas_scroll("y", *args),
+        )
+        self.canvas_y_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.canvas_x_scrollbar = ttk.Scrollbar(
+            canvas_host, orient="horizontal", command=lambda *args: self._canvas_scroll("x", *args),
+        )
+        self.canvas_x_scrollbar.grid(row=1, column=0, sticky="ew")
+        ttk.Frame(canvas_host).grid(row=1, column=1, sticky="nsew")
+        self._update_canvas_scrollbars()
         self.canvas.bind("<Configure>", self._canvas_configure)
         self.canvas.bind("<Motion>", self._cursor_motion)
         self.canvas.bind("<Leave>", self._cursor_leave)
@@ -2425,9 +2872,19 @@ class MeteorComposer(tk.Tk):
         self.bind_class(pointer_tag, "<ButtonPress-1>", self._stroke_start)
         self.bind_class(pointer_tag, "<B1-Motion>", self._stroke_move)
         self.bind_class(pointer_tag, "<ButtonRelease-1>", self._stroke_end)
+        self.bind_class(pointer_tag, "<ButtonPress-3>", self._size_drag_right_press)
+        self.bind_class(pointer_tag, "<B3-Motion>", self._size_drag_right_move)
+        self.bind_class(pointer_tag, "<ButtonRelease-3>", self._size_drag_right_release)
         # A release can be delivered to another widget when rendering takes long
         # enough for the pointer to leave the canvas. Catch it application-wide.
         self.bind_all("<ButtonRelease-1>", self._global_pointer_release, add=True)
+        self.bind_all("<ButtonRelease-1>", self._global_pan_release, add=True)
+        self.bind_all("<ButtonRelease-2>", self._global_pan_release, add=True)
+        self.bind_all("<ButtonRelease-1>", self._global_size_drag_release, add=True)
+        self.bind_all("<ButtonRelease-3>", self._global_size_drag_release, add=True)
+        self.bind_all("<FocusOut>", self._size_drag_focus_out, add=True)
+        self.bind_all("<FocusOut>", self._pan_focus_out, add=True)
+        self.bind_all("<FocusOut>", self._mask_hold_focus_out, add=True)
         self.bind_all("<KeyPress-space>", self._space_pan_press, add=True)
         self.bind_all("<KeyRelease-space>", self._space_pan_release, add=True)
         self.canvas.bind("<Button-3>", self._show_mask_menu)
@@ -2436,13 +2893,11 @@ class MeteorComposer(tk.Tk):
         self.mask_menu.add_command(label="删除整条蒙版", command=self._delete_context_stroke)
         self.mask_menu.add_command(label="锁定这条蒙版", command=self._toggle_context_lock)
         self.mask_menu.add_command(label="进入预览直接移动／旋转／拉伸", command=self._transform_context_stroke)
+        self.mask_menu.add_command(label="还原原始位置／形态", command=self._restore_context_stroke_geometry)
         self.object_menu = tk.Menu(self, tearoff=0)
         self.object_menu.add_command(label="删除这颗流星", command=self._delete_selected_object)
         self.object_menu.add_command(label="一键恢复原始位置／形态", command=self._reset_selected_object)
         self.object_menu.add_command(label="精确变换参数…", command=self._transform_selected_object)
-        self.object_menu.add_separator()
-        self.object_menu.add_command(label="使用对齐图", command=lambda: self._set_selected_source_mode("aligned"))
-        self.object_menu.add_command(label="使用原始图", command=lambda: self._set_selected_source_mode("original"))
 
         self.control_notebook = ttk.Notebook(inspector)
         self.control_notebook.pack(fill="both", expand=True, pady=(0, 5))
@@ -2450,6 +2905,8 @@ class MeteorComposer(tk.Tk):
         mask_tools = ttk.Frame(self.control_notebook, padding=8)
         blend_tools = ttk.Frame(self.control_notebook, padding=8)
         selected_tools = ttk.Frame(self.control_notebook, padding=8)
+        selected_body = ttk.Frame(selected_tools)
+        selected_body.pack(fill="x")
         history_tools = ttk.Frame(self.control_notebook, padding=8)
         self.mask_tools_tab = mask_tools
         self.blend_tools_tab = blend_tools
@@ -2481,8 +2938,8 @@ class MeteorComposer(tk.Tk):
         self.history_tree.bind("<<TreeviewSelect>>", self._history_selection_changed)
 
         ttk.Label(mask_tools, text="当前工具", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(mask_tools, text="B ✎ 画笔", variable=self.edit_mode, value="paint", command=self._tool_settings_changed).grid(row=0, column=1, padx=4)
-        ttk.Radiobutton(mask_tools, text="E ▱ 橡皮擦", variable=self.edit_mode, value="erase", command=self._tool_settings_changed).grid(row=0, column=2, padx=(0, 12))
+        ttk.Radiobutton(mask_tools, text="B ✎ 画笔", variable=self.edit_mode, value="paint", command=self._selected_tool_changed).grid(row=0, column=1, padx=4)
+        ttk.Radiobutton(mask_tools, text="E ▱ 橡皮擦", variable=self.edit_mode, value="erase", command=self._selected_tool_changed).grid(row=0, column=2, padx=(0, 12))
         ttk.Label(mask_tools, text="画笔宽度").grid(row=0, column=3)
         ttk.Scale(mask_tools, from_=2, to=100, variable=self.brush_width, orient="horizontal", command=lambda _v: self._tool_settings_changed()).grid(row=0, column=4, sticky="ew", padx=5)
         ttk.Label(mask_tools, textvariable=self.brush_width, width=4).grid(row=0, column=5)
@@ -2512,7 +2969,7 @@ class MeteorComposer(tk.Tk):
 
         scope_row = ttk.Frame(blend_tools)
         scope_row.pack(fill="x")
-        ttk.Label(scope_row, text="作用范围：全局默认", style="Heading.TLabel").pack(side="left")
+        ttk.Label(scope_row, text="全局默认：仅影响未自定项", style="Heading.TLabel").pack(side="left")
         ttk.Checkbutton(scope_row, text="局部曝光/颜色匹配", variable=self.default_match_exposure, command=self._match_exposure_default_changed).pack(side="left", padx=(8, 0))
         ttk.Checkbutton(scope_row, text="保持流星亮部", variable=self.default_preserve_brightness, command=self._brightness_default_changed).pack(side="left", padx=(8, 0))
         ttk.Label(scope_row, text="当前图曝光匹配").pack(side="left", padx=(16, 4))
@@ -2522,7 +2979,8 @@ class MeteorComposer(tk.Tk):
         ttk.Checkbutton(scope_row, text="导出16位TIFF", variable=self.export_tiff).pack(side="right")
         blend_combo = ttk.Combobox(scope_row, textvariable=self.blend_mode, state="readonly", width=12, values=BLEND_MODES)
         blend_combo.pack(side="right", padx=(4, 12))
-        blend_combo.bind("<<ComboboxSelected>>", lambda _event: self._render_preview())
+        blend_combo.bind("<<ComboboxSelected>>", lambda _event: (
+            self._load_selected_object_adjustments(), self._render_preview()))
         ttk.Label(scope_row, text="合成方式").pack(side="right")
 
         curve_row = ttk.Frame(blend_tools)
@@ -2563,101 +3021,131 @@ class MeteorComposer(tk.Tk):
         ttk.Button(optimize_row, text="自动优化全部流星", command=self.auto_optimize_all).pack(side="left", padx=3)
         ttk.Label(optimize_row, text="按原尺寸逐颗分析，不修改手绘蒙版", foreground="#9aafc5").pack(side="left", padx=(12, 0))
 
-        ttk.Label(selected_tools, textvariable=self.selected_object_summary, width=20).grid(row=0, column=0, sticky="w")
-        independent = ttk.Checkbutton(
-            selected_tools, text="单颗独立设置", variable=self.selected_override_enabled,
-            command=self._selected_override_changed,
+        # The inspector is narrow. Keep every per-meteor control in three
+        # columns so the feather and restore actions remain inside the tab.
+        selected_body.columnconfigure(1, weight=1)
+        ttk.Label(selected_body, textvariable=self.selected_object_summary).grid(
+            row=0, column=0, columnspan=3, sticky="w",
         )
-        independent.grid(row=0, column=1, sticky="w", padx=(4, 10))
-        self.selected_object_controls = [independent]
+        self.selected_object_controls = []
         self.reset_selected_button = ttk.Button(
-            selected_tools, text="↶ 一键恢复原位", command=self._reset_selected_object,
+            selected_body, text="↶ 一键恢复原位", command=self._reset_selected_object,
             state="disabled",
         )
-        self.reset_selected_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0), padx=(0, 8))
-        source_mode = ttk.Combobox(
-            selected_tools, textvariable=self.selected_source_mode, state="readonly", width=13,
-            values=("对齐图", "原始图"),
-        )
-        source_mode.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0), padx=(0, 8))
-        source_mode.bind("<<ComboboxSelected>>", self._selected_source_mode_changed)
-
-        def selected_scale(column: int, label: str, variable, start: int, end: int):
-            ttk.Label(selected_tools, text=label).grid(row=0, column=column, sticky="e")
+        self.reset_selected_button.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 3))
+        selected_mask_tools = ttk.Frame(selected_body)
+        selected_mask_tools.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        for label, value in (("移动/变换", "move"), ("B 画笔", "paint"), ("E 橡皮擦", "erase")):
+            ttk.Radiobutton(
+                selected_mask_tools, text=label, value=value,
+                variable=self.selected_canvas_tool,
+                command=self._selected_canvas_tool_changed,
+            ).pack(side="left", padx=(0, 6))
+        ttk.Label(selected_body, text="补画须接触本颗有效蒙版；擦除仅作用本颗。",
+                  wraplength=300).grid(row=17, column=0, columnspan=3, sticky="w")
+        def selected_scale(row: int, label: str, variable, start: int, end: int):
+            ttk.Label(selected_body, textvariable=self.selected_source_labels[label]).grid(row=row, column=0, sticky="w")
             scale = ttk.Scale(
-                selected_tools, from_=start, to=end, variable=variable, orient="horizontal",
+                selected_body, from_=start, to=end, variable=variable, orient="horizontal",
                 state="disabled", length=80,
                 command=lambda _value, edited=variable: self._selected_adjustment_changed(edited),
             )
-            scale.grid(row=0, column=column + 1, sticky="ew", padx=4)
-            value = ttk.Label(selected_tools, textvariable=variable, width=4)
-            value.grid(row=0, column=column + 2)
+            scale.grid(row=row, column=1, sticky="ew", padx=4, pady=2)
+            value = ttk.Label(selected_body, textvariable=variable, width=4)
+            value.grid(row=row, column=2, sticky="e")
             self.selected_object_controls.extend((scale, value))
-            if variable is self.selected_star_removal or variable is self.selected_mask_choke:
+            if variable in (self.selected_cleanup, self.selected_star_removal, self.selected_mask_choke):
                 from action_icons import ActionHint
-                hint = ActionHint(scale, "去除轨迹两侧的点状星点；与流星亮核重叠的星点会保留。" if variable is self.selected_star_removal else "按比例收窄蒙版和羽化边缘；过高可能切掉弱尾迹。")
+                hint_text = (
+                    "仅净化所选流星周围的残余背景；过强可能削弱弱尾。"
+                    if variable is self.selected_cleanup else
+                    "去除轨迹两侧的点状星点；与流星亮核重叠的星点会保留。"
+                    if variable is self.selected_star_removal else
+                    "按比例收窄蒙版和羽化边缘；过高可能切掉弱尾迹。"
+                )
+                hint = ActionHint(scale, hint_text)
                 scale.bind('<Enter>', lambda event, h=hint: h.delay(), add=True)
                 scale.bind('<ButtonPress-1>', lambda event, h=hint: h.show(), add=True)
 
-        selected_scale(2, "亮度%", self.selected_brightness, 50, 250)
-        selected_scale(5, "背景净化", self.selected_cleanup, 0, 300)
-        selected_scale(8, "饱和度%", self.selected_saturation, 0, 200)
-        selected_scale(12, "蒙版内去星%", self.selected_star_removal, 0, 100)
-        selected_scale(15, "蒙版收缩%", self.selected_mask_choke, 0, 80)
-        ttk.Label(selected_tools, text="黑场").grid(row=3, column=2, sticky="e")
+        selected_scale(3, "亮度%", self.selected_brightness, 50, 250)
+        selected_scale(4, "背景净化", self.selected_cleanup, 0, 300)
+        selected_scale(5, "饱和度%", self.selected_saturation, 0, 200)
+        selected_scale(6, "蒙版内去星%", self.selected_star_removal, 0, 100)
+        selected_scale(7, "蒙版收缩%", self.selected_mask_choke, 0, 80)
+        ttk.Label(selected_body, textvariable=self.selected_source_labels["黑场"]).grid(row=8, column=0, sticky="w")
         black_scale = ttk.Scale(
-            selected_tools, from_=0, to=20, variable=self.selected_black_point,
+            selected_body, from_=0, to=20, variable=self.selected_black_point,
             orient="horizontal", state="disabled", length=80,
             command=self._selected_black_point_scale_changed,
         )
-        black_scale.grid(row=3, column=3, sticky="ew", padx=4)
-        black_entry = ttk.Entry(selected_tools, textvariable=self.selected_black_point_text,
+        black_scale.grid(row=8, column=1, sticky="ew", padx=4, pady=2)
+        black_entry = ttk.Entry(selected_body, textvariable=self.selected_black_point_text,
                                 width=6, state="disabled")
-        black_entry.grid(row=3, column=4, sticky="w")
+        black_entry.grid(row=8, column=2, sticky="e")
         black_entry.bind("<Return>", self._commit_selected_black_point)
         black_entry.bind("<FocusOut>", self._commit_selected_black_point)
         self.selected_object_controls.extend((black_scale, black_entry))
+        from action_icons import ActionHint
+        for black_widget in (black_scale, black_entry):
+            black_hint = ActionHint(black_widget, "仅扣除所选流星的黑场；过高可能截断弱尾。")
+            black_widget.bind("<Enter>", lambda _event, h=black_hint: h.delay(), add=True)
+            black_widget.bind("<Leave>", lambda _event, h=black_hint: h.hide(), add=True)
         preserve = ttk.Checkbutton(
-            selected_tools, text="保持亮部", variable=self.selected_preserve,
+            selected_body, textvariable=self.selected_source_labels["保持亮部"], variable=self.selected_preserve,
             state="disabled", command=lambda: self._selected_adjustment_changed(self.selected_preserve),
         )
-        preserve.grid(row=1, column=2, columnspan=2, sticky="w", pady=(5, 0))
+        preserve.grid(row=9, column=0, columnspan=3, sticky="w", pady=(4, 0))
         match = ttk.Checkbutton(
-            selected_tools, text="局部曝光/颜色匹配", variable=self.selected_match,
+            selected_body, textvariable=self.selected_source_labels["局部曝光/颜色匹配"], variable=self.selected_match,
             state="disabled", command=lambda: self._selected_adjustment_changed(self.selected_match),
         )
-        match.grid(row=1, column=4, columnspan=3, sticky="w", pady=(5, 0))
-        ttk.Label(selected_tools, text="混合方式").grid(row=1, column=7, sticky="e", pady=(5, 0))
+        match.grid(row=10, column=0, columnspan=3, sticky="w")
+        match_hint = ActionHint(match, "仅匹配所选流星与底图的局部亮度和颜色。")
+        match.bind("<Enter>", lambda _event: match_hint.delay(), add=True)
+        match.bind("<Leave>", lambda _event: match_hint.hide(), add=True)
+        ttk.Label(selected_body, textvariable=self.selected_source_labels["混合方式"]).grid(row=11, column=0, sticky="w", pady=(3, 0))
         selected_blend = ttk.Combobox(
-            selected_tools, textvariable=self.selected_blend, state="disabled", width=11,
+            selected_body, textvariable=self.selected_blend, state="disabled", width=11,
             values=BLEND_MODES,
         )
-        selected_blend.grid(row=1, column=8, sticky="w", padx=4, pady=(5, 0))
+        selected_blend.grid(row=11, column=1, columnspan=2, sticky="ew", padx=4, pady=(3, 0))
         selected_blend.bind(
             "<<ComboboxSelected>>",
             lambda _event: self._selected_adjustment_changed(self.selected_blend),
         )
-        ttk.Label(selected_tools, text="羽化px").grid(row=1, column=9, sticky="e", pady=(5, 0))
+        ttk.Label(selected_body, textvariable=self.selected_source_labels["羽化px"]).grid(row=12, column=0, sticky="w", pady=(3, 0))
         selected_feather = ttk.Scale(
-            selected_tools, from_=0, to=120, variable=self.selected_feather,
+            selected_body, from_=0, to=120, variable=self.selected_feather,
             orient="horizontal", state="disabled",
             command=lambda _value: self._selected_adjustment_changed(self.selected_feather),
         )
-        selected_feather.grid(row=1, column=10, sticky="ew", padx=4, pady=(5, 0))
-        selected_feather_value = ttk.Label(selected_tools, textvariable=self.selected_feather, width=4)
-        selected_feather_value.grid(row=1, column=11, pady=(5, 0))
+        selected_feather.grid(row=12, column=1, sticky="ew", padx=4, pady=(3, 0))
+        selected_feather_value = ttk.Label(selected_body, textvariable=self.selected_feather, width=4)
+        selected_feather_value.grid(row=12, column=2, sticky="e", pady=(3, 0))
         self.selected_object_controls.extend((preserve, match, selected_blend, selected_feather, selected_feather_value))
-        ttk.Label(selected_tools, textvariable=self.selected_auto_summary).grid(
-            row=2, column=0, columnspan=7, sticky="w", pady=(6, 0)
+        ttk.Label(selected_body, textvariable=self.selected_auto_summary, wraplength=305).grid(
+            row=13, column=0, columnspan=3, sticky="w", pady=(5, 0)
         )
-        ttk.Button(
-            selected_tools, text="恢复自动值", command=self.restore_selected_auto
-        ).grid(row=2, column=7, columnspan=2, sticky="ew", padx=3, pady=(6, 0))
-        ttk.Button(
-            selected_tools, text="恢复原始融合", command=self.restore_selected_original_blend
-        ).grid(row=2, column=9, columnspan=3, sticky="ew", padx=3, pady=(6, 0))
-        for column in (3, 6, 9, 10):
-            selected_tools.columnconfigure(column, weight=1)
+        from action_icons import ActionHint, icon_image
+        restore_row = ttk.Frame(selected_body)
+        restore_row.grid(row=14, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.selected_restore_icons = (
+            ImageTk.PhotoImage(icon_image("spark", 18), master=self),
+            ImageTk.PhotoImage(icon_image("reset", 18), master=self),
+        )
+        self.selected_restore_buttons = []
+        for icon, command, hint_text in (
+            (self.selected_restore_icons[0], self.restore_selected_auto,
+             "恢复自动融合参数；保留手绘蒙版、去星和蒙版收缩"),
+            (self.selected_restore_icons[1], self.restore_selected_original_blend,
+             "关闭当前流星的自动优化，保留手绘蒙版及单项调整"),
+        ):
+            button = ttk.Button(restore_row, image=icon, command=command, width=3)
+            button.pack(side="left", padx=(0, 5))
+            self.selected_restore_buttons.append(button)
+            hint = ActionHint(button, hint_text)
+            button.bind("<Enter>", lambda _event, h=hint: h.delay(), add=True)
+            button.bind("<Leave>", lambda _event, h=hint: h.hide(), add=True)
 
         bottom = ttk.Frame(root)
         bottom.pack(fill="x")
@@ -2667,7 +3155,7 @@ class MeteorComposer(tk.Tk):
         self.progress.pack(side="left", padx=8)
         from workspace_layout import scroll_controls
         for tab in (mask_tools, blend_tools, selected_tools):
-            scroll_controls(tab, 330)
+            scroll_controls(tab, 330, reflow=tab is not selected_tools)
         # History is already a vertically scrolling list.
         self.history_tree.column("action", width=220)
         bottom.pack_forget()
@@ -2998,14 +3486,52 @@ class MeteorComposer(tk.Tk):
         return "break"
 
     def _set_edit_mode(self, mode: str) -> None:
+        self._canvas_pan_end_event()
+        self.space_pan_held = False
+        self.hand_tool.set(False)
+        self._finish_size_drag()
+        self.alt_previous_mode = None
         self.edit_mode.set(mode)
+        if self.view_mode.get() in {"blend", "labeled"} and self.selected_object is not None:
+            self.selected_canvas_tool.set(mode)
         self._tool_settings_changed()
         self.status.set("已切换到画笔（B）" if mode == "paint" else "已切换到橡皮擦（E）")
+
+    def _selected_tool_changed(self) -> None:
+        self._canvas_pan_end_event()
+        self.space_pan_held = False
+        self.hand_tool.set(False)
+        self._finish_size_drag()
+        self.alt_previous_mode = None
+        if self.view_mode.get() in {"blend", "labeled"} and self.selected_object is not None:
+            self.selected_canvas_tool.set(self.edit_mode.get())
+        self._tool_settings_changed()
+
+    def _selected_canvas_tool_changed(self) -> None:
+        mode = self.selected_canvas_tool.get()
+        if mode in {"paint", "erase"}:
+            self.edit_mode.set(mode)
+        self._update_brush_cursor()
+        self.status.set("已选择移动/变换" if mode == "move" else
+                        ("已选择当前流星画笔" if mode == "paint" else "已选择当前流星橡皮擦"))
+
+    def _hand_tool_changed(self) -> None:
+        if self.size_drag is not None:
+            self.hand_tool.set(False)
+            return
+        if not self.hand_tool.get():
+            self._canvas_pan_end_event()
+        self._clear_candidate_hover()
+        self._update_brush_cursor()
 
     def _temporary_alt_press(self, event):
         widget_class = event.widget.winfo_class() if event.widget else ""
         if widget_class in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"}:
             return None
+        if self.size_drag is not None:
+            return "break"
+        if self.canvas_pan_start is not None or self.space_pan_held:
+            return "break"
         if self.alt_previous_mode is None and not self.active_points:
             self.alt_previous_mode = self.edit_mode.get()
             self.edit_mode.set("erase" if self.alt_previous_mode == "paint" else "paint")
@@ -3013,6 +3539,7 @@ class MeteorComposer(tk.Tk):
         return "break"
 
     def _temporary_alt_release(self, _event=None):
+        self._finish_size_drag()
         self._restore_alt_tool()
         return "break"
 
@@ -3021,6 +3548,114 @@ class MeteorComposer(tk.Tk):
             self.edit_mode.set(self.alt_previous_mode)
             self.alt_previous_mode = None
             self._tool_settings_changed()
+
+    def _mode_width_variable(self, mode: str) -> tk.IntVar:
+        return self.eraser_width if mode == "erase" else self.brush_width
+
+    def _alt_held(self, event) -> bool:
+        return bool(int(getattr(event, "state", 0)) & self.alt_state_mask)
+
+    def _size_drag_right_press(self, event):
+        if not self._alt_held(event):
+            return None  # Ordinary right-click still opens the context menu.
+        return self._start_size_drag(event, button=3)
+
+    def _size_drag_right_move(self, event):
+        if self.size_drag is None:
+            return None
+        return self._move_size_drag(event)
+
+    def _size_drag_right_release(self, event):
+        if self.size_drag is None:
+            return None
+        return self._release_size_drag(event, button=3)
+
+    def _start_size_drag(self, event, *, button: int) -> str:
+        if (self.active_points or self.object_drag_mode is not None
+                or self.canvas_pan_start is not None or self.space_pan_held
+                or self.hand_tool.get()
+                or self.view_mode.get() not in {"source", "blend"}
+                or (self.view_mode.get() == "blend" and self.selected_object is None)
+                or (self.view_mode.get() == "source" and self.preview_source is None)):
+            return "break"
+        if self.size_drag is not None:
+            return "break"
+        mode = self.alt_previous_mode or self.edit_mode.get()
+        variable = self._mode_width_variable(mode)
+        self.size_drag = (mode, int(variable.get()), int(event.x_root), button)
+        self.size_drag_origin = (float(event.x), float(event.y))
+        if self.alt_previous_mode is not None and self.edit_mode.get() != mode:
+            # Alt normally shows the temporary opposite tool. While sizing,
+            # highlight the tool whose width is actually changing.
+            self.edit_mode.set(mode)
+        self.cursor_position = self.size_drag_origin
+        self._clear_candidate_hover()
+        try:
+            self.canvas.grab_set()
+        except tk.TclError:
+            pass
+        self._update_brush_cursor()
+        return "break"
+
+    def _move_size_drag(self, event) -> str:
+        drag = self.size_drag
+        if drag is None:
+            return "break"
+        if not self._alt_held(event):
+            # Recover if the system swallowed Alt/Option key-up.
+            self._finish_size_drag()
+            self._restore_alt_tool()
+            return "break"
+        mode, initial_width, start_x, _button = drag
+        variable = self._mode_width_variable(mode)
+        maximum = 200 if mode == "erase" else 100
+        width = int(np.clip(initial_width + round((event.x_root - start_x) / 2), 2, maximum))
+        if width != variable.get():
+            variable.set(width)
+            self._tool_settings_changed()
+        else:
+            self._update_brush_cursor()
+        return "break"
+
+    def _release_size_drag(self, event, *, button: int) -> str | None:
+        if self.size_drag is None or self.size_drag[3] != button:
+            return None
+        if self._alt_held(event):
+            self._move_size_drag(event)
+        self._finish_size_drag()
+        return "break"
+
+    def _global_size_drag_release(self, event) -> str | None:
+        return self._release_size_drag(event, button=int(event.num))
+
+    def _size_drag_focus_out(self, event) -> None:
+        if self.size_drag is not None and event.widget in {self, self.canvas}:
+            self._finish_size_drag()
+            self._restore_alt_tool()
+
+    def _finish_size_drag(self, *, cancel: bool = False) -> None:
+        drag = self.size_drag
+        if drag is None:
+            return
+        self.size_drag = None
+        self.size_drag_origin = None
+        self.cursor_position = (
+            float(self.winfo_pointerx() - self.canvas.winfo_rootx()),
+            float(self.winfo_pointery() - self.canvas.winfo_rooty()),
+        )
+        mode, initial_width, _start_x, _button = drag
+        if self.alt_previous_mode is not None and self.edit_mode.get() == mode:
+            self.edit_mode.set("erase" if mode == "paint" else "paint")
+        variable = self._mode_width_variable(mode)
+        if cancel and variable.get() != initial_width:
+            variable.set(initial_width)
+            self._tool_settings_changed()
+        try:
+            if self.canvas.grab_current() is self.canvas:
+                self.canvas.grab_release()
+        except tk.TclError:
+            pass
+        self._update_brush_cursor()
 
     def _change_tool_width(self, delta: int) -> None:
         variable = self.eraser_width if self.edit_mode.get() == "erase" else self.brush_width
@@ -3033,13 +3668,20 @@ class MeteorComposer(tk.Tk):
         self._tool_settings_changed()
 
     def _set_view_mode(self, mode: str) -> None:
+        self._canvas_pan_end_event()
+        self.space_pan_held = False
+        self._finish_size_drag()
         if mode not in {"blend", "labeled"}:
             self._clear_object_selection()
         self.view_mode.set(mode)
         self._view_mode_changed()
 
     def _view_mode_changed(self) -> None:
+        self._canvas_pan_end_event()
+        self.space_pan_held = False
         mode = self.view_mode.get()
+        if mode not in {"source", "blend"}:
+            self._finish_size_drag()
         if mode not in {"blend", "labeled"}:
             self._clear_object_selection()
         if hasattr(self, "control_notebook"):
@@ -3057,6 +3699,18 @@ class MeteorComposer(tk.Tk):
         if self.view_mode.get() in {"blend", "labeled"} and self.selected_object:
             stroke = self._selected_stroke()
             if stroke is None:
+                return
+            members = self._group_member_indices(self.selected_object)
+            if len(members) > 1:
+                key, _index = self.selected_object
+                before_group = self._clone_strokes(self.strokes[key])
+                for member_index in members:
+                    member = self.strokes[key][member_index]
+                    member.offset_x += dx * amount
+                    member.offset_y += dy * amount
+                self._commit_group_state_change(self.selected_object, before_group, "group_transform")
+                self._draw_selected_object_overlay()
+                self.status.set(f"已移动整颗流星 {dx * amount:+d}, {dy * amount:+d} px")
                 return
             before = replace(stroke, points=stroke.points.copy())
             stroke.offset_x += dx * amount
@@ -3082,15 +3736,19 @@ class MeteorComposer(tk.Tk):
         if not self.h_mask_held:
             self.h_mask_held = True
             self.show_mask.set(False)
-            self._render_preview()
+            self._redraw_canvas_only()
         return "break"
 
     def _mask_hold_release(self, _event=None):
         if self.h_mask_held:
             self.h_mask_held = False
             self.show_mask.set(True)
-            self._render_preview()
+            self._redraw_canvas_only()
         return "break"
+
+    def _mask_hold_focus_out(self, event) -> None:
+        if self.h_mask_held and event.widget in {self, self.canvas}:
+            self._mask_hold_release()
 
     def _select_relative(self, delta: int) -> None:
         if not self.files:
@@ -3116,9 +3774,12 @@ class MeteorComposer(tk.Tk):
         messagebox.showinfo(APP_NAME + " — 快捷键", """工具
 B：画笔    E：橡皮擦
 按住 Alt/Option：临时在画笔与橡皮擦之间切换，松开恢复
+ Windows Alt+右键横向拖动／macOS Control+Option+左键横向拖动：调整原已选工具大小
 [ / ]：减小 / 增大当前工具宽度
 Shift+[ / Shift+]：减小 / 增大羽化
 单击后 Shift+单击：画直线或直线擦除
+ 手型按钮：左键拖动画布；B / E 返回画笔 / 橡皮擦
+ 按住空格+左键拖动或中键拖动：临时平移画布
 
 编辑
 Ctrl/Command+Z：撤销
@@ -3130,9 +3791,10 @@ Shift+右键单击蒙版：直接删除整条蒙版
 Esc：取消当前尚未完成的一笔
 
 最终融合／来源标注
-单击流星：选中对象；拖动对象内部：移动
+单击流星：选中对象；选移动/变换工具后拖动对象内部可移动
 拖动端点／侧边／四角手柄：拉伸或缩放；拖动圆形手柄：旋转
-选中后可在“所选流星独立设置”中单独调整亮度、背景净化、饱和度和融合参数
+选中后用画笔补画本颗相连蒙版，或用橡皮擦修正本颗蒙版
+“所选流星参数”每次只自定当前调整项，其余继续沿用全局或自动值
 Delete/Backspace：删除所选流星；方向键微移，Shift+方向键移动 10 px
 右键所选流星：删除、重置或输入精确变换参数
 
@@ -3544,6 +4206,9 @@ F1：显示本快捷键表""")
         # request and must not enqueue any preview or viewport work.
         if not self.tree.selection():
             return
+        if self.view_mode.get() == "blend" and self.preview_rgb is not None:
+            self._refresh_blend_mask_overlay()
+            self._redraw_canvas_only()
         keep_tree_row_in_navigation_runway(self.tree, self.tree.selection()[0])
         self.preview_selection_after_id = self.after(55, self.load_selected)
 
@@ -3573,8 +4238,9 @@ F1：显示本快捷键表""")
         self.tree_blank_pointer_active = False
         return "break"
 
-    def load_selected(self) -> None:
+    def load_selected(self, *, error_kind: str = "error") -> None:
         self.preview_selection_after_id = None
+        self.pending_batch_source = None
         selection = self.tree.selection()
         if not selection:
             return
@@ -3582,6 +4248,11 @@ F1：显示本快捷键表""")
         if not (0 <= index < len(self.files)):
             return
         path = self.files[index]
+        if path != self.current_path:
+            self._canvas_pan_end_event()
+            self.space_pan_held = False
+            self._finish_size_drag()
+            self.shift_anchors.clear()
         image_path = self._effective_source_path(path)
         self.full_cache_pinned_paths = {
             str(path), str(image_path), str(self.original_sources.get(str(path), path)),
@@ -3595,6 +4266,7 @@ F1：显示本快捷键表""")
             self._load_preview_worker, path, image_path, path,
             self.original_sources.get(str(path), path), self.pairs[str(path)],
             self.pairing_signature, request_id,
+            error_kind=(f"source_switch_error:{request_id}" if error_kind == "source_switch_error" else error_kind),
         )
 
     def _effective_source_path(self, path: Path) -> Path:
@@ -3607,6 +4279,66 @@ F1：显示本快捷键表""")
         target = path or self.current_path
         return "original" if target is not None and str(target) in self.use_original_sources else "aligned"
 
+    def switch_photo_source(self, iid: str) -> None:
+        """Switch one photo and every committed mask through its list action cell."""
+        try:
+            path = self.files[int(iid)]
+        except (IndexError, ValueError):
+            return
+        key = str(path)
+        original = self.original_sources.get(key)
+        if original is None or not original.is_file():
+            self.status.set("这张照片没有可切换的独立原始图")
+            return
+        if self.pending_batch_source is not None:
+            if self.pending_batch_source[1] == key:
+                self.status.set(f"正在加载 {path.name} 的两种图像来源…")
+                return
+        target = "aligned" if key in self.use_original_sources else "original"
+        if self.preview_selection_after_id is not None:
+            self.after_cancel(self.preview_selection_after_id)
+            self.preview_selection_after_id = None
+        self._select_tree_item(iid, load=False)
+        # The existing preview worker decodes both versions and the base. Do not
+        # alter composition state until those pixels arrive for this exact row.
+        self.load_selected(error_kind="source_switch_error")
+        self.pending_batch_source = (self.preview_request_id, key, target)
+        self.material_list.refresh(key)
+        self.status.set(f"正在加载 {path.name} 的两种图像来源…")
+
+    def _apply_photo_source_change(self, key: str, mode: str) -> bool:
+        """Commit view and all ordered strokes as one undoable local edit."""
+        old_view = key in self.use_original_sources
+        new_view = mode == "original"
+        values = self.strokes.get(key, [])
+        before = self._clone_strokes(values)
+        after = [replace(item, points=item.points.copy(), source_mode=mode) for item in values]
+        if old_view == new_view and before == after:
+            return False
+        self.shift_anchors.pop(key, None)
+        self._restore_photo_source_view(key, new_view)
+        # History snapshots must not share the mutable live list: undo edits it
+        # in place and otherwise corrupts the redo payload for mixed sources.
+        self.strokes[key] = self._clone_strokes(after)
+        action = ("batch_source", 0, (before, after, old_view, new_view))
+        self._record_edit(key, action)
+        self._commit_history_action_locally(key, action, undo=False)
+        self._update_tree_status_for_key(key)
+        if self.selected_object is not None and self.selected_object[0] == key:
+            self._load_selected_object_adjustments()
+        return True
+
+    def _restore_photo_source_view(self, key: str, original: bool) -> None:
+        if original:
+            self.use_original_sources.add(key)
+        else:
+            self.use_original_sources.discard(key)
+        if self.current_path is not None and str(self.current_path) == key:
+            preview = self.preview_original_source if original else self.preview_aligned_source
+            if preview is not None:
+                self.preview_source = preview
+            self._update_source_state_ui(self.current_path)
+
     def toggle_original_state(self) -> None:
         selection = self.tree.selection()
         if not selection:
@@ -3618,6 +4350,7 @@ F1：显示本快捷键表""")
         if key not in self.original_sources:
             self.status.set("这张图目前就是原始状态，没有可切换的对齐版")
             return
+        self.shift_anchors.pop(key, None)
         if key in self.use_original_sources:
             self.use_original_sources.remove(key)
             mode = "自动对齐图"
@@ -3638,6 +4371,7 @@ F1：显示本快捷键表""")
         key = str(path)
         if (key in self.use_original_sources) == (mode == "original"):
             return
+        self.shift_anchors.pop(key, None)
         if mode == "original":
             original = self.original_sources.get(key)
             if original is None or not original.is_file():
@@ -3690,6 +4424,7 @@ F1：显示本快捷键表""")
         self.adjustment_defaults["meteor_brightness"] = brightness
         if self.current_path:
             self._load_image_adjustments(str(self.current_path))
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3705,6 +4440,7 @@ F1：显示本快捷键表""")
         if self.adjustment_defaults.get("background_cleanup") == cleanup:
             return
         self.adjustment_defaults["background_cleanup"] = cleanup
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3715,6 +4451,7 @@ F1：显示本快捷键表""")
             return
         enabled = bool(self.auto_optimize.get())
         self.adjustment_defaults["auto_optimize"] = enabled
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3722,10 +4459,17 @@ F1：显示本快捷键表""")
 
     def _auto_optimize_references(self, references: list[tuple[str, int]]) -> None:
         tasks = []
+        seen: set[tuple[str, str | int]] = set()
         for key, index in references:
             values = self.strokes.get(key, [])
             if 0 <= index < len(values) and not values[index].erase and values[index].points:
-                tasks.append((key, index, values[index].points.copy()))
+                group_key = (key, values[index].group_id or index)
+                if group_key in seen:
+                    continue
+                seen.add(group_key)
+                members = self._group_member_indices((key, index))
+                tasks.append((key, index, [(i, replace(values[i], points=values[i].points.copy()))
+                                           for i in members]))
         if not tasks:
             messagebox.showwarning(APP_NAME, "没有可自动优化的流星")
             return
@@ -3752,12 +4496,12 @@ F1：显示本快捷键表""")
         self._auto_optimize_references(references)
 
     def _auto_optimize_worker(
-        self, tasks: list[tuple[str, int, list[tuple[float, float]]]], strength: str,
+        self, tasks: list[tuple[str, int, list[tuple[int, Stroke]]]], strength: str,
     ):
         results = []
-        grouped: dict[str, list[tuple[int, list[tuple[float, float]]]]] = {}
-        for key, index, points in tasks:
-            grouped.setdefault(key, []).append((index, points))
+        grouped: dict[str, list[tuple[int, list[tuple[int, Stroke]]]]] = {}
+        for key, index, snapshot in tasks:
+            grouped.setdefault(key, []).append((index, snapshot))
         completed = 0
         for key, entries in grouped.items():
             source_path = Path(key)
@@ -3766,11 +4510,12 @@ F1：显示本快捷键表""")
                 continue
             base = self._cached_full_image(base_path, True)
             source_cache: dict[str, np.ndarray] = {}
-            for index, expected_points in entries:
+            for index, expected_members in entries:
                 values = self.strokes.get(key, [])
                 if not (0 <= index < len(values)):
                     continue
-                snapshot = replace(values[index], points=expected_points.copy())
+                snapshot = next(item for member_index, item in expected_members
+                                if member_index == index)
                 mode = normalized_source_mode(snapshot)
                 if mode not in source_cache:
                     selected_path = (
@@ -3781,8 +4526,11 @@ F1：显示本快捷键表""")
                 source = source_cache[mode]
                 if source.shape[:2] != base.shape[:2]:
                     source = place_source_on_canvas(source, base.shape[0], base.shape[1])
-                parameters = analyze_meteor_blend_parameters(source, base, snapshot, strength)
-                results.append((key, index, expected_points, parameters))
+                parameters = analyze_meteor_blend_parameters(
+                    source, base, snapshot, strength,
+                    [item for _, item in expected_members],
+                )
+                results.append((key, index, expected_members, parameters))
                 completed += 1
                 self.work_queue.put((
                     "progress", completed / max(1, len(tasks)) * 95,
@@ -3794,14 +4542,33 @@ F1：显示本快捷键表""")
         stroke = self._selected_stroke()
         if stroke is None:
             return
-        if stroke.auto_black_point is None:
-            self.auto_optimize_selected()
+        needs_analysis = stroke.auto_black_point is None
+        if self.selected_object is not None and len(self._group_member_indices(self.selected_object)) > 1:
+            key, index = self.selected_object
+            values = self.strokes[key]
+            before_group = self._clone_strokes(values)
+            for member_index in self._group_member_indices(self.selected_object):
+                member = values[member_index]
+                member.auto_blend_enabled = True
+                member.brightness_override = None
+                member.background_cleanup_override = None
+                member.black_point_override = None
+                member.feather_manual = False
+            if before_group != values:
+                self._record_edit(key, ("group_adjust", index,
+                                        (before_group, self._clone_strokes(values))))
+                self._schedule_group_adjustment_roi((key, index), before_group, show_mask=False)
+            self._load_selected_object_adjustments()
+            self._schedule_autosave()
+            if needs_analysis:
+                self.auto_optimize_selected()
             return
         before = replace(stroke, points=stroke.points.copy())
         stroke.auto_blend_enabled = True
         stroke.brightness_override = None
         stroke.background_cleanup_override = None
         stroke.black_point_override = None
+        stroke.feather_manual = False
         if self.selected_object:
             self._sync_matching_candidate(self.selected_object[0], stroke)
             key, index = self.selected_object
@@ -3819,10 +4586,27 @@ F1：显示本快捷键表""")
         self._load_selected_object_adjustments()
         self._schedule_autosave()
         self.status.set("已恢复这颗流星的自动融合参数")
+        if needs_analysis:
+            self.auto_optimize_selected()
 
     def restore_selected_original_blend(self) -> None:
         stroke = self._selected_stroke()
         if stroke is None:
+            return
+        if self.selected_object is not None and len(self._group_member_indices(self.selected_object)) > 1:
+            key, index = self.selected_object
+            values = self.strokes[key]
+            before_group = self._clone_strokes(values)
+            for member_index in self._group_member_indices(self.selected_object):
+                member = values[member_index]
+                member.auto_blend_enabled = False
+                member.black_point_override = None
+            if before_group != values:
+                self._record_edit(key, ("group_adjust", index,
+                                        (before_group, self._clone_strokes(values))))
+                self._schedule_group_adjustment_roi((key, index), before_group, show_mask=False)
+            self._load_selected_object_adjustments()
+            self._schedule_autosave()
             return
         before = replace(stroke, points=stroke.points.copy())
         stroke.auto_blend_enabled = False
@@ -3853,6 +4637,17 @@ F1：显示本快捷键表""")
         self.base_exposure_label.set(f"{ev:+.1f} EV")
         if self.loading_adjustments:
             return
+        if abs(ev) > 1e-6 and self.global_preview_rgb is not None and self.exact_preview_full_rgb is not None and np.shares_memory(self.global_preview_rgb, self.exact_preview_full_rgb):
+            # At EV zero the two display caches may intentionally share storage.
+            # Detach once for the explicit global exposure change, before a
+            # pending ROI can write exposed pixels into the unexposed cache.
+            self.exact_preview_full_rgb = self.exact_preview_full_rgb.copy()
+            self.exact_preview_rgb = self.exact_preview_full_rgb
+        if getattr(self, "object_roi_pending_boxes", None):
+            # Exposure is part of the local delivery signature. Replace that
+            # pending task now, rather than rejecting its only completion and
+            # leaving the fast drag pixels permanently unrefined.
+            self._queue_object_roi_refinement()
         self._schedule_autosave()
         mode = self.view_mode.get()
         if mode in {"base", "blend", "labeled"} and self.preview_base is not None:
@@ -3865,7 +4660,11 @@ F1：显示本快捷键表""")
             # Exposure changes only the base layer. Reuse the committed meteor
             # frame and calculate the full-resolution display away from Tk.
             self._cancel_deferred_full_preview_work()
-            key = (id(base), id(raw), mode)
+            composition_revision = getattr(self, "local_preview_revision", 0)
+            composition_signature = self._global_preview_state_signature()
+            key = (id(base), id(raw), mode, ev, composition_revision, composition_signature)
+            self.base_exposure_pending_revision = composition_revision
+            self.base_exposure_pending_key = key
             annotations = self._global_annotations_from_state() if mode == "labeled" else None
             def work():
                 plain = adjust_composite_base_exposure(raw, base, ev)
@@ -3873,26 +4672,60 @@ F1：显示本快捷键表""")
                 if annotations is not None:
                     frame, _records = annotate_meteor_sources(frame, annotations)
                 return plain, frame
-            def done(result):
-                plain, frame = result
-                if self.preview_base is not base or self.view_mode.get() != mode:
+            def finish_exposure_job():
+                if getattr(self, "base_exposure_pending_key", None) != key:
                     return
-                current = self.base_exposure_tenths.get() / 10.0 == ev
-                if current and mode in {"blend", "labeled"}:
-                    self.exact_preview_full_rgb = plain
-                    self.exact_preview_rgb = plain
-                    if mode == "blend":
-                        self.exact_labeled_preview_full_rgb = None
-                        self.exact_labeled_preview_rgb = None
-                    else:
-                        self.exact_labeled_preview_full_rgb = frame
-                        self.exact_labeled_preview_rgb = frame
-                    self.exact_preview_signature = self._exact_preview_state_signature()
-                self._present_preview_image(frame, mode in {"blend", "labeled"}, False)
+                renderer = getattr(self, "_live_renderer", None)
+                pending = getattr(renderer, "pending", None)
+                if pending is not None and pending[0] == key:
+                    return
+                self.base_exposure_pending_revision = None
+                self.base_exposure_pending_key = None
+
+            def done(result):
+                try:
+                    plain, frame = result
+                    if self.preview_base is not base or self.view_mode.get() != mode:
+                        return
+                    current = self.base_exposure_tenths.get() / 10.0 == ev
+                    if not current:
+                        return
+                    if mode in {"blend", "labeled"} and (
+                        composition_revision != getattr(self, "local_preview_revision", 0)
+                        or composition_signature != self._global_preview_state_signature()
+                    ):
+                        changes = [entry for entry in getattr(self, "local_preview_commit_log", ()) if entry[0] > composition_revision]
+                        # The global exposure frame is correct outside newer local
+                        # commits. Repair only those ROIs instead of either showing
+                        # stale fast pixels or restarting a full exposure worker.
+                        if raw is not self.global_preview_rgb or not changes or changes[0][0] != composition_revision + 1 or any(box is None for _generation, box in changes):
+                            return
+                        for _generation, box in changes:
+                            x0, y0, x1, y1 = box
+                            plain[y0:y1, x0:x1] = adjust_composite_base_exposure(raw[y0:y1, x0:x1], base[y0:y1, x0:x1], ev)
+                        frame = plain
+                        if mode == "labeled":
+                            frame, _records = annotate_meteor_sources(plain, self._global_annotations_from_state())
+                    if current and mode in {"blend", "labeled"}:
+                        self.exact_preview_full_rgb = plain
+                        self.exact_preview_rgb = plain
+                        if mode == "blend":
+                            self.exact_labeled_preview_full_rgb = None
+                            self.exact_labeled_preview_rgb = None
+                        else:
+                            self.exact_labeled_preview_full_rgb = frame
+                            self.exact_labeled_preview_rgb = frame
+                        self.exact_preview_signature = self._exact_preview_state_signature()
+                    self._present_preview_image(frame, mode in {"blend", "labeled"}, False)
+                finally:
+                    finish_exposure_job()
             def failed(exc):
-                from runtime_log import append_runtime_log
-                append_runtime_log("底图曝光预览失败", str(exc))
-                self.status.set("底图曝光预览失败，请查看运行日志")
+                try:
+                    from runtime_log import append_runtime_log
+                    append_runtime_log("底图曝光预览失败", str(exc))
+                    self.status.set("底图曝光预览失败，请查看运行日志")
+                finally:
+                    finish_exposure_job()
             submit(self, key, work, done, failed)
         else:
             self._render_preview()
@@ -3914,6 +4747,7 @@ F1：显示本快捷键表""")
         if not adjustment:
             self.image_adjustments.pop(key, None)
         self._load_image_adjustments(key)
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3929,6 +4763,7 @@ F1：显示本快捷键表""")
         if self.image_adjustments.get(key, {}).get("meteor_brightness") == brightness:
             return
         self.image_adjustments.setdefault(key, {})["meteor_brightness"] = brightness
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3940,6 +4775,7 @@ F1：显示本快捷键表""")
         self.adjustment_defaults["match_exposure"] = enabled
         if self.current_path:
             self._load_image_adjustments(str(self.current_path))
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -3960,6 +4796,7 @@ F1：显示本快捷键表""")
         if not adjustment:
             self.image_adjustments.pop(key, None)
         self._load_image_adjustments(key)
+        self._load_selected_object_adjustments()
         self._invalidate_global_preview()
         self._schedule_autosave()
         self._render_preview()
@@ -4049,14 +4886,17 @@ F1：显示本快捷键表""")
         trails, planes = detect_trails(source_preview, base_preview, ranked=True)
         height, width = source_preview.shape[:2]
         candidates = []
-        maps = prepare_ml_maps(source_preview, base_preview) if self.ranker_model else None
+        from pretrained_detection import PretrainedTrails
+        pretrained = isinstance(trails, PretrainedTrails)
+        maps = prepare_ml_maps(source_preview, base_preview) if self.ranker_model and not pretrained else None
         scored_trails = []
         for start, end, legacy_score in trails:
             score = int(round(100 * predict_gradient_boosting(
                 candidate_feature_vector(maps, start, end, legacy_score), self.ranker_model
-            ))) if self.ranker_model else legacy_score
+            ))) if self.ranker_model and not pretrained else legacy_score
             scored_trails.append((int(score), start, end, float(legacy_score)))
-        for score, start, end, legacy_score in calibrate_secondary_candidate_scores(scored_trails):
+        ranked_candidates = scored_trails if pretrained else calibrate_secondary_candidate_scores(scored_trails)
+        for score, start, end, legacy_score in ranked_candidates:
             full_width, full_feather = estimate_trail_mask_geometry(
                 source_preview, base_preview, start, end, base_scale
             )
@@ -4152,16 +4992,21 @@ F1：显示本快捷键表""")
             if token.cancelled:
                 return str(path), [], 0
             height, width = source_preview.shape[:2]
-            maps = prepare_ml_maps(source_preview, base_preview) if self.ranker_model else None
+            from pretrained_detection import PretrainedTrails
+            pretrained = isinstance(trails, PretrainedTrails)
+            maps = prepare_ml_maps(source_preview, base_preview) if self.ranker_model and not pretrained else None
             ranked_trails = []
             for start, end, legacy_score in trails:
                 score = int(round(100 * predict_gradient_boosting(
                     candidate_feature_vector(maps, start, end, legacy_score), self.ranker_model
-                ))) if self.ranker_model else legacy_score
+                ))) if self.ranker_model and not pretrained else legacy_score
                 ranked_trails.append((int(score), start, end, float(legacy_score)))
-            ranked_trails = calibrate_secondary_candidate_scores(ranked_trails)
+            if not pretrained:
+                ranked_trails = calibrate_secondary_candidate_scores(ranked_trails)
             ranked_trails.sort(reverse=True, key=lambda item: item[0])
-            selected = [item for item in ranked_trails if item[0] >= 55][:4]
+            selected = [item for item in ranked_trails if item[0] >= 55]
+            if not pretrained:
+                selected = selected[:4]
             strokes = []
             for score, start, end, _legacy_score in selected:
                 full_width, full_feather = estimate_trail_mask_geometry(
@@ -4339,11 +5184,17 @@ F1：显示本快捷键表""")
     def _schedule_neighbor_prefetch(self, current: Path) -> None:
         if current not in self.files:
             return
+        if (self._uses_shared_base() and self.view_mode.get() in {"blend", "labeled"}
+                and self.exact_preview_signature != self._exact_preview_state_signature()):
+            # The first visible composite and its exact pass have priority over
+            # speculative full-TIFF reads. Resume prefetch after exact publishes.
+            return
         self.prefetch_generation += 1
         generation = self.prefetch_generation
+        memory_limited = psutil.virtual_memory().available < (8 << 30)
         index = self.files.index(current)
         nearby = []
-        for distance in (1, 2):
+        for distance in ((1,) if memory_limited else (1, 2)):
             for neighbor_index in (index + distance, index - distance):
                 if 0 <= neighbor_index < len(self.files):
                     nearby.append(self.files[neighbor_index])
@@ -4357,7 +5208,7 @@ F1：显示本快捷键表""")
                 jobs: dict[Path, bool] = {}
                 for position, source_path in enumerate(nearby):
                     key = str(source_path)
-                    warm_precision = position < 2
+                    warm_precision = not memory_limited and position < 2
                     for path in (
                         source_path,
                         self.original_sources.get(key, source_path),
@@ -4366,7 +5217,7 @@ F1：显示本快捷键表""")
                         if path.is_file():
                             jobs[path] = jobs.get(path, False) or warm_precision
                 work = list(jobs.items())
-                workers = min(3, len(work))
+                workers = min(1 if memory_limited else 3, len(work))
                 if not workers:
                     return
                 def load(job):
@@ -4404,9 +5255,16 @@ F1：显示本快捷键表""")
                 return ("preview", request_id, path, *cached, base_path, pairing_signature)
 
         unique = list(dict.fromkeys((image_path, aligned_path, original_path, base_path)))
-        workers = min(4, len(unique))
+        memory_limited = psutil.virtual_memory().available < (8 << 30)
+        workers = min(2 if memory_limited else 4, len(unique))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="meteor-preview") as pool:
-            decoded = dict(zip(unique, pool.map(self._cached_display_with_precision, unique)))
+            decoded = dict(zip(unique, pool.map(
+                lambda target: (
+                    self._cached_full_image(target, False)
+                    if memory_limited and target != base_path
+                    else self._cached_display_with_precision(target)
+                ), unique,
+            )))
         source_preview = decoded[image_path]
         aligned_preview = decoded[aligned_path]
         original_preview = decoded[original_path]
@@ -4490,20 +5348,7 @@ F1：显示本快捷键表""")
         scale = width / max(1, self.current_dims[0])
         scaled = []
         for item in self.strokes.get(str(self.current_path), []):
-            scaled.append(Stroke(
-                item.points, max(1, int(round(item.width * scale))),
-                max(0, int(round(item.feather * scale))), item.erase, item.locked,
-                item.auto_score, item.offset_x * scale, item.offset_y * scale,
-                item.rotation, item.length_scale, item.width_scale, item.opacity,
-                item.brightness_override, item.background_cleanup_override,
-                item.saturation_override, item.preserve_brightness_override,
-                item.match_exposure_override, item.blend_mode_override,
-                item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
-                item.auto_cleanup, item.auto_brightness,
-                (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale)))),
-                source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
-                black_point_override=item.black_point_override,
-            ))
+            scaled.append(scaled_stroke_copy(item, scale))
         live_stroke = self.live_erase_stroke
         if live_stroke is not None:
             scaled.append(self._preview_clone(live_stroke, self.current_dims[0]))
@@ -4541,7 +5386,8 @@ F1：显示本快捷键表""")
         return json.dumps({
             "composite": self._global_preview_state_signature(),
             "output_mode": self.output_mode.get(),
-            "current": str(self.current_path) if self.current_path else None,
+            "current": (None if self._uses_shared_base() else
+                        str(self.current_path) if self.current_path else None),
             "base_exposure_ev": self.base_exposure_tenths.get() / 10.0,
         }, sort_keys=True, ensure_ascii=False)
 
@@ -4574,6 +5420,9 @@ F1：显示本快捷键表""")
         signature = self.exact_preview_pending_signature
         if signature is None or signature != self._exact_preview_state_signature():
             return
+        if signature == self.exact_preview_signature:
+            self.exact_preview_pending_signature = None
+            return
         if self.exact_preview_loading_signature is not None:
             return
         self.exact_preview_pending_signature = None
@@ -4591,6 +5440,7 @@ F1：显示本快捷键表""")
         self._begin_exact_preview(signature, False)
 
     def _begin_exact_preview(self, signature: str, open_when_ready: bool = False) -> None:
+        self.background_tasks.cancel("neighbor_prefetch")
         marked = {
             Path(key): [replace(item, points=item.points.copy()) for item in values]
             for key, values in self.strokes.items()
@@ -4812,19 +5662,9 @@ F1：显示本快捷键表""")
             or signature == self.global_preview_signature
         ):
             return
+        self.background_tasks.cancel("neighbor_prefetch")
         marked = {
-            Path(key): [Stroke(
-                item.points.copy(), item.width, item.feather, item.erase, item.locked,
-                item.auto_score, item.offset_x, item.offset_y, item.rotation,
-                item.length_scale, item.width_scale, item.opacity,
-                item.brightness_override, item.background_cleanup_override,
-                item.saturation_override, item.preserve_brightness_override,
-                item.match_exposure_override, item.blend_mode_override,
-                item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
-                item.auto_cleanup, item.auto_brightness, item.auto_feather,
-                source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
-                black_point_override=item.black_point_override,
-            ) for item in values]
+            Path(key): self._clone_strokes(values)
             for key, values in self.strokes.items()
             if key in self.pairs and values
         }
@@ -4834,7 +5674,7 @@ F1：显示本快捷键表""")
         self.status.set(f"正在生成融合预览：合成 {len(marked)} 张已标记图片…")
         self._run_scheduled_worker(
             "global_preview_task", self._global_preview_worker_scheduled,
-            signature, generation, self.preview_base.copy(), marked,
+            signature, generation, self.preview_base, marked,
             {key: value.copy() for key, value in self.image_adjustments.items()},
             self.adjustment_defaults.copy(), self.blend_mode.get(),
             {str(path): self.original_sources.get(str(path), path) for path in marked},
@@ -4898,21 +5738,7 @@ F1：显示本快捷键表""")
                             )
                             self._store_layer_preview_locked(key, layer_image)
             scale_to_preview = preview_width / max(1, full_width)
-            scaled = [Stroke(
-                item.points, max(1, int(round(item.width * scale_to_preview))),
-                max(0, int(round(item.feather * scale_to_preview))), item.erase,
-                item.locked, item.auto_score, item.offset_x * scale_to_preview,
-                item.offset_y * scale_to_preview, item.rotation, item.length_scale,
-                item.width_scale, item.opacity,
-                item.brightness_override, item.background_cleanup_override,
-                item.saturation_override, item.preserve_brightness_override,
-                item.match_exposure_override, item.blend_mode_override,
-                item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
-                item.auto_cleanup, item.auto_brightness,
-                (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale_to_preview)))),
-                source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
-                black_point_override=item.black_point_override,
-            ) for item in strokes]
+            scaled = [scaled_stroke_copy(item, scale_to_preview) for item in strokes]
             adjustment = {**adjustment_defaults, **adjustments.get(str(source_path), {})}
             result, mask = compose_meteor_sources(
                 aligned_preview, original_preview, result, scaled,
@@ -4960,20 +5786,8 @@ F1：显示本快捷键表""")
             if self.preview_source is not None else self.preview_base.shape[:2]
         )
         scale_to_preview = width / max(1, self.current_dims[0])
-        scaled_strokes = [Stroke(
-            item.points, max(1, int(round(item.width * scale_to_preview))),
-            max(0, int(round(item.feather * scale_to_preview))), item.erase, item.locked,
-            item.auto_score, item.offset_x * scale_to_preview, item.offset_y * scale_to_preview,
-            item.rotation, item.length_scale, item.width_scale, item.opacity,
-            item.brightness_override, item.background_cleanup_override,
-            item.saturation_override, item.preserve_brightness_override,
-            item.match_exposure_override, item.blend_mode_override,
-            item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
-            item.auto_cleanup, item.auto_brightness,
-            (None if item.auto_feather is None else max(1, int(round(item.auto_feather * scale_to_preview)))),
-            source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
-            black_point_override=item.black_point_override,
-        ) for item in self.strokes.get(str(self.current_path), [])]
+        scaled_strokes = [scaled_stroke_copy(item, scale_to_preview)
+                          for item in self.strokes.get(str(self.current_path), [])]
         preview_mask_strokes = scaled_strokes
         live_stroke = self.live_erase_stroke
         if live_stroke is not None:
@@ -5065,11 +5879,64 @@ F1：显示本快捷键表""")
                 if normalized_source_mode(item) == current_mode
             ]
             mask_crop = transformed_mask_crop(self.preview_source, visible_mask_strokes)
-        if mask_edit_mode and self.show_mask.get() and mask_crop is not None:
+        elif mode == "blend":
+            self._refresh_blend_mask_overlay()
+            mask_crop = self.preview_mask_overlay
+        if mask_crop is not None:
             mask, (mx0, my0, mx1, my1) = mask_crop
             if np.any(mask > 0.001):
                 self.preview_mask_overlay = mask_crop
         self._present_preview_image(shown, composite_mode, mask_edit_mode)
+
+    def _refresh_blend_mask_overlay(self) -> None:
+        """Prepare only the selected photo's destination mask, never blend pixels."""
+        self.preview_mask_overlay = None
+        if self.view_mode.get() != "blend" or self.preview_base is None:
+            return
+        selection = self.tree.selection()
+        key = (str(self.files[int(selection[0])])
+               if selection and 0 <= int(selection[0]) < len(self.files)
+               else str(self.current_path) if self.current_path else None)
+        if key is None:
+            return
+        full_width = self._object_canvas_width(key)
+        auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+        strokes = [replace(self._preview_clone(item, full_width), star_removal=0.0)
+                   for item in self.strokes.get(key, [])]
+        source = self.preview_base[:, :, 0]
+        fragments = []
+        seen_groups = set()
+        for index, item in enumerate(strokes):
+            if item.group_id is not None:
+                if item.group_id in seen_groups:
+                    continue
+                seen_groups.add(item.group_id)
+                members = [i for i, other in enumerate(strokes) if other.group_id == item.group_id]
+                transformed = transformed_group_crop(
+                    source, strokes, members, fast=True, auto_optimize=auto_enabled,
+                )
+                erase = False
+            else:
+                transformed = transformed_object_crop(
+                    source, auto_optimized_stroke(item, auto_enabled), fast=True,
+                )
+                erase = item.erase
+            if transformed is not None:
+                fragments.append((erase, transformed[1], transformed[3]))
+        if not fragments:
+            return
+        x0 = min(box[0] for _erase, _alpha, box in fragments)
+        y0 = min(box[1] for _erase, _alpha, box in fragments)
+        x1 = max(box[2] for _erase, _alpha, box in fragments)
+        y1 = max(box[3] for _erase, _alpha, box in fragments)
+        mask = np.zeros((y1 - y0, x1 - x0), np.float32)
+        for erase, alpha, (fx0, fy0, fx1, fy1) in fragments:
+            target = mask[fy0 - y0:fy1 - y0, fx0 - x0:fx1 - x0]
+            if erase:
+                target *= 1.0 - alpha
+            else:
+                np.maximum(target, alpha, out=target)
+        self.preview_mask_overlay = (mask, (x0, y0, x1, y1))
 
     def _canvas_fit_scale(self) -> float:
         if self.preview_rgb is None:
@@ -5100,6 +5967,58 @@ F1：显示本快捷键表""")
             height / 2.0 if half_h >= height / 2.0
             else float(np.clip(self.canvas_center_y, half_h, height - half_h))
         )
+
+    def _update_canvas_scrollbars(self) -> None:
+        """Reflect the custom image viewport without moving canvas items."""
+        bars = (
+            (getattr(self, "canvas_x_scrollbar", None), 1, "x"),
+            (getattr(self, "canvas_y_scrollbar", None), 0, "y"),
+        )
+        for bar, axis, direction in bars:
+            if bar is None:
+                continue
+            if self.preview_rgb is None:
+                bar.set(0.0, 1.0)
+                bar.state(["disabled"])
+                continue
+            extent = float(self.preview_rgb.shape[axis])
+            allocation = self.canvas.winfo_width() if direction == "x" else self.canvas.winfo_height()
+            visible = max(1.0, allocation / max(1e-9, self.canvas_zoom))
+            if visible >= extent - 1e-6:
+                bar.set(0.0, 1.0)
+                bar.state(["disabled"])
+                continue
+            center = self.canvas_center_x if direction == "x" else self.canvas_center_y
+            first = float(np.clip((center - visible / 2.0) / extent, 0.0, 1.0))
+            bar.set(first, min(1.0, first + visible / extent))
+            bar.state(["!disabled"])
+
+    def _canvas_scroll(self, direction: str, *args: str) -> None:
+        if self.preview_rgb is None or not args:
+            return
+        extent = float(self.preview_rgb.shape[1 if direction == "x" else 0])
+        allocation = self.canvas.winfo_width() if direction == "x" else self.canvas.winfo_height()
+        visible = max(1.0, allocation / max(1e-9, self.canvas_zoom))
+        if visible >= extent:
+            return
+        center = self.canvas_center_x if direction == "x" else self.canvas_center_y
+        origin = center - visible / 2.0
+        if args[0] == "moveto" and len(args) >= 2:
+            origin = float(args[1]) * extent
+        elif args[0] == "scroll" and len(args) >= 3:
+            step = visible * 0.9 if args[2] == "pages" else 40.0 / self.canvas_zoom
+            origin += int(args[1]) * step
+        else:
+            return
+        center = float(np.clip(origin, 0.0, extent - visible)) + visible / 2.0
+        if direction == "x":
+            self.canvas_center_x = center
+        else:
+            self.canvas_center_y = center
+        self.canvas_fit_mode = False
+        self._clamp_canvas_center()
+        self._update_canvas_scrollbars()
+        self._queue_interactive_canvas_redraw()
 
     def _redraw_canvas_only(self, interactive: bool = False) -> None:
         if self.preview_rgb is None:
@@ -5171,6 +6090,7 @@ F1：显示本快捷键表""")
         self.canvas_center_y = new_origin_y + canvas_h / (2.0 * self.canvas_zoom)
         self.canvas_fit_mode = False
         self._clamp_canvas_center()
+        self._update_canvas_scrollbars()
         self._queue_interactive_canvas_redraw()
 
     def _canvas_wheel(self, event) -> str:
@@ -5181,12 +6101,25 @@ F1：显示本快捷键表""")
         return "break"
 
     def _canvas_pan_start_event(self, event, with_left: bool = False) -> str:
-        if self.preview_rgb is None:
+        if (self.preview_rgb is None or self.size_drag is not None
+                or self.active_points or self.object_drag_mode is not None):
             return "break"
+        if self.canvas_pan_start is not None:
+            return "break"
+        # A click on the canvas takes keyboard focus back from an inspector
+        # Entry, so B/E work after a temporary Space pan.
+        self.canvas.focus_set()
         self.canvas_pan_start = (
             int(event.x), int(event.y), self.canvas_center_x, self.canvas_center_y
         )
         self.canvas_pan_with_left = with_left
+        self.canvas_pan_button = 1 if with_left else 2
+        self._clear_candidate_hover()
+        try:
+            self.canvas.grab_set()
+        except tk.TclError:
+            pass
+        self._update_brush_cursor()
         self.canvas.configure(cursor="fleur")
         return "break"
 
@@ -5198,24 +6131,48 @@ F1：显示本快捷键表""")
         self.canvas_center_y = center_y - (event.y - start_y) / self.canvas_zoom
         self.canvas_fit_mode = False
         self._clamp_canvas_center()
+        self._update_canvas_scrollbars()
         self._queue_interactive_canvas_redraw()
         return "break"
 
     def _canvas_pan_end_event(self, _event=None) -> str:
+        if self.canvas_pan_start is None:
+            return "break"
         self.canvas_pan_start = None
         self.canvas_pan_with_left = False
+        self.canvas_pan_button = None
+        try:
+            if self.canvas.grab_current() is self.canvas:
+                self.canvas.grab_release()
+        except tk.TclError:
+            pass
         self._update_brush_cursor()
         return "break"
 
+    def _global_pan_release(self, event) -> str | None:
+        if self.canvas_pan_start is not None and self.canvas_pan_button == int(event.num):
+            return self._canvas_pan_end_event()
+        return None
+
+    def _pan_focus_out(self, event) -> None:
+        if event.widget in {self, self.canvas}:
+            self.space_pan_held = False
+            self._canvas_pan_end_event()
+
     def _space_pan_press(self, _event=None) -> str | None:
+        if self.size_drag is not None:
+            return "break"
+        self.space_pan_held = True
         focused = self.focus_get()
-        if focused is not None and focused.winfo_class() in {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox"}:
+        if focused is not None and focused.winfo_class() in {
+            "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"
+        }:
             return None
         hovered = self.winfo_containing(self.winfo_pointerx(), self.winfo_pointery())
         if focused is not self.canvas and hovered is not self.canvas:
             return None
-        self.space_pan_held = True
         if hovered is self.canvas:
+            self._update_brush_cursor()
             self.canvas.configure(cursor="fleur")
         return "break"
 
@@ -5223,8 +6180,15 @@ F1：显示本快捷键表""")
         if not self.space_pan_held:
             return None
         self.space_pan_held = False
-        if self.canvas_pan_with_left:
+        was_panning = self.canvas_pan_with_left
+        if was_panning and not self.hand_tool.get():
             self._canvas_pan_end_event()
+        self._update_brush_cursor()
+        focused = self.focus_get()
+        if not was_panning and focused is not None and focused.winfo_class() in {
+            "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"
+        }:
+            return None
         return "break"
 
     def _canvas_configure(self, event=None) -> None:
@@ -5278,6 +6242,7 @@ F1：显示本快捷键表""")
             self.canvas_center_x = w / 2.0
             self.canvas_center_y = h / 2.0
         self._clamp_canvas_center()
+        self._update_canvas_scrollbars()
         origin_x, origin_y = self._canvas_view_origin()
         crop_x0 = max(0, int(np.floor(origin_x)))
         crop_y0 = max(0, int(np.floor(origin_y)))
@@ -5343,7 +6308,8 @@ F1：显示本快捷键表""")
                     while self.viewport_cache_bytes > self.viewport_cache_budget and len(self.viewport_cache) > 1:
                         _old_key, (_old_image, old_size) = self.viewport_cache.popitem(last=False)
                         self.viewport_cache_bytes -= old_size
-        if mask_edit_mode and self.show_mask.get() and self.preview_mask_overlay is not None:
+        if (mask_edit_mode or (composite_mode and self.view_mode.get() == "blend")) \
+                and self.show_mask.get() and self.preview_mask_overlay is not None:
             mask, (mx0, my0, mx1, my1) = self.preview_mask_overlay
             ix0, iy0 = max(crop_x0, mx0), max(crop_y0, my0)
             ix1, iy1 = min(crop_x1, mx1), min(crop_y1, my1)
@@ -5531,14 +6497,22 @@ F1：显示本快捷键表""")
             )
 
     def _tool_settings_changed(self) -> None:
+        # A Shift anchor belongs to one tool and its current brush settings.
+        self.shift_anchors.clear()
         self._update_brush_cursor()
 
     def _cursor_motion(self, event) -> None:
         self.cursor_position = (float(event.x), float(event.y))
         self._update_brush_cursor()
+        if self.canvas_pan_start is not None or self.hand_tool.get() or self.space_pan_held:
+            self._clear_candidate_hover()
+            return
         if self.view_mode.get() in {"blend", "labeled"}:
             self._clear_candidate_hover()
-            self._update_object_cursor(event.x, event.y)
+            if (self.view_mode.get() != "blend" or self.selected_object is None
+                    or self.selected_canvas_tool.get() == "move"
+                    or self._object_handle_at(event.x, event.y) is not None):
+                self._update_object_cursor(event.x, event.y)
             return
         if self.view_mode.get() != "source":
             self._clear_candidate_hover()
@@ -5559,6 +6533,7 @@ F1：显示本快捷键表""")
         self._update_candidate_hover(event.x, event.y)
 
     def _cursor_leave(self, _event=None) -> None:
+        self._finish_size_drag()
         self.cursor_position = None
         for item in self.cursor_items:
             self.canvas.delete(item)
@@ -5691,20 +6666,30 @@ F1：显示本快捷键表""")
         for item in self.cursor_items:
             self.canvas.delete(item)
         self.cursor_items = []
-        if (self.cursor_position is None or self.preview_source is None
-                or self.view_mode.get() != "source"):
+        if self.canvas_pan_start is not None or self.hand_tool.get() or self.space_pan_held:
+            self.canvas.configure(cursor="fleur")
+            return
+        selected_mask_mode = (
+            self.view_mode.get() == "blend" and self.selected_object is not None
+            and self.selected_canvas_tool.get() in {"paint", "erase"}
+        )
+        if (self.cursor_position is None or
+                not (self.view_mode.get() == "source" and self.preview_source is not None
+                     or selected_mask_mode)):
             self.canvas.configure(cursor="arrow")
             return
-        x, y = self.cursor_position
+        x, y = self.size_drag_origin if self.size_drag_origin is not None else self.cursor_position
         x0, y0, x1, y1 = self.display_box
         if not (x0 <= x <= x1 and y0 <= y <= y1):
             self.canvas.configure(cursor="arrow")
             return
         self.canvas.configure(cursor="none")
         pixel_scale = (x1 - x0) / max(1, self.current_dims[0])
-        hard_radius = max(2.0, self._tool_width() * pixel_scale * 0.5)
+        mode = self.size_drag[0] if self.size_drag is not None else self.edit_mode.get()
+        width = int(self._mode_width_variable(mode).get())
+        hard_radius = max(2.0, width * pixel_scale * 0.5)
         feather_radius = hard_radius + max(0.0, float(self.feather.get()) * pixel_scale)
-        color = "#64d2ff" if self.edit_mode.get() == "erase" else "#ffffff"
+        color = "#64d2ff" if mode == "erase" else "#ffffff"
         # A dark under-ring keeps the cursor visible over bright stars and terrain.
         self.cursor_items.append(self.canvas.create_oval(
             x - hard_radius - 1, y - hard_radius - 1, x + hard_radius + 1, y + hard_radius + 1,
@@ -5719,7 +6704,7 @@ F1：显示本快捷键表""")
                 x - feather_radius, y - feather_radius, x + feather_radius, y + feather_radius,
                 outline=color, width=1, dash=(3, 3)
             ))
-        if self.edit_mode.get() == "erase":
+        if mode == "erase":
             # Small tilted eraser glyph inside the size ring.
             self.cursor_items.append(self.canvas.create_polygon(
                 x - 7, y + 2, x - 2, y - 6, x + 7, y - 1, x + 2, y + 7,
@@ -5733,6 +6718,25 @@ F1：显示本快捷键表""")
             self.cursor_items.append(self.canvas.create_oval(
                 x - center, y - center, x + center, y + center, fill=color, outline="#000000"
             ))
+        if self.size_drag is not None:
+            label = self.canvas.create_text(
+                x + hard_radius + 10, y - hard_radius - 5,
+                text=f"{width} px", anchor="sw", fill=color,
+                font=("TkDefaultFont", 10, "bold"),
+            )
+            box = self.canvas.bbox(label)
+            right_edge = min(self.canvas.winfo_width() - 6, x1 - 6)
+            left_edge = max(6, x0 + 6)
+            if box is not None and box[2] > right_edge:
+                self.canvas.coords(label, x - hard_radius - 10, y - hard_radius - 5)
+                self.canvas.itemconfigure(label, anchor="se")
+                box = self.canvas.bbox(label)
+            if box is not None:
+                self.canvas.move(
+                    label, max(0, left_edge - box[0]) - max(0, box[2] - right_edge),
+                    max(0, max(6, y0 + 6) - box[1]),
+                )
+            self.cursor_items.append(label)
 
     def _editable_object_refs(self) -> list[tuple[str, int]]:
         if self._uses_shared_base():
@@ -5744,12 +6748,26 @@ F1：显示本快捷键表""")
             sources = ((key, self.strokes.get(key, [])),)
         else:
             sources = ()
-        return [
-            (key, index)
-            for key, values in sources
-            for index, stroke in enumerate(values)
-            if not stroke.erase and stroke.points
-        ]
+        refs = []
+        seen = set()
+        for key, values in sources:
+            for index, stroke in enumerate(values):
+                if stroke.erase or not stroke.points:
+                    continue
+                identity = (key, stroke.group_id or f"stroke:{index}")
+                if identity not in seen:
+                    refs.append((key, index))
+                    seen.add(identity)
+        return refs
+
+    def _group_member_indices(self, reference: tuple[str, int]) -> list[int]:
+        key, index = reference
+        values = self.strokes.get(key, [])
+        if not (0 <= index < len(values)):
+            return []
+        group_id = values[index].group_id
+        return ([i for i, item in enumerate(values) if item.group_id == group_id]
+                if group_id is not None else [index])
 
     def _selected_stroke(self) -> Stroke | None:
         if self.selected_object is None:
@@ -5779,7 +6797,14 @@ F1：显示本快捷键表""")
             return None
         x0, y0, x1, y1 = self.display_box
         full_width, full_height = self.current_dims
-        normalized = transformed_stroke_points(stroke, full_width, full_height)
+        member_indices = self._group_member_indices(reference) if stroke.group_id else [index]
+        group_originals = getattr(self, "object_drag_group_originals", None)
+        group_values = group_originals if stroke_override is not None and group_originals is not None else values
+        members = [group_values[i] for i in member_indices if i < len(group_values) and not group_values[i].erase]
+        if stroke_override is not None and group_originals is None:
+            members = [stroke_override]
+        normalized = [point for item in members
+                      for point in transformed_stroke_points(item, full_width, full_height)]
         points = np.asarray([
             (x0 + px * (x1 - x0), y0 + py * (y1 - y0)) for px, py in normalized
         ], dtype=np.float64)
@@ -5796,7 +6821,7 @@ F1：显示本快捷键表""")
         half_length = max(8.0, float(np.max(np.abs(along))) + 4.0)
         half_width = max(
             7.0,
-            float(np.max(np.abs(across))) + stroke.width * stroke.width_scale * display_scale * 0.5 + 4.0,
+            float(np.max(np.abs(across))) + max(item.width * item.width_scale for item in members) * display_scale * 0.5 + 4.0,
         )
         corners = [
             center - axis * half_length - normal * half_width,
@@ -5826,18 +6851,42 @@ F1：显示本快捷键表""")
             "handles": handles, "display_scale": max(1e-9, display_scale),
         }
 
-    def _set_selected_controls_state(self, has_selection: bool, independent: bool = False) -> None:
-        for index, widget in enumerate(self.selected_object_controls):
-            if index == 0:
-                state = "normal" if has_selection else "disabled"
-            elif not has_selection or not independent:
-                state = "disabled"
-            else:
-                state = "readonly" if isinstance(widget, ttk.Combobox) else "normal"
+    def _set_selected_controls_state(self, has_selection: bool) -> None:
+        for widget in self.selected_object_controls:
+            state = ("readonly" if isinstance(widget, ttk.Combobox) else "normal") \
+                if has_selection else "disabled"
             try:
                 widget.configure(state=state)
             except tk.TclError:
                 pass
+
+    def _refresh_selected_source_labels(self, stroke: Stroke, key: str) -> None:
+        image_values = self.image_adjustments.get(key, {})
+        automatic = bool(self.adjustment_defaults.get("auto_optimize", True)) and stroke.auto_blend_enabled
+        def inherited(field: str) -> str:
+            return "当前图" if field in image_values else "全局"
+        sources = {
+            "亮度%": ("手动" if stroke.brightness_override is not None else
+                       "自动" if automatic and stroke.auto_brightness is not None else
+                       "待分析" if automatic else inherited("meteor_brightness")),
+            "背景净化": ("手动" if stroke.background_cleanup_override is not None else
+                         "自动" if automatic and stroke.auto_cleanup is not None else
+                         "待分析" if automatic else inherited("background_cleanup")),
+            "饱和度%": "手动" if stroke.saturation_override is not None else "默认",
+            "保持亮部": ("手动" if stroke.preserve_brightness_override is not None else
+                       inherited("preserve_brightness")),
+            "局部曝光/颜色匹配": ("手动" if stroke.match_exposure_override is not None else
+                              inherited("match_exposure")),
+            "混合方式": "手动" if stroke.blend_mode_override is not None else "全局",
+            "羽化px": "手动" if stroke.feather_manual else "自动" if automatic else "默认",
+            "蒙版内去星%": "手动" if stroke.star_removal > 0 else "默认",
+            "蒙版收缩%": "手动" if stroke.mask_choke > 0 else "默认",
+            "黑场": ("手动" if stroke.black_point_override is not None else
+                     "自动" if automatic and stroke.auto_black_point is not None else
+                     "动态" if automatic else "关闭"),
+        }
+        for label, source in sources.items():
+            self.selected_source_labels[label].set(f"{label} · {source}")
 
     def _load_selected_object_adjustments(self) -> None:
         stroke = self._selected_stroke()
@@ -5846,23 +6895,18 @@ F1：显示本快捷键表""")
             if stroke is None or self.selected_object is None:
                 self.selected_object_summary.set("尚未选择流星")
                 self.selected_auto_summary.set("自动参数：尚未分析")
-                self.selected_override_enabled.set(False)
+                for label, text in self.selected_source_labels.items():
+                    text.set(label)
                 self._set_selected_controls_state(False)
                 self.reset_selected_button.configure(state="disabled")
                 self.selected_source_mode.set("对齐图")
                 return
             key, index = self.selected_object
             image_values = {**self.adjustment_defaults, **self.image_adjustments.get(key, {})}
-            independent = any(value is not None for value in (
-                stroke.brightness_override, stroke.background_cleanup_override,
-                stroke.saturation_override, stroke.preserve_brightness_override,
-                stroke.match_exposure_override, stroke.blend_mode_override,
-                stroke.black_point_override,
-            )) or stroke.star_removal > 0 or stroke.mask_choke > 0
-            ordinal = 1 + sum(
-                1 for item in self.strokes.get(key, [])[:index]
-                if not item.erase and item.points
-            )
+            prior = self.strokes.get(key, [])[:index]
+            ordinal = 1 + len({item.group_id or f"stroke:{position}"
+                               for position, item in enumerate(prior)
+                               if not item.erase and item.points})
             transform_suffix = " · 已人工变换" if stroke_is_transformed(stroke) else ""
             source_suffix = " · 原始图" if normalized_source_mode(stroke) == "original" else " · 对齐图"
             self.selected_object_summary.set(f"{Path(key).stem} · 流星 {ordinal}{source_suffix}{transform_suffix}")
@@ -5871,7 +6915,10 @@ F1：显示本快捷键表""")
             )
             if not stroke.auto_blend_enabled:
                 self.selected_auto_summary.set("自动参数：已关闭（使用原始/手动融合）")
-            elif stroke.auto_black_point is None:
+            elif any(value is None for value in (
+                stroke.auto_black_point, stroke.auto_cleanup,
+                stroke.auto_brightness, stroke.auto_feather,
+            )):
                 self.selected_auto_summary.set("自动参数：动态标准值（建议执行原尺寸分析）")
             else:
                 self.selected_auto_summary.set(
@@ -5882,7 +6929,6 @@ F1：显示本快捷键表""")
             self.reset_selected_button.configure(
                 state="normal" if stroke_is_transformed(stroke) else "disabled"
             )
-            self.selected_override_enabled.set(independent)
             self.selected_brightness.set(int(round(
                 (
                     stroke.auto_brightness
@@ -5915,7 +6961,12 @@ F1：显示本快捷键表""")
             self.selected_blend.set(
                 self.blend_mode.get() if stroke.blend_mode_override is None else stroke.blend_mode_override
             )
-            self.selected_feather.set(int(stroke.feather))
+            # Show the actual painted edge. An older automatic mask can store
+            # feather=3 while rendering at 31 px; the next slider gesture must
+            # start from 31 and then become an exact manual value.
+            self.selected_feather.set(int(auto_optimized_stroke(
+                stroke, bool(self.adjustment_defaults.get("auto_optimize", True))
+            ).feather))
             self.selected_star_removal.set(round(stroke.star_removal))
             self.selected_mask_choke.set(round(stroke.mask_choke))
             automatic_black = (
@@ -5926,8 +6977,14 @@ F1：显示本快捷键表""")
             )
             black = automatic_black if stroke.black_point_override is None else stroke.black_point_override
             self.selected_black_point.set(float(np.clip(black, 0.0, 20.0)))
-            self.selected_black_point_text.set(f"{self.selected_black_point.get():.2f}")
-            self._set_selected_controls_state(True, independent)
+            self.selected_black_point_text.set(
+                "动态" if stroke.black_point_override is None and automatic_black == 0.0
+                and stroke.auto_blend_enabled and self.adjustment_defaults.get("auto_optimize", True)
+                and stroke.auto_black_point is None
+                else f"{self.selected_black_point.get():.2f}"
+            )
+            self._set_selected_controls_state(True)
+            self._refresh_selected_source_labels(stroke, key)
         finally:
             self.loading_selected_adjustments = False
 
@@ -5969,63 +7026,12 @@ F1：显示本快捷键表""")
         label = "原始图" if mode == "original" else "对齐图"
         self.status.set(f"当前流星已切换为{label}；其他流星保持原来的来源不变")
 
-    def _selected_override_changed(self, *_args) -> None:
-        if self.loading_selected_adjustments:
-            return
-        stroke = self._selected_stroke()
-        if stroke is None:
-            self._load_selected_object_adjustments()
-            return
-        before = replace(stroke, points=stroke.points.copy())
-        if self.selected_override_enabled.get():
-            stroke.brightness_override = float(self.selected_brightness.get())
-            stroke.background_cleanup_override = float(self.selected_cleanup.get())
-            stroke.saturation_override = float(self.selected_saturation.get())
-            stroke.preserve_brightness_override = bool(self.selected_preserve.get())
-            stroke.match_exposure_override = bool(self.selected_match.get())
-            stroke.blend_mode_override = self.selected_blend.get()
-            stroke.star_removal = float(self.selected_star_removal.get())
-            stroke.mask_choke = float(self.selected_mask_choke.get())
-        else:
-            stroke.brightness_override = None
-            stroke.background_cleanup_override = None
-            stroke.saturation_override = None
-            stroke.preserve_brightness_override = None
-            stroke.match_exposure_override = None
-            stroke.blend_mode_override = None
-            stroke.star_removal = 0.0
-            stroke.mask_choke = 0.0
-            stroke.black_point_override = None
-        key, index = self.selected_object
-        self._sync_matching_candidate(key, stroke)
-        after = replace(stroke, points=stroke.points.copy())
-        if before != after:
-            self._record_edit(key, ("adjust", index, (before, after)))
-        self._set_selected_controls_state(True, self.selected_override_enabled.get())
-        from incremental_parameters import schedule
-        if schedule(self, before):
-            self._schedule_autosave()
-            return
-        incremental = self._incremental_parameter_change_image(before)
-        if incremental is not None:
-            self._commit_incremental_global_preview(
-                incremental, validate=False, realtime=True, dirty_box=self.last_incremental_box
-            )
-        else:
-            self._invalidate_global_preview()
-            self._render_preview()
-        self._schedule_autosave()
-        self.status.set(
-            "所选流星已启用独立融合参数"
-            if self.selected_override_enabled.get() else "所选流星已恢复跟随当前图片"
-        )
-
     def _selected_black_point_scale_changed(self, value: str) -> None:
         self.selected_black_point_text.set(f"{float(value):.2f}")
         self._selected_adjustment_changed(self.selected_black_point)
 
     def _commit_selected_black_point(self, _event=None) -> None:
-        if self.loading_selected_adjustments or not self.selected_override_enabled.get():
+        if self.loading_selected_adjustments:
             return
         try:
             value = float(self.selected_black_point_text.get())
@@ -6037,7 +7043,7 @@ F1：显示本快捷键表""")
         self._selected_adjustment_changed(self.selected_black_point)
 
     def _selected_adjustment_changed(self, edited: tk.Variable) -> None:
-        if self.loading_selected_adjustments or not self.selected_override_enabled.get():
+        if self.loading_selected_adjustments:
             return
         stroke = self._selected_stroke()
         if stroke is None or self.selected_object is None:
@@ -6059,10 +7065,50 @@ F1：显示本快捷键表""")
             return
         field, convert = matching
         desired = convert(edited.get())
-        if getattr(stroke, field) == desired:
+        effective_feather = auto_optimized_stroke(
+            stroke, bool(self.adjustment_defaults.get("auto_optimize", True))
+        ).feather if field == "feather" else None
+        if (effective_feather if field == "feather" else getattr(stroke, field)) == desired:
+            return
+        key, index = self.selected_object
+        members = self._group_member_indices(self.selected_object)
+        if len(members) > 1:
+            values = self.strokes[key]
+            before_group = self._clone_strokes(values)
+            feather_delta = int(desired) - effective_feather if field == "feather" else 0
+            for member_index in members:
+                member = values[member_index]
+                if field == "feather":
+                    prior = auto_optimized_stroke(
+                        member, bool(self.adjustment_defaults.get("auto_optimize", True))
+                    ).feather
+                    member.feather = max(0, prior + feather_delta)
+                else:
+                    setattr(member, field, desired)
+                if field == "feather":
+                    member.feather_manual = True
+            after_group = self._clone_strokes(values)
+            if hasattr(self, "_refresh_selected_source_labels"):
+                self._refresh_selected_source_labels(values[index], key)
+            history = self.edit_history.get(key, [])
+            if history and history[-1][0] == "group_adjust" and history[-1][1] == index \
+                    and history[-1][2][1] == before_group and not self.edit_redo.get(key):
+                history[-1] = ("group_adjust", index, (history[-1][2][0], after_group))
+                self._refresh_history_ui(key)
+            else:
+                self._record_edit(key, ("group_adjust", index, (before_group, after_group)))
+            self._schedule_group_adjustment_roi(
+                (key, index), before_group,
+                show_mask=edited in (self.selected_mask_choke, self.selected_star_removal),
+            )
+            self._schedule_autosave()
             return
         before = replace(stroke, points=stroke.points.copy())
         setattr(stroke, field, desired)
+        if field == "feather":
+            stroke.feather_manual = True
+        if hasattr(self, "_refresh_selected_source_labels"):
+            self._refresh_selected_source_labels(stroke, key)
         key, index = self.selected_object
         self._sync_matching_candidate(key, stroke)
         after = replace(stroke, points=stroke.points.copy())
@@ -6086,6 +7132,51 @@ F1：显示本快捷键表""")
             self._render_preview()
         self._schedule_autosave()
 
+    def _schedule_group_adjustment_roi(
+        self, reference: tuple[str, int], before_group: list[Stroke], *, show_mask: bool,
+        fast_preview: bool = True,
+    ) -> None:
+        """Coalesce group sliders into one latest local exact patch off the Tk thread."""
+        key, index = reference
+        values = self.strokes[key]
+        members = self._group_member_indices(reference)
+        old_positive = [before_group[i] for i in members if not before_group[i].erase]
+        new_positive = [values[i] for i in members if not values[i].erase]
+        if show_mask:
+            self._show_mask_choke_preview(values[index])
+        cached_frame = (
+            (self.global_preview_rgb if self.global_preview_rgb is not None
+             else self.exact_preview_full_rgb) if not fast_preview else
+            (self.global_preview_rgb if self.global_preview_rgb is not None else self.preview_rgb)
+        )
+        if self.preview_base is None or cached_frame is None:
+            self.status.set("正在准备融合预览；参数已保存")
+            self._render_preview()
+            return
+        full_width = self._object_canvas_width(key)
+        boxes = list(getattr(self, "object_roi_pending_boxes", []))
+        for item in [*old_positive, *new_positive]:
+            extent = transformed_object_crop(
+                self.preview_base, self._preview_clone(item, full_width), bounds_only=True,
+            )
+            if extent is not None:
+                boxes.append(extent[3])
+        if not boxes:
+            self.status.set("流星位于当前画布外；参数已保存")
+            return
+        self.object_roi_reference = reference
+        self.object_roi_before = self._clone_strokes([old_positive[0]])[0]
+        self.object_roi_before_strokes = self._clone_strokes(old_positive)
+        self.object_roi_after_strokes = self._clone_strokes(new_positive)
+        self.object_roi_base = self.preview_base
+        self.object_roi_pending_boxes = boxes
+        self._cancel_deferred_full_preview_work()
+        if fast_preview:
+            from incremental_parameters import start_fast
+            start_fast(self, old_positive[0])
+        self._queue_object_roi_refinement()
+        self.status.set("正在精算整颗流星的局部像素…")
+
     def _clear_mask_choke_preview(self) -> None:
         if self.mask_choke_preview_after_id is not None:
             self.after_cancel(self.mask_choke_preview_after_id)
@@ -6104,13 +7195,23 @@ F1：显示本快捷键表""")
         ):
             return
         key, _ = self.selected_object
-        prepared = auto_optimized_stroke(
-            self._preview_clone(stroke, self._object_canvas_width(key)),
-            bool(self.adjustment_defaults.get("auto_optimize", True)),
-        )
-        transformed = transformed_object_crop(
-            self.preview_base[:, :, 0], replace(prepared, star_removal=0.0), fast=True,
-        )
+        members = self._group_member_indices(self.selected_object)
+        auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+        if len(members) > 1:
+            scaled = [self._preview_clone(item, self._object_canvas_width(key))
+                      for item in self.strokes[key]]
+            transformed = transformed_group_crop(
+                self.preview_base[:, :, 0],
+                [replace(item, star_removal=0.0) for item in scaled], members,
+                fast=True, auto_optimize=auto_enabled,
+            )
+        else:
+            prepared = auto_optimized_stroke(
+                self._preview_clone(stroke, self._object_canvas_width(key)), auto_enabled,
+            )
+            transformed = transformed_object_crop(
+                self.preview_base[:, :, 0], replace(prepared, star_removal=0.0), fast=True,
+            )
         if transformed is None:
             return
         _, alpha, _, (x0, y0, x1, y1) = transformed
@@ -6242,19 +7343,47 @@ F1：显示本快捷键表""")
             self.canvas.configure(cursor="crosshair" if handle else "arrow")
 
     def _object_pointer_start(self, event):
+        self.background_tasks.cancel("object_roi")
+        if getattr(self, "object_roi_base", self.preview_base) is not self.preview_base:
+            self.object_roi_pending_boxes = []
         handle = self._object_handle_at(event.x, event.y)
         reference = self.selected_object if handle else self._find_object_near(event.x, event.y)
         if reference is None:
             self._clear_object_selection()
             self.status.set("未选中流星")
+            if getattr(self, "object_roi_pending_boxes", None):
+                self._queue_object_roi_refinement()
             return "break"
+        previous_selection = self.selected_object
         self.selected_object = reference
-        if hasattr(self, "control_notebook"):
-            self.control_notebook.select(self.selected_tools_tab)
+        if previous_selection != reference and self.selected_canvas_tool.get() == "move":
+            self.selected_canvas_tool.set(self.edit_mode.get())
+        # Keep the user's property page during direct manipulation. Mapping a
+        # different inspector page here forces a costly native Tk redraw before
+        # the first drag frame; selection values still synchronize below.
         stroke = self._selected_stroke()
         self._draw_selected_object_overlay()
         if stroke is None:
             return "break"
+        self.object_drag_group_before = None
+        self.object_drag_group_originals = None
+        members = self._group_member_indices(reference)
+        if len(members) > 1:
+            values = self.strokes[reference[0]]
+            self.object_drag_group_before = self._clone_strokes(values)
+            paint_points = [point for i in members if not values[i].erase for point in values[i].points]
+            if paint_points:
+                width, height = self.current_dims
+                pixels = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in paint_points])
+                pivot = pixels.mean(axis=0)
+                direction = pixels[-1] - pixels[0]
+                axis_angle = float(np.rad2deg(np.arctan2(direction[1], direction[0])))
+                for i in members:
+                    values[i].group_pivot_x = float(pivot[0] / max(1, width - 1))
+                    values[i].group_pivot_y = float(pivot[1] / max(1, height - 1))
+                    values[i].group_axis_angle = axis_angle
+            self.object_drag_group_originals = self._clone_strokes(values)
+            stroke = values[reference[1]]
         self.object_drag_mode = handle or "move"
         self.object_drag_start = (float(event.x), float(event.y))
         self.object_drag_original = replace(stroke, points=stroke.points.copy())
@@ -6272,20 +7401,7 @@ F1：显示本快捷键表""")
 
     def _preview_clone(self, stroke: Stroke, full_width: int) -> Stroke:
         scale = self.preview_base.shape[1] / max(1, full_width)
-        return Stroke(
-            stroke.points.copy(), max(1, int(round(stroke.width * scale))),
-            max(0, int(round(stroke.feather * scale))), stroke.erase, stroke.locked,
-            stroke.auto_score, stroke.offset_x * scale, stroke.offset_y * scale,
-            stroke.rotation, stroke.length_scale, stroke.width_scale, stroke.opacity,
-            stroke.brightness_override, stroke.background_cleanup_override,
-            stroke.saturation_override, stroke.preserve_brightness_override,
-            stroke.match_exposure_override, stroke.blend_mode_override,
-            stroke.auto_blend_enabled, stroke.auto_strength, stroke.auto_black_point,
-            stroke.auto_cleanup, stroke.auto_brightness,
-            (None if stroke.auto_feather is None else max(1, int(round(stroke.auto_feather * scale)))),
-            source_mode=stroke.source_mode, star_removal=stroke.star_removal, mask_choke=stroke.mask_choke,
-            black_point_override=stroke.black_point_override,
-        )
+        return scaled_stroke_copy(stroke, scale)
 
     def _object_composite_settings(self, key: str) -> tuple:
         adjustment = {**self.adjustment_defaults, **self.image_adjustments.get(key, {})}
@@ -6359,7 +7475,16 @@ F1：显示本快捷键表""")
                 self._preview_clone(original, full_width),
                 bool(self.adjustment_defaults.get("auto_optimize", True)),
             )
-            old_crop = transformed_object_crop(self.preview_base, replace(old_scaled, star_removal=0), fast=True)
+            group_originals = getattr(self, "object_drag_group_originals", None)
+            if group_originals is not None:
+                members = self._group_member_indices(reference)
+                scaled_group = [self._preview_clone(item, full_width) for item in group_originals]
+                old_crop = transformed_group_crop(
+                    self.preview_base, scaled_group, members, fast=True,
+                    auto_optimize=bool(self.adjustment_defaults.get("auto_optimize", True)),
+                )
+            else:
+                old_crop = transformed_object_crop(self.preview_base, replace(old_scaled, star_removal=0), fast=True)
             if old_crop is not None:
                 _old_patch, old_alpha, _validity, old_box = old_crop
                 ox0, oy0, ox1, oy1 = old_box
@@ -6397,14 +7522,28 @@ F1：显示本快捷键表""")
         if stroke is None:
             return
         self.object_drag_last_render = now
-        scaled = auto_optimized_stroke(
-            self._preview_clone(stroke, self.object_drag_live_full_width),
-            bool(self.adjustment_defaults.get("auto_optimize", True)),
-        )
-        transformed_source = transformed_object_crop(
-            self.object_drag_live_source, scaled, fast=True
-        )
-        transformed_base = transformed_object_crop(self.preview_base, replace(scaled, star_removal=0), fast=True)
+        auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+        if getattr(self, "object_drag_group_originals", None) is not None and self.selected_object is not None:
+            key, _index = self.selected_object
+            members = self._group_member_indices(self.selected_object)
+            scaled_group = [self._preview_clone(item, self.object_drag_live_full_width)
+                            for item in self.strokes[key]]
+            transformed_source = transformed_group_crop(
+                self.object_drag_live_source, scaled_group, members, fast=True,
+                auto_optimize=auto_enabled,
+            )
+            transformed_base = transformed_group_crop(
+                self.preview_base, [replace(item, star_removal=0) for item in scaled_group],
+                members, fast=True, auto_optimize=auto_enabled,
+            )
+        else:
+            scaled = auto_optimized_stroke(
+                self._preview_clone(stroke, self.object_drag_live_full_width), auto_enabled,
+            )
+            transformed_source = transformed_object_crop(
+                self.object_drag_live_source, scaled, fast=True
+            )
+            transformed_base = transformed_object_crop(self.preview_base, replace(scaled, star_removal=0), fast=True)
         if transformed_source is None or transformed_base is None:
             old_box = self.object_drag_live_background_box
             old_patch = self.object_drag_live_background_patch
@@ -6575,6 +7714,10 @@ F1：显示本快捷键表""")
             cached = self.exact_preview_full_rgb if self.exact_preview_full_rgb is not None else self.preview_rgb
         if cached is None or cached.shape[:2] != self.preview_base.shape[:2]:
             return None
+        if cached is self.preview_base:
+            # Before the first global frame, zero-EV display can borrow the
+            # clean base. A local edit must take ownership before writing ROI.
+            cached = cached.copy()
         if blend_kind(self.blend_mode.get()) != 'legacy' or any(
             blend_kind(item.blend_mode_override) != 'legacy'
             for values in self.strokes.values() for item in values
@@ -6655,7 +7798,9 @@ F1：显示本快捷键表""")
 
     def _incremental_recomposed_object_image(
         self, reference: tuple[str, int], before: Stroke,
-        include_selected: bool,
+        include_selected: bool, *, roi_only: bool = False,
+        before_strokes: list[Stroke] | None = None,
+        after_strokes: list[Stroke] | None = None,
     ) -> np.ndarray | None:
         """Exactly rebuild the union of one object's old and new footprints."""
         self.last_incremental_delete_error = None
@@ -6693,10 +7838,24 @@ F1：显示本快捷键表""")
             )
             transformed = transformed_object_crop(self.preview_base, scaled_before, bounds_only=True)
             if transformed is None:
-                return cached_display.copy()
+                return None if roi_only else cached_display.copy()
             _patch, _old_alpha, _validity, old_box = transformed
             preview_h, preview_w = self.preview_base.shape[:2]
-            affected_boxes = [old_box]
+            affected_boxes = [old_box, *getattr(self, "object_roi_pending_boxes", [])]
+            for extra in before_strokes or []:
+                if not extra.points or extra.erase:
+                    continue
+                scaled = self._preview_clone(extra, full_width)
+                extent = transformed_object_crop(self.preview_base, scaled, bounds_only=True)
+                if extent is not None:
+                    affected_boxes.append(extent[3])
+            for extra in after_strokes or []:
+                if not extra.points or extra.erase:
+                    continue
+                scaled = self._preview_clone(extra, full_width)
+                extent = transformed_object_crop(self.preview_base, scaled, bounds_only=True)
+                if extent is not None:
+                    affected_boxes.append(extent[3])
 
             values_for_key = self.strokes.get(key, [])
             if include_selected and 0 <= deleted_index < len(values_for_key):
@@ -6714,12 +7873,9 @@ F1：显示本快捷键表""")
             x1 = max(box[2] for box in affected_boxes)
             y1 = max(box[3] for box in affected_boxes)
 
-            # A transformed object can touch the changed footprint while its
-            # source pixels live well outside that small destination overlap.
-            # Expand the ROI to the complete source/destination bounds of every
-            # intersecting stroke (including erasers), repeating until the set
-            # is stable. This remains an overlap-local update, but guarantees
-            # cropped compositing never receives an empty/truncated source.
+            # Read source patches in original canvas coordinates. Other layers
+            # that cross this rectangle are replayed inside it, but their
+            # distant pixels must not enlarge the rectangle being written.
             bounds_by_key: dict[str, tuple[int, list[tuple[Stroke, tuple[int, int, int, int], tuple[int, int, int, int]]]]] = {}
             for other_key, other_values in self.strokes.items():
                 if other_key not in self.pairs or (not shared and other_key != key):
@@ -6766,21 +7922,6 @@ F1：显示本快捷键表""")
                     records.append((other, destination_box, source_box))
                 bounds_by_key[other_key] = (other_width, records)
 
-            changed = True
-            while changed:
-                changed = False
-                for _other_key, (_other_width, records) in bounds_by_key.items():
-                    for _item, destination_box, source_box in records:
-                        ox0, oy0, ox1, oy1 = destination_box
-                        if not (ox0 < x1 and ox1 > x0 and oy0 < y1 and oy1 > y0):
-                            continue
-                        nx0 = min(x0, ox0, source_box[0])
-                        ny0 = min(y0, oy0, source_box[1])
-                        nx1 = max(x1, ox1, source_box[2])
-                        ny1 = max(y1, oy1, source_box[3])
-                        if (nx0, ny0, nx1, ny1) != (x0, y0, x1, y1):
-                            x0, y0, x1, y1 = nx0, ny0, nx1, ny1
-                            changed = True
             self.last_incremental_box = (x0, y0, x1, y1)
 
             # Gather only objects whose footprints intersect the deleted one.
@@ -6816,6 +7957,15 @@ F1：显示本快捷键表""")
                     if ox0 < x1 and ox1 > x0 and oy0 < y1 and oy1 > y0:
                         relevant_positive_indices.append(other_index)
                 if relevant_positive_indices:
+                    touching_groups = {
+                        values[index].group_id for index in relevant_positive_indices
+                        if values[index].group_id is not None
+                    }
+                    relevant_positive_indices.extend(
+                        index for index, item in enumerate(values)
+                        if not item.erase and item.group_id in touching_groups
+                        and index not in relevant_positive_indices
+                    )
                     # Preserve chronological erase semantics for intersecting
                     # positive objects, retaining the erasers that can affect
                     # this ROI. Fully distant strokes cannot be normalized into
@@ -6827,6 +7977,9 @@ F1：显示本快捷键表""")
                             relevant.append(item)
                             continue
                         if not item.erase or not item.points:
+                            continue
+                        if item.group_id is not None and item.group_id in touching_groups:
+                            relevant.append(item)
                             continue
                         transformed_eraser = transformed_object_crop(
                             self.preview_base,
@@ -6844,7 +7997,7 @@ F1：显示本快捷键表""")
             # In the shared-base editor global_preview_rgb is an owned committed
             # buffer, so replace only its dirty ROI. Separate mode can borrow a
             # source/exact frame and must copy to avoid mutating that input.
-            image = (
+            image = None if roi_only else (
                 cached_display
                 if shared and cached_display is self.global_preview_rgb
                 else cached_display.copy()
@@ -6895,18 +8048,16 @@ F1：显示本快捷键表""")
                 scaled_relevant = [
                     self._preview_clone(item, other_width) for item in relevant
                 ]
-                cropped_relevant = [
-                    stroke_for_image_crop(
-                        item, preview_w, preview_h, x0, y0, crop_w, crop_h
-                    ) for item in scaled_relevant
-                ]
                 replacement, _mask = compose_meteor_sources(
-                    aligned_preview[y0:y1, x0:x1],
-                    original_preview[y0:y1, x0:x1],
-                    replacement, cropped_relevant,
+                    aligned_preview, original_preview,
+                    replacement, scaled_relevant,
                     *self._object_composite_settings(other_key),
                     background=self.preview_base[y0:y1, x0:x1],
+                    canvas_origin=(x0, y0),
+                    context_base=self.preview_base,
                 )
+            if roi_only:
+                return replacement, (x0, y0, x1, y1)
             image[y0:y1, x0:x1] = replacement
             return image
         except Exception:
@@ -6951,6 +8102,19 @@ F1：显示本快捷键表""")
             ratio = current_distance / max(3.0, start_distance)
             stroke.length_scale = max(0.05, original.length_scale * ratio)
             stroke.width_scale = max(0.05, original.width_scale * ratio)
+        group_originals = getattr(self, "object_drag_group_originals", None)
+        if group_originals is not None:
+            key, _index = self.selected_object
+            values = self.strokes[key]
+            for member_index in self._group_member_indices(self.selected_object):
+                if member_index >= len(group_originals):
+                    continue
+                member, saved = values[member_index], group_originals[member_index]
+                member.offset_x = saved.offset_x + (stroke.offset_x - original.offset_x)
+                member.offset_y = saved.offset_y + (stroke.offset_y - original.offset_y)
+                member.rotation = saved.rotation + (stroke.rotation - original.rotation)
+                member.length_scale = saved.length_scale * stroke.length_scale / max(0.05, original.length_scale)
+                member.width_scale = saved.width_scale * stroke.width_scale / max(0.05, original.width_scale)
         self._render_live_object_drag()
         if self.object_drag_live_source is None:
             self._draw_selected_object_overlay()
@@ -6959,9 +8123,118 @@ F1：显示本快捷键表""")
     def _object_pointer_end(self, _event=None):
         stroke = self._selected_stroke()
         before = self.object_drag_original
+        group_before = getattr(self, "object_drag_group_before", None)
+        if group_before is not None and self.selected_object is not None:
+            key, index = self.selected_object
+            values = self.strokes.get(key, [])
+            live_patches = list(self.object_drag_live_last_patches)
+            committed_frame = self.object_drag_live_background
+            if committed_frame is None:
+                committed_frame = self.global_preview_rgb if self._uses_shared_base() else self.preview_rgb
+            moved = (stroke is not None and before is not None and any(
+                getattr(stroke, field) != getattr(before, field)
+                for field in ("offset_x", "offset_y", "rotation", "length_scale", "width_scale")
+            ))
+            changed = self._history_changed_strokes(group_before, values) if moved else []
+            self.object_drag_mode = None
+            self.object_drag_start = None
+            self.object_drag_original = None
+            self.object_drag_group_before = None
+            self.object_drag_group_originals = None
+            self._clear_live_object_drag()
+            if not changed:
+                values[:] = self._clone_strokes(group_before)
+                self._draw_selected_object_overlay()
+                return "break"
+            if (committed_frame is None or self.preview_base is None
+                    or committed_frame.shape != self.preview_base.shape
+                    or not committed_frame.flags.writeable
+                    or any(array is not None and np.shares_memory(committed_frame, array)
+                           for array in (self.preview_base, self.preview_source,
+                                         self.preview_aligned_source, self.preview_original_source))):
+                values[:] = self._clone_strokes(group_before)
+                self._render_preview()
+                self.status.set("局部像素缓存未就绪，本次变换未提交")
+                return "break"
+            old_positive = [item for item in group_before if not item.erase and item in changed]
+            new_positive = [item for item in values if not item.erase and item in changed]
+            footprint = old_positive[0] if old_positive else new_positive[0]
+            full_width = self._object_canvas_width(key)
+            boxes = list(getattr(self, "object_roi_pending_boxes", []))
+            for item in [*old_positive, *new_positive]:
+                scaled = self._preview_clone(item, full_width)
+                extent = transformed_object_crop(self.preview_base, scaled, bounds_only=True)
+                if extent is not None:
+                    boxes.append(extent[3])
+            for patch, box in live_patches:
+                x0, y0, x1, y1 = box
+                committed_frame[y0:y1, x0:x1] = patch
+                boxes.append(box)
+            if not boxes:
+                values[:] = self._clone_strokes(group_before)
+                self._render_preview()
+                self.status.set("流星不在当前画布范围内，本次变换未提交")
+                return "break"
+            self.object_roi_reference = (key, index)
+            self.object_roi_before = self._clone_strokes([footprint])[0]
+            self.object_roi_before_strokes = self._clone_strokes(old_positive)
+            self.object_roi_after_strokes = self._clone_strokes(new_positive)
+            self.object_roi_base = self.preview_base
+            self.object_roi_pending_boxes = boxes
+            self.last_incremental_box = (
+                min(box[0] for box in boxes), min(box[1] for box in boxes),
+                max(box[2] for box in boxes), max(box[3] for box in boxes),
+            )
+            self._record_edit(key, ("group_transform", index,
+                                    (group_before, self._clone_strokes(values))))
+            self._commit_incremental_global_preview(
+                committed_frame, validate=False, realtime=True, dirty_box=self.last_incremental_box,
+            )
+            self.status.set("整颗流星已移动；正在精算局部像素…")
+            self._schedule_autosave()
+            return "break"
         live_box = self.object_drag_live_box
         incremental = None
-        if stroke is not None and before is not None and stroke != before:
+        committed_frame = getattr(self, "object_drag_live_background", None)
+        if committed_frame is None and getattr(self, "preview_base", None) is not None and self.preview_base.size > 6_000_000:
+            committed_frame = self.global_preview_rgb if self._uses_shared_base() else self.preview_rgb
+        asynchronous_roi = (
+            stroke is not None and before is not None and stroke != before
+            and getattr(self, "preview_base", None) is not None and self.preview_base.size > 6_000_000
+            and committed_frame is not None
+            and committed_frame.flags.writeable
+            and all(
+                array is None or not np.shares_memory(committed_frame, array)
+                for array in (self.preview_base, self.preview_source,
+                              self.preview_aligned_source, self.preview_original_source)
+            )
+        )
+        if asynchronous_roi:
+            self.object_roi_reference = self.selected_object
+            self.object_roi_before = replace(before, points=before.points.copy())
+            self.object_roi_before_strokes = []
+            self.object_roi_after_strokes = []
+            self.object_roi_base = self.preview_base
+            self.last_incremental_delete_error = None
+            boxes = list(getattr(self, "object_roi_pending_boxes", []))
+            for patch, box in self.object_drag_live_last_patches:
+                x0, y0, x1, y1 = box
+                committed_frame[y0:y1, x0:x1] = patch
+                boxes.append(box)
+            full_width = self._object_canvas_width(self.selected_object[0])
+            for geometry in (before, stroke):
+                bounds = transformed_object_crop(self.preview_base, auto_optimized_stroke(
+                    self._preview_clone(geometry, full_width), bool(self.adjustment_defaults.get("auto_optimize", True))
+                ), bounds_only=True)
+                if bounds is not None:
+                    boxes.append(bounds[3])
+            self.object_roi_pending_boxes = boxes
+            self.last_incremental_box = (
+                min(b[0] for b in boxes), min(b[1] for b in boxes),
+                max(b[2] for b in boxes), max(b[3] for b in boxes),
+            )
+            incremental = committed_frame
+        elif stroke is not None and before is not None and stroke != before:
             incremental = self._incremental_selected_object_image(before)
         self.object_drag_mode = None
         self.object_drag_start = None
@@ -6972,7 +8245,10 @@ F1：显示本快捷键表""")
                 self._commit_incremental_global_preview(
                     incremental, validate=False, realtime=True, dirty_box=self.last_incremental_box
                 )
-                self.status.set("流星局部已精确更新；未重绘画面其他区域")
+                self.status.set("流星位置已更新；正在精算局部像素…" if asynchronous_roi
+                                else "流星局部已精确更新；未重绘画面其他区域")
+                if asynchronous_roi:
+                    self.exact_preview_status.set("精准预览：正在更新流星局部像素…")
             else:
                 # A cache/decode miss must never promote one-object editing to a
                 # complete project rebuild. Commit the already-visible local drag
@@ -6996,6 +8272,8 @@ F1：显示本快捷键表""")
         else:
             self._draw_selected_object_overlay()
         self._clear_live_object_drag()
+        if getattr(self, "object_roi_pending_boxes", None) and not asynchronous_roi:
+            self._queue_object_roi_refinement()
         return "break"
 
     def _record_object_transform(self, before: Stroke) -> None:
@@ -7008,6 +8286,33 @@ F1：显示本快捷键表""")
         self._sync_matching_candidate(key, stroke)
         after = replace(stroke, points=stroke.points.copy())
         self._record_edit(key, ("transform", index, (before, after)))
+
+    def _commit_group_state_change(
+        self, reference: tuple[str, int], before: list[Stroke], kind: str,
+    ) -> bool:
+        """Record one logical-meteor edit and update only its old/new footprint."""
+        key, index = reference
+        values = self.strokes.get(key, [])
+        after = self._clone_strokes(values)
+        if before == after:
+            return True
+        self._record_edit(key, (kind, index, (before, after)))
+        changed = self._history_changed_strokes(before, after)
+        old_positive = [item for item in before if not item.erase and item in changed]
+        new_positive = [item for item in after if not item.erase and item in changed]
+        footprint = old_positive or new_positive
+        if not footprint:
+            return True
+        incremental = self._incremental_recomposed_object_image(
+            reference, footprint[0], include_selected=kind != "group_delete",
+            before_strokes=old_positive, after_strokes=new_positive,
+        )
+        if incremental is None:
+            return False
+        self._commit_incremental_global_preview(
+            incremental, validate=False, realtime=True, dirty_box=self.last_incremental_box,
+        )
+        return True
 
     def _matching_candidate(self, key: str, stroke: Stroke) -> tuple[int, Stroke] | None:
         for index, candidate in enumerate(self.candidates.get(key, [])):
@@ -7043,6 +8348,7 @@ F1：显示本快捷键表""")
         candidate.auto_cleanup = stroke.auto_cleanup
         candidate.auto_brightness = stroke.auto_brightness
         candidate.auto_feather = stroke.auto_feather
+        candidate.feather_manual = stroke.feather_manual
         candidate.source_mode = stroke.source_mode
 
     def _invalidate_global_preview(self) -> None:
@@ -7105,6 +8411,17 @@ F1：显示本快捷键表""")
         self.global_preview_signature = signature
         # A local commit supersedes every older full-composite generation.
         self.global_preview_generation = getattr(self, "global_preview_generation", 0) + 1
+        if not hasattr(self, "local_preview_commit_log"):
+            self.local_preview_commit_log = deque()
+        self.local_preview_revision = getattr(self, "local_preview_revision", 0) + 1
+        self.local_preview_commit_log.append((self.local_preview_revision, dirty_box))
+        # Retain every newer ROI while an exposure frame is in flight. Otherwise
+        # bound this small metadata history, independently of full-worker epochs.
+        exposure_revision = getattr(self, "base_exposure_pending_revision", None)
+        while len(self.local_preview_commit_log) > 64 and (
+            exposure_revision is None or self.local_preview_commit_log[0][0] <= exposure_revision
+        ):
+            self.local_preview_commit_log.popleft()
         # The main canvas stores an 8-bit display of the 16-bit exact result.
         # A one-object recomposition already updates that display at full source
         # resolution, so promote it to the current exact-view state instead of
@@ -7176,6 +8493,64 @@ F1：显示本快捷键表""")
             self._render_preview()
         if validate:
             self._schedule_global_exact_validation(signature)
+        if getattr(self, "object_roi_pending_boxes", None) and not getattr(self, "object_roi_delivery_active", False):
+            self._queue_object_roi_refinement()
+
+    def _queue_object_roi_refinement(self) -> None:
+        """Snapshot Tk state now; compute only a destination patch off-thread."""
+        if self.object_drag_mode is not None:
+            return
+        if getattr(self, "object_roi_base", None) is not self.preview_base:
+            self.object_roi_pending_boxes = []
+            self.background_tasks.cancel("object_roi")
+            return
+        reference = self.object_roi_reference
+        if reference is None or reference[0] not in self.pairs:
+            self.object_roi_pending_boxes = []
+            return
+        state = SimpleNamespace(**self.__dict__)
+        state.strokes = {key: [replace(s, points=s.points.copy()) for s in values] for key, values in self.strokes.items()}
+        state.pairs = dict(self.pairs)
+        state.original_sources = dict(self.original_sources)
+        state.image_adjustments = {key: dict(values) for key, values in self.image_adjustments.items()}
+        state.adjustment_defaults = dict(self.adjustment_defaults)
+        state.object_roi_pending_boxes = list(self.object_roi_pending_boxes)
+        state.output_mode = SimpleNamespace(get=lambda value=self.output_mode.get(): value)
+        state.blend_mode = SimpleNamespace(get=lambda value=self.blend_mode.get(): value)
+        for name in ("_uses_shared_base", "_object_canvas_width", "_preview_clone", "_object_composite_settings"):
+            setattr(state, name, MethodType(getattr(MeteorComposer, name), state))
+        # These cache methods already protect array access with their cache lock;
+        # neither reads Tk variables nor writes material pixels.
+        state._cached_layer_preview = self._cached_layer_preview
+        state._cached_full_image = self._cached_full_image
+        signature = self._object_roi_state_signature()
+        before = replace(self.object_roi_before, points=self.object_roi_before.points.copy())
+        before_strokes = self._clone_strokes(getattr(self, "object_roi_before_strokes", []))
+        after_strokes = self._clone_strokes(getattr(self, "object_roi_after_strokes", []))
+        base = self.preview_base
+
+        def work(token):
+            if token.cancelled:
+                return None
+            result = MeteorComposer._incremental_recomposed_object_image(
+                state, reference, before, True, roi_only=True,
+                before_strokes=before_strokes, after_strokes=after_strokes,
+            )
+            if token.cancelled:
+                return None
+            return ("object_roi", signature, base, result, state.last_incremental_delete_error)
+
+        self._run_scheduled_worker("object_roi", work)
+
+    def _object_roi_state_signature(self) -> str:
+        # Shared composition does not depend on the navigation selection.
+        # Separate outputs do, so switching photographs rejects the old patch.
+        return json.dumps({
+            "composition": self._global_preview_state_signature(),
+            "exposure": self.base_exposure_tenths.get(),
+            "output": self.output_mode.get(),
+            "current": "" if self._uses_shared_base() else str(self.current_path),
+        }, sort_keys=True, ensure_ascii=False)
 
     def _cancel_deferred_full_preview_work(self) -> None:
         """Cancel whole-project work superseded by a local object edit."""
@@ -7375,6 +8750,16 @@ F1：显示本快捷键表""")
         if not (0 <= index < len(values)):
             self._clear_object_selection()
             return "break"
+        members = self._group_member_indices(self.selected_object)
+        if len(members) > 1:
+            before_group = self._clone_strokes(values)
+            for member_index in reversed(members):
+                del values[member_index]
+            updated = self._commit_group_state_change((key, index), before_group, "group_delete")
+            self._clear_object_selection()
+            self._update_tree_status_for_key(key)
+            self.status.set("已删除整颗流星；可撤销" if updated else "已删除整颗流星；局部缓存暂不可用")
+            return "break"
         before = replace(values[index], points=values[index].points.copy())
         incremental = self._incremental_deleted_object_image((key, index), before)
         stroke = values.pop(index)
@@ -7403,6 +8788,17 @@ F1：显示本快捷键表""")
         if stroke is None:
             self.status.set("没有可重置的流星")
             return
+        if self.selected_object is not None:
+            members = self._group_member_indices(self.selected_object)
+            if len(members) > 1:
+                key, _index = self.selected_object
+                before_group = self._clone_strokes(self.strokes[key])
+                for member_index in members:
+                    reset_stroke_geometry(self.strokes[key][member_index])
+                self._commit_group_state_change(self.selected_object, before_group, "group_transform")
+                self._draw_selected_object_overlay()
+                self.status.set("已恢复整颗流星的原始位置和形态")
+                return
         before = replace(stroke, points=stroke.points.copy())
         reset_stroke_geometry(stroke)
         if stroke != before:
@@ -7516,6 +8912,11 @@ F1：显示本快捷键表""")
         stroke = self.strokes[str(self.current_path)][index]
         self.mask_menu.entryconfigure(0, state="disabled" if stroke.locked else "normal")
         self.mask_menu.entryconfigure(1, label="解除锁定" if stroke.locked else "锁定这条蒙版")
+        self.mask_menu.entryconfigure(
+            3, state="normal" if any(stroke_is_transformed(self.strokes[str(self.current_path)][i])
+                                     for i in self._group_member_indices((str(self.current_path), index)))
+            else "disabled",
+        )
         self.status.set("已选中锁定蒙版；可解除锁定" if stroke.locked else "已选中整条蒙版；可删除或锁定")
         try:
             self.mask_menu.tk_popup(event.x_root, event.y_root)
@@ -7539,6 +8940,29 @@ F1：显示本快捷键表""")
         self.context_stroke_index = index
         self._delete_context_stroke()
         return "break"
+
+    def _restore_context_stroke_geometry(self) -> None:
+        """Restore the hit logical meteor without changing its strokes or settings."""
+        if self.current_path is None or self.context_stroke_index is None:
+            return
+        key, index = str(self.current_path), self.context_stroke_index
+        values = self.strokes.get(key, [])
+        if not (0 <= index < len(values)) or values[index].erase:
+            return
+        members = self._group_member_indices((key, index))
+        if not any(stroke_is_transformed(values[i]) for i in members):
+            return
+        before = self._clone_strokes(values)
+        for i in members:
+            reset_stroke_geometry(values[i])
+        self._record_edit(key, ("group_transform", index, (before, self._clone_strokes(values))))
+        self.context_stroke_index = None
+        if self.context_highlight is not None:
+            self.canvas.delete(self.context_highlight)
+            self.context_highlight = None
+        self._render_preview()
+        self._schedule_group_adjustment_roi((key, index), before, show_mask=False, fast_preview=False)
+        self.status.set("已还原整颗流星的原始位置和形态；蒙版及融合参数保持不变")
 
     def _record_edit(self, key: str, action: tuple[str, int, object]) -> None:
         history = self.edit_history.setdefault(key, [])
@@ -7575,6 +8999,20 @@ F1：显示本快捷键表""")
     @staticmethod
     def _history_action_label(action: tuple[str, int, object]) -> str:
         kind, _index, payload = action
+        if kind == "extend":
+            return "续接橡皮擦修改" if payload[1].erase else "续接画笔蒙版"
+        if kind == "batch_source":
+            return "切换本图全部流星来源"
+        if kind in {"group_add", "group_edit"}:
+            return "补画同一颗流星" if kind == "group_add" else "续接同一颗流星"
+        if kind == "group_transform":
+            return "变换整颗流星"
+        if kind == "group_adjust":
+            return "调整整颗流星参数"
+        if kind == "group_delete":
+            return "删除整颗流星"
+        if kind == "group_lock":
+            return "锁定/解除锁定整颗流星"
         labels = {
             "add": "添加画笔蒙版" if not getattr(payload, "erase", False) else "添加橡皮擦修改",
             "delete": "删除蒙版",
@@ -7739,6 +9177,17 @@ F1：显示本快捷键表""")
         index = self.context_stroke_index
         if not (0 <= index < len(values)) or values[index].erase:
             return
+        members = self._group_member_indices((key, index))
+        if len(members) > 1:
+            before_group = self._clone_strokes(values)
+            locked = not values[index].locked
+            for member_index in members:
+                values[member_index].locked = locked
+            self._record_edit(key, ("group_lock", index, (before_group, self._clone_strokes(values))))
+            self.context_stroke_index = None
+            self._render_preview()
+            self.status.set("已锁定整颗流星" if locked else "已解除整颗流星锁定")
+            return
         before = replace(values[index], points=values[index].points.copy())
         values[index].locked = not values[index].locked
         locked = values[index].locked
@@ -7782,6 +9231,7 @@ F1：显示本快捷键表""")
         if not (0 <= index < len(values)) or values[index].erase:
             return
         stroke = values[index]
+        group_members = self._group_member_indices((object_key, index))
         before = replace(stroke, points=stroke.points.copy())
         dialog = tk.Toplevel(self)
         dialog.title("变换这颗流星")
@@ -7819,20 +9269,48 @@ F1：显示本快捷键表""")
         buttons.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="e", pady=(8, 0))
 
         def apply_values(reset: bool = False) -> None:
+            before_group = self._clone_strokes(values) if len(group_members) > 1 else None
             try:
                 if reset:
-                    reset_stroke_geometry(stroke)
+                    for member_index in group_members:
+                        reset_stroke_geometry(values[member_index])
                 else:
-                    stroke.offset_x = float(variables["offset_x"].get())
-                    stroke.offset_y = float(variables["offset_y"].get())
-                    stroke.rotation = float(variables["rotation"].get())
-                    stroke.length_scale = max(0.05, float(variables["length_scale"].get()))
-                    stroke.width_scale = max(0.05, float(variables["width_scale"].get()))
-                    stroke.opacity = float(np.clip(float(variables["opacity"].get()) / 100.0, 0.0, 1.0))
+                    changes = {
+                        "offset_x": float(variables["offset_x"].get()),
+                        "offset_y": float(variables["offset_y"].get()),
+                        "rotation": float(variables["rotation"].get()),
+                        "length_scale": max(0.05, float(variables["length_scale"].get())),
+                        "width_scale": max(0.05, float(variables["width_scale"].get())),
+                        "opacity": float(np.clip(float(variables["opacity"].get()) / 100.0, 0.0, 1.0)),
+                    }
+                    if len(group_members) > 1 and stroke.group_pivot_x is None:
+                        width, height = self.current_dims
+                        points = np.asarray([
+                            (x * (width - 1), y * (height - 1))
+                            for member_index in group_members if not values[member_index].erase
+                            for x, y in values[member_index].points
+                        ])
+                        pivot = points.mean(axis=0)
+                        angle = float(np.rad2deg(np.arctan2(
+                            points[-1, 1] - points[0, 1], points[-1, 0] - points[0, 0]
+                        )))
+                        for member_index in group_members:
+                            member = values[member_index]
+                            member.group_pivot_x = float(pivot[0] / max(1, width - 1))
+                            member.group_pivot_y = float(pivot[1] / max(1, height - 1))
+                            member.group_axis_angle = angle
+                    for member_index in group_members:
+                        for field, value in changes.items():
+                            setattr(values[member_index], field, value)
             except (ValueError, tk.TclError):
                 show_copyable_error(APP_NAME, "变换参数无效", parent=dialog)
                 return
             self.context_stroke_index = None
+            if before_group is not None:
+                self._commit_group_state_change((object_key, index), before_group, "group_transform")
+                self._draw_selected_object_overlay()
+                dialog.destroy()
+                return
             incremental = None
             if stroke != before:
                 if self.selected_object == (object_key, index):
@@ -7855,11 +9333,207 @@ F1：显示本快捷键表""")
         from action_icons import iconize_actions
         iconize_actions(dialog)
 
+    def _selected_mask_geometry(self, reference: tuple[str, int]):
+        """Return the fixed group pivot and its source-to-canvas linear map."""
+        key, index = reference
+        values = self.strokes[key]
+        members = self._group_member_indices(reference)
+        positive = [values[i] for i in members if not values[i].erase and values[i].points]
+        if not positive:
+            return None
+        representative = values[index]
+        width, height = self.current_dims
+        points = np.asarray([
+            (x * max(1, width - 1), y * max(1, height - 1))
+            for item in positive for x, y in item.points
+        ], np.float64)
+        pivot = (np.asarray((representative.group_pivot_x * max(1, width - 1),
+                             representative.group_pivot_y * max(1, height - 1)))
+                 if representative.group_pivot_x is not None and representative.group_pivot_y is not None
+                 else points.mean(axis=0))
+        direction = points[-1] - points[0] if len(points) > 1 else np.asarray((1.0, 0.0))
+        axis_angle = (float(representative.group_axis_angle)
+                      if representative.group_axis_angle is not None else
+                      float(np.rad2deg(np.arctan2(direction[1], direction[0]))))
+        theta = np.deg2rad(axis_angle)
+        rotation = np.deg2rad(representative.rotation)
+        def rot(angle):
+            return np.asarray(((np.cos(angle), -np.sin(angle)),
+                               (np.sin(angle), np.cos(angle))), np.float64)
+        axis = rot(theta)
+        linear = rot(rotation) @ axis @ np.diag((
+            max(0.05, representative.length_scale), max(0.05, representative.width_scale),
+        )) @ axis.T
+        return pivot, axis_angle, linear, np.linalg.inv(linear)
+
+    def _start_selected_mask_stroke(self, event) -> str:
+        if self.preview_base is None or self._selected_stroke() is None:
+            return "break"
+        self.background_tasks.cancel("object_roi")
+        self.object_roi_pending_boxes = []
+        self.object_roi_reference = None
+        self._cancel_deferred_full_preview_work()
+        if self.active_points:
+            self._commit_selected_mask_stroke()
+        if self.alt_previous_mode is not None and not self._alt_held(event):
+            self._restore_alt_tool()
+        point = self._event_normalized(event)
+        if point is None:
+            return "break"
+        self.active_selected_mask = self.selected_object
+        self.active_tool_mode = self.edit_mode.get()
+        self.active_tool_width = self._tool_width()
+        self.active_tool_feather = int(self.feather.get())
+        self.active_shift_line = False
+        self.active_points = [point]
+        self.active_canvas_line = None
+        self.cursor_position = (float(event.x), float(event.y))
+        try:
+            self.canvas.grab_set()
+        except tk.TclError:
+            pass
+        self._draw_active_stroke()
+        return "break"
+
+    def _finish_selected_mask_stroke(self) -> None:
+        if self.active_canvas_line is not None:
+            self.canvas.delete(self.active_canvas_line)
+        self.active_canvas_line = None
+        self.active_points = []
+        self.active_selected_mask = None
+        self.active_tool_mode = None
+        self.active_tool_width = 0
+        self.active_tool_feather = 0
+        self.active_shift_line = False
+        try:
+            if self.canvas.grab_current() is self.canvas:
+                self.canvas.grab_release()
+        except tk.TclError:
+            pass
+        self._update_brush_cursor()
+
+    def _commit_selected_mask_stroke(self) -> bool:
+        reference = self.active_selected_mask
+        if reference is None or not self.active_points or self.preview_base is None:
+            self._finish_selected_mask_stroke()
+            return False
+        key, index = reference
+        values = self.strokes.get(key, [])
+        if not (0 <= index < len(values)) or values[index].erase:
+            self._finish_selected_mask_stroke()
+            return False
+        geometry = self._selected_mask_geometry(reference)
+        if geometry is None:
+            self._finish_selected_mask_stroke()
+            return False
+        pivot, axis_angle, linear, inverse = geometry
+        width, height = self.current_dims
+        displacement = np.asarray((values[index].offset_x, values[index].offset_y), np.float64)
+        source_points = []
+        for x, y in self.active_points:
+            destination = np.asarray((x * max(1, width - 1), y * max(1, height - 1)))
+            source = inverse @ (destination - pivot - displacement) + pivot
+            if not (0 <= source[0] < width and 0 <= source[1] < height):
+                self._finish_selected_mask_stroke()
+                self.status.set("画笔位置超出原素材，蒙版未修改")
+                return False
+            source_points.append((float(source[0] / max(1, width - 1)),
+                                  float(source[1] / max(1, height - 1))))
+        group_id = values[index].group_id or uuid.uuid4().hex
+        brush_shape = valid_brush_shape(inverse.flat)
+        if brush_shape is None:
+            self._finish_selected_mask_stroke()
+            self.status.set("当前变换比例超出画笔可编辑范围；蒙版未修改")
+            return False
+        candidate = replace(
+            values[index], points=source_points, width=self.active_tool_width,
+            feather=self.active_tool_feather, erase=self.active_tool_mode == "erase",
+            auto_score=None, group_id=group_id, feather_manual=True,
+            group_pivot_x=float(pivot[0] / max(1, width - 1)),
+            group_pivot_y=float(pivot[1] / max(1, height - 1)),
+            group_axis_angle=axis_angle,
+            brush_shape=brush_shape,
+        )
+        members = self._group_member_indices(reference)
+        preview_values = [self._preview_clone(item, width) for item in values]
+        source_plane = self.preview_base[:, :, 0]
+        current = transformed_group_crop(
+            source_plane, preview_values, members, fast=True,
+            auto_optimize=bool(self.adjustment_defaults.get("auto_optimize", True)),
+        )
+        proposed = transformed_object_crop(
+            source_plane, self._preview_clone(candidate, width), fast=True,
+        )
+        connected = False
+        if current is not None and proposed is not None:
+            existing, existing_box = current[1], current[3]
+            fresh, fresh_box = proposed[1], proposed[3]
+            x0, y0 = max(existing_box[0], fresh_box[0]), max(existing_box[1], fresh_box[1])
+            x1, y1 = min(existing_box[2], fresh_box[2]), min(existing_box[3], fresh_box[3])
+            if x1 > x0 and y1 > y0:
+                connected = bool(np.any(
+                    (existing[y0-existing_box[1]:y1-existing_box[1],
+                              x0-existing_box[0]:x1-existing_box[0]] > 0.04) &
+                    (fresh[y0-fresh_box[1]:y1-fresh_box[1],
+                           x0-fresh_box[0]:x1-fresh_box[0]] > 0.04)
+                ))
+        if not connected:
+            x0, y0, x1, y1 = self.display_box
+            px, py = self.active_points[-1]
+            from action_icons import show_canvas_hint
+            show_canvas_hint(
+                self.canvas, "请连接所选蒙版",
+                (int(round(x0 + px * (x1 - x0))),
+                 int(round(y0 + py * (y1 - y0)))),
+            )
+            self._finish_selected_mask_stroke()
+            self.status.set("新笔画须接触所选流星的有效蒙版；已忽略这笔")
+            return False
+        before = self._clone_strokes(values)
+        old_group = [before[i] for i in members]
+        for member_index in members:
+            member = values[member_index]
+            member.group_id = group_id
+            member.group_pivot_x = candidate.group_pivot_x
+            member.group_pivot_y = candidate.group_pivot_y
+            member.group_axis_angle = axis_angle
+        values.append(candidate)
+        new_group = [values[i] for i in members] + [candidate]
+        incremental = self._incremental_recomposed_object_image(
+            reference, old_group[0], include_selected=True,
+            before_strokes=old_group, after_strokes=new_group,
+        )
+        if incremental is None:
+            values[:] = before
+            self._finish_selected_mask_stroke()
+            self.status.set("局部预览暂不可用；蒙版未修改")
+            return False
+        self._record_edit(key, ("group_add", 0, (before, self._clone_strokes(values))))
+        self._finish_selected_mask_stroke()
+        self._update_tree_status_for_key(key)
+        self.show_mask.set(True)
+        self._commit_incremental_global_preview(
+            incremental, validate=False, dirty_box=self.last_incremental_box,
+        )
+        self.status.set("已补画所选流星蒙版" if not candidate.erase else "已擦除所选流星蒙版")
+        return True
+
     def _stroke_start(self, event) -> None:
+        if self.size_drag is not None:
+            return "break"
+        self.canvas.focus_set()
+        if self.hand_tool.get() or self.space_pan_held:
+            return self._canvas_pan_start_event(event, with_left=True)
+        if sys.platform == "darwin" and (int(event.state) & 0x0004) and self._alt_held(event):
+            return self._start_size_drag(event, button=1)
         if not self.current_path:
             return
-        if getattr(self, "space_pan_held", False):
-            return self._canvas_pan_start_event(event, with_left=True)
+        if self.view_mode.get() == "blend" and self.selected_object is not None:
+            handle = self._object_handle_at(event.x, event.y)
+            nearby = self._find_object_near(event.x, event.y)
+            if (self.selected_canvas_tool.get() in {"paint", "erase"}
+                    and handle is None and (nearby is None or nearby == self.selected_object)):
+                return self._start_selected_mask_stroke(event)
         if self.view_mode.get() in {"blend", "labeled"}:
             return self._object_pointer_start(event)
         if self.view_mode.get() != "source":
@@ -7873,7 +9547,7 @@ F1：显示本快捷键表""")
         # Alt/Option key-up can be swallowed by the OS menu/focus handling. If
         # the next mouse-down no longer carries Mod1, restore the visible tool
         # before deciding whether this stroke paints or erases.
-        alt_is_physically_held = bool(int(getattr(event, "state", 0)) & 0x0008)
+        alt_is_physically_held = self._alt_held(event)
         if getattr(self, "alt_previous_mode", None) is not None and not alt_is_physically_held:
             self._restore_alt_tool()
         # The floating candidate button is handled only by the canvas, so selecting a
@@ -7887,12 +9561,15 @@ F1：显示本快捷键表""")
         if point is None:
             return
         self._clear_candidate_hover()
-        anchor = self.shift_anchors.get(str(self.current_path))
-        self.active_shift_line = bool(event.state & 0x0001) and anchor is not None
-        self.active_points = [anchor, point] if self.active_shift_line else [point]
         self.active_tool_mode = self.edit_mode.get()
         self.active_tool_width = self._tool_width()
         self.active_tool_feather = int(self.feather.get())
+        key = str(self.current_path)
+        anchor = self.shift_anchors.get(key)
+        self.active_shift_line = bool(event.state & 0x0001) and anchor is not None and self._shift_extension_index(
+            key, anchor, self.active_tool_mode, self.active_tool_width, self.active_tool_feather,
+        ) is not None
+        self.active_points = [anchor, point] if self.active_shift_line else [point]
         self.active_canvas_line = None
         self.cursor_position = (float(event.x), float(event.y))
         try:
@@ -7905,7 +9582,7 @@ F1：显示本快捷键表""")
             self.live_erase_stroke = Stroke(
                 self.active_points.copy(), self.active_tool_width,
                 self.active_tool_feather, True,
-                source_mode=self._current_source_mode(),
+                source_mode=self._current_source_mode(), feather_manual=True,
             )
             self._refresh_live_mask(force=True)
         else:
@@ -7974,6 +9651,8 @@ F1：显示本快捷键表""")
         return int(self.eraser_width.get() if self.edit_mode.get() == "erase" else self.brush_width.get())
 
     def _stroke_move(self, event) -> None:
+        if self.size_drag is not None and self.size_drag[3] == 1:
+            return self._move_size_drag(event)
         if getattr(self, "canvas_pan_with_left", False):
             return self._canvas_pan_move_event(event)
         if self.object_drag_mode is not None:
@@ -8004,10 +9683,19 @@ F1：显示本快捷键表""")
         return "break"
 
     def _stroke_end(self, event) -> None:
+        if self.size_drag is not None and self.size_drag[3] == 1:
+            return self._release_size_drag(event, button=1)
         if getattr(self, "canvas_pan_with_left", False):
             return self._canvas_pan_end_event(event)
         if self.object_drag_mode is not None:
             return self._object_pointer_end(event)
+        if self.active_selected_mask is not None:
+            point = self._event_normalized(event)
+            if point is not None and not self.active_shift_line and (
+                    not self.active_points or point != self.active_points[-1]):
+                self.active_points.append(point)
+            self._commit_selected_mask_stroke()
+            return "break"
         if not self.active_points or not self.current_path:
             return
         point = self._event_normalized(event)
@@ -8029,44 +9717,205 @@ F1：显示本快捷键表""")
         proxy.y = int(event.y_root - self.canvas.winfo_rooty())
         self._stroke_end(proxy)
 
+    def _shift_extension_index(
+        self, key: str, anchor: tuple[float, float], mode: str, width: int, feather: int,
+    ) -> int | None:
+        """Only the latest unchanged manual stroke can accept a Shift segment."""
+        values = self.strokes.get(key, [])
+        history = self.edit_history.get(key, [])
+        if not values or not history:
+            return None
+        last = values[-1]
+        kind, index, payload = history[-1]
+        if kind in {"group_add", "group_edit"}:
+            if not isinstance(payload, tuple) or payload[1][-1] != last:
+                return None
+            index = len(values) - 1
+        if index != len(values) - 1 or kind not in {"add", "extend", "group_add", "group_edit"}:
+            return None
+        if kind == "add" and payload != last:
+            return None
+        if kind == "extend" and payload[1] != last:
+            return None
+        if (
+            not last.points or last.points[-1] != anchor or last.locked
+            or last.auto_score is not None or stroke_is_transformed(last)
+            or last.erase != (mode == "erase") or last.width != width
+            or last.feather != feather
+            or normalized_source_mode(last) != self._current_source_mode()
+        ):
+            return None
+        return index
+
+    @staticmethod
+    def _group_settings(stroke: Stroke) -> tuple:
+        """Parameters that must agree before two painted paths become one meteor."""
+        return (
+            normalized_source_mode(stroke), stroke.opacity, stroke.brightness_override,
+            stroke.background_cleanup_override, stroke.saturation_override,
+            stroke.preserve_brightness_override, stroke.match_exposure_override,
+            stroke.blend_mode_override, stroke.auto_blend_enabled, stroke.auto_strength,
+            stroke.auto_black_point, stroke.auto_cleanup, stroke.auto_brightness,
+            stroke.auto_feather, stroke.star_removal, stroke.mask_choke,
+            stroke.black_point_override,
+        )
+
+    def _ensure_connected_groups(self, key: str) -> bool:
+        """Assign compatible manual paint strokes by local core-mask contact."""
+        values = self.strokes.get(key, [])
+        if not values:
+            return False
+        width, height = (
+            self.current_dims if self.current_path is not None and key == str(self.current_path)
+            else image_info(Path(key))[:2]
+        )
+        eligible = lambda _index, item: (
+            not item.erase and item.points and item.auto_score is None
+            and not item.locked and not stroke_is_transformed(item)
+        )
+        components = connected_components_for_paints(
+            values, width, height, eligible,
+            lambda item, w, h: build_mask_crop([item], w, h),
+            lambda a, b: self._group_settings(a) == self._group_settings(b),
+        )
+        changed = False
+        for indices in components:
+            prior_ids = [values[index].group_id for index in indices if values[index].group_id]
+            chosen = prior_ids[0] if prior_ids else uuid.uuid4().hex
+            merged_ids = set(prior_ids) - {chosen}
+            for index in indices:
+                if values[index].group_id != chosen:
+                    values[index].group_id = chosen
+                    changed = True
+            for item in values:
+                if item.erase and item.group_id in merged_ids:
+                    item.group_id = chosen
+                    changed = True
+        return changed
+
+    def _attach_eraser_to_group(self, key: str, index: int) -> None:
+        values = self.strokes[key]
+        eraser = values[index]
+        if not eraser.erase or not eraser.points:
+            return
+        probe = [*values[:index], replace(eraser, erase=False), *values[index + 1:]]
+        width, height = self.current_dims
+        components = connected_components_for_paints(
+            probe, width, height,
+            lambda i, item: i == index or (
+                not item.erase and item.group_id is not None
+                and normalized_source_mode(item) == normalized_source_mode(eraser)
+            ),
+            lambda item, w, h: build_mask_crop([item], w, h),
+        )
+        touched = next((part for part in components if index in part), [])
+        groups = [values[i].group_id for i in touched if i != index and values[i].group_id]
+        if groups:
+            eraser.group_id = groups[0]
+
+    def _inherit_contacted_group_settings(self, key: str, index: int) -> None:
+        """A new paint path inherits one touched editable meteor's blend settings."""
+        values = self.strokes[key]
+        fresh = values[index]
+        if fresh.erase or not fresh.points:
+            return
+        width, height = self.current_dims
+        touched = directly_touching_paints(
+            values, index, width, height,
+            lambda i, item: (
+                not item.erase and item.points and item.auto_score is None
+                and not item.locked and not stroke_is_transformed(item)
+                and normalized_source_mode(item) == normalized_source_mode(fresh)
+            ),
+            lambda item, w, h: build_mask_crop([item], w, h),
+        )
+        groups = {values[i].group_id for i in touched if values[i].group_id}
+        if len(groups) != 1:
+            return
+        existing = next(values[i] for i in touched if values[i].group_id in groups)
+        if any(self._group_settings(values[i]) != self._group_settings(existing)
+               for i in touched):
+            return
+        for field in (
+            "opacity", "brightness_override", "background_cleanup_override",
+            "saturation_override", "preserve_brightness_override", "match_exposure_override",
+            "blend_mode_override", "auto_blend_enabled", "auto_strength", "auto_black_point",
+            "auto_cleanup", "auto_brightness", "auto_feather", "star_removal",
+            "mask_choke", "black_point_override",
+        ):
+            setattr(fresh, field, getattr(existing, field))
+
     def _commit_active_stroke(self) -> bool:
         if not self.active_points or not self.current_path:
             return False
+        key = str(self.current_path)
+        self._ensure_connected_groups(key)
+        prior_values = self._clone_strokes(self.strokes.get(key, []))
+        extend_index = (
+            self._shift_extension_index(
+                key, self.active_points[0], self.active_tool_mode,
+                self.active_tool_width, self.active_tool_feather,
+            ) if self.active_shift_line else None
+        )
         live_stroke = self.live_erase_stroke
-        if live_stroke is not None:
+        if extend_index is not None:
+            values = self.strokes[key]
+            before = replace(values[extend_index], points=values[extend_index].points.copy())
+            stroke = replace(before, points=[*before.points, *self.active_points[1:]])
+            values[extend_index] = stroke
+            self.active_action_index = extend_index
+        elif live_stroke is not None:
             live_stroke.points = self.active_points.copy()
             stroke = live_stroke
             values = self.strokes.setdefault(str(self.current_path), [])
             self.active_action_index = len(values)
             values.append(stroke)
+            self._attach_eraser_to_group(key, self.active_action_index)
         else:
             stroke = Stroke(
                 self.active_points.copy(), self.active_tool_width or self._tool_width(),
                 self.active_tool_feather, False,
                 source_mode=self._current_source_mode(),
                 star_removal=NEW_METEOR_STAR_REMOVAL,
+                group_id=uuid.uuid4().hex,
+                feather_manual=True,
             )
             values = self.strokes.setdefault(str(self.current_path), [])
             self.active_action_index = len(values)
             values.append(stroke)
-        key = str(self.current_path)
+            self._inherit_contacted_group_settings(key, self.active_action_index)
+            self._ensure_connected_groups(key)
         reference = (key, self.active_action_index)
-        self._record_edit(key, ("add", self.active_action_index, stroke))
+        group_members = [i for i, item in enumerate(values) if stroke.group_id and item.group_id == stroke.group_id]
+        grouped = len(group_members) > 1
+        if grouped:
+            action = ("group_edit" if extend_index is not None else "group_add", 0,
+                      (prior_values, self._clone_strokes(values)))
+            self._record_edit(key, action)
+        elif extend_index is not None:
+            self._record_edit(key, ("extend", extend_index, (before, stroke)))
+        elif extend_index is None:
+            self._record_edit(key, ("add", self.active_action_index, stroke))
         # The new paint/eraser stroke changes only its own footprint. Updating
         # that region here keeps the combined preview cache exact and avoids a
         # full composite the next time the user switches to the blend view.
         incremental = None
-        if not stroke.erase:
+        if not stroke.erase and not grouped:
             # A new brush stroke is an isolated object delta: its "before"
             # state is simply the same object with no painted points. This is
             # exact for the affected ROI and does not require decoding every
             # overlapping meteor layer from the rolling cache.
             incremental = self._incremental_adjusted_object_image(
-                replace(stroke, points=[]), reference
+                before if extend_index is not None else replace(stroke, points=[]), reference
             )
         if incremental is None:
+            old_group = [prior_values[i] for i in group_members if i < len(prior_values)] if grouped else []
+            new_group = [values[i] for i in group_members] if grouped else []
+            old_footprint = (old_group[0] if old_group else before if extend_index is not None else stroke)
             incremental = self._incremental_recomposed_object_image(
-                reference, stroke, include_selected=True
+                reference, old_footprint,
+                include_selected=True,
+                before_strokes=old_group, after_strokes=new_group,
             )
         self.shift_anchors[str(self.current_path)] = self.active_points[-1]
         committed_mode = "橡皮擦" if stroke.erase else "画笔"
@@ -8092,11 +9941,10 @@ F1：显示本快捷键表""")
             )
         else:
             self._render_preview()
-        positive_count = sum(
-            not item.erase for item in self.strokes.get(str(self.current_path), [])
-        )
+        positive_count = len({item.group_id or f"stroke:{index}" for index, item in enumerate(
+            self.strokes.get(str(self.current_path), [])) if not item.erase and item.points})
         self.status.set(
-            f"{committed_mode}已提交并局部即时融合；当前累计 {positive_count} 笔画笔。"
+            f"{committed_mode}已提交并局部即时融合；当前累计 {positive_count} 颗流星。"
             "红色区域为保留范围，按住 H 可临时隐藏"
         )
         self._schedule_autosave()
@@ -8108,7 +9956,19 @@ F1：显示本快捷键表""")
         """Describe only the object footprints changed by one history action."""
         kind, recorded_index, payload = action
         values = self.strokes.get(key, [])
-        if kind in {"transform", "adjust", "source", "lock"}:
+        if kind == "batch_source":
+            before, after, _old_view, _new_view = payload
+            previous = after if undo else before
+            current = before if undo else after
+            return [
+                ((key, index), old, True)
+                for index, (old, new) in enumerate(zip(previous, current))
+                if old != new and not old.erase and old.points
+            ]
+        if kind in {"group_add", "group_edit", "group_transform", "group_adjust", "group_delete"}:
+            before, after = payload
+            strokes = self._history_changed_strokes(before, after)
+        elif kind in {"transform", "adjust", "source", "lock", "extend"}:
             before, after = payload
             expected = before if undo else after
             current_index = next(
@@ -8116,8 +9976,9 @@ F1：显示本快捷键表""")
             )
             if current_index is None:
                 current_index = max(0, min(recorded_index, max(0, len(values) - 1)))
-            return [((key, current_index), before, bool(values))]
-        if kind == "add":
+            footprint = after if undo and kind == "extend" else before
+            return [((key, current_index), footprint, bool(values))]
+        elif kind == "add":
             strokes = [payload]
         elif kind == "delete":
             strokes = [payload]
@@ -8172,6 +10033,32 @@ F1：显示本快捷键表""")
         self, key: str, action: tuple[str, int, object], undo: bool,
     ) -> bool:
         """Update history pixels footprint-by-footprint without global workers."""
+        if action[0] == "group_lock":
+            self._draw_selected_object_overlay()
+            return True
+        if action[0] in {"group_add", "group_edit", "group_transform", "group_adjust", "group_delete"}:
+            before, after = action[2]
+            previous, current = (after, before) if undo else (before, after)
+            changed = self._history_changed_strokes(previous, current)
+            erased_groups = {item.group_id for item in changed if item.erase and item.group_id}
+            old_positive = [item for item in previous if not item.erase and
+                            (item in changed or item.group_id in erased_groups)]
+            new_positive = [item for item in current if not item.erase and
+                            (item in changed or item.group_id in erased_groups)]
+            footprint = (old_positive or new_positive)
+            if not footprint:
+                return True
+            reference = (key, 0)
+            image = self._incremental_recomposed_object_image(
+                reference, footprint[0], include_selected=True,
+                before_strokes=old_positive, after_strokes=new_positive,
+            )
+            if image is None:
+                return False
+            self._commit_incremental_global_preview(
+                image, validate=False, realtime=True, dirty_box=self.last_incremental_box,
+            )
+            return True
         specs = self._history_action_local_specs(key, action, undo)
         if not specs:
             self._cancel_deferred_full_preview_work()
@@ -8221,10 +10108,10 @@ F1：显示本快捷键表""")
                 values.insert(min(index, len(values)), stroke)
                 pool = self.candidates.setdefault(key, [])
                 pool.insert(min(candidate_index, len(pool)), candidate)
-            elif kind in {"clear", "detect"}:
+            elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_delete", "group_lock"}:
                 before, _after = payload
-                values[:] = list(before)
-            elif kind in {"transform", "adjust", "source", "lock"}:
+                values[:] = self._clone_strokes(before)
+            elif kind in {"transform", "adjust", "source", "lock", "extend"}:
                 before, after = payload
                 target_index = self._resolve_transform_action_index(values, index, after)
                 if target_index is None:
@@ -8235,6 +10122,10 @@ F1：显示本快捷键表""")
                 self._sync_matching_candidate(key, values[target_index])
                 if self.selected_object == (key, index):
                     self.selected_object = (key, target_index)
+            elif kind == "batch_source":
+                before, _after, old_view, _new_view = payload
+                values[:] = self._clone_strokes(before)
+                self._restore_photo_source_view(key, old_view)
             elif kind == "threshold":
                 before, _after, old_threshold, _new_threshold = payload
                 values[:] = self._clone_strokes(before)
@@ -8295,10 +10186,10 @@ F1：显示本快捷键表""")
             pool = self.candidates.get(key, [])
             if candidate in pool:
                 pool.remove(candidate)
-        elif kind in {"clear", "detect"}:
+        elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_delete", "group_lock"}:
             _before, after = payload
-            values[:] = list(after)
-        elif kind in {"transform", "adjust", "source", "lock"}:
+            values[:] = self._clone_strokes(after)
+        elif kind in {"transform", "adjust", "source", "lock", "extend"}:
             before, after = payload
             target_index = self._resolve_transform_action_index(values, index, before)
             if target_index is None:
@@ -8309,6 +10200,10 @@ F1：显示本快捷键表""")
             self._sync_matching_candidate(key, values[target_index])
             if self.selected_object == (key, index):
                 self.selected_object = (key, target_index)
+        elif kind == "batch_source":
+            _before, after, _old_view, new_view = payload
+            values[:] = self._clone_strokes(after)
+            self._restore_photo_source_view(key, new_view)
         elif kind == "threshold":
             _before, after, _old_threshold, new_threshold = payload
             values[:] = self._clone_strokes(after)
@@ -8342,17 +10237,30 @@ F1：显示本快捷键表""")
             return
         key = str(self.current_path)
         values = self.strokes.get(key, [])
-        if values and values[-1].points:
+        history = self.edit_history.get(key, [])
+        if values and values[-1].points and history and history[-1][0] in {"add", "extend", "group_add", "group_edit"}:
             self.shift_anchors[key] = values[-1].points[-1]
         else:
             self.shift_anchors.pop(key, None)
 
     def _cancel_active_stroke(self):
+        if self.size_drag is not None:
+            self._finish_size_drag(cancel=True)
+            return "break"
+        if self.active_selected_mask is not None:
+            self._finish_selected_mask_stroke()
+            self.status.set("已取消当前蒙版笔画")
+            return "break"
         if self.object_drag_mode is not None and self.object_drag_original is not None and self.selected_object:
             key, index = self.selected_object
             values = self.strokes.get(key, [])
-            if 0 <= index < len(values):
+            group_before = getattr(self, "object_drag_group_before", None)
+            if group_before is not None:
+                values[:] = self._clone_strokes(group_before)
+            elif 0 <= index < len(values):
                 values[index] = replace(self.object_drag_original, points=self.object_drag_original.points.copy())
+            self.object_drag_group_before = None
+            self.object_drag_group_originals = None
             self.object_drag_mode = None
             self.object_drag_start = None
             self.object_drag_original = None
@@ -8419,10 +10327,15 @@ F1：显示本快捷键表""")
     def _update_tree_status_for_key(self, key: str) -> None:
         for index, path in enumerate(self.files):
             if str(path) == key and self.tree.exists(str(index)):
-                meteors = [
-                    item for item in self.strokes.get(key, [])
-                    if not item.erase and item.points
-                ]
+                meteors = []
+                seen_groups = set()
+                for stroke_index, item in enumerate(self.strokes.get(key, [])):
+                    if item.erase or not item.points:
+                        continue
+                    identity = item.group_id or f"stroke:{stroke_index}"
+                    if identity not in seen_groups:
+                        meteors.append(item)
+                        seen_groups.add(identity)
                 original = sum(normalized_source_mode(item) == "original" for item in meteors)
                 aligned = len(meteors) - original
                 detail = (
@@ -8501,6 +10414,8 @@ F1：显示本快捷键表""")
         }
 
     def _apply_project_data(self, data: dict) -> None:
+        self._canvas_pan_end_event()
+        self.space_pan_held = False
         self.autosave_suspended = True
         self.loading_adjustments = True
         try:
@@ -8627,10 +10542,16 @@ F1：显示本快捷键表""")
                     auto_feather=(
                         None if item.get("auto_feather") is None else int(item["auto_feather"])
                     ),
+                    feather_manual=bool(item.get("feather_manual", False)),
                     source_mode=(
                         "original" if item.get("source_mode", default_source_mode) == "original"
                         else "aligned"
                     ),
+                    group_id=item.get("group_id"),
+                    group_pivot_x=item.get("group_pivot_x"),
+                    group_pivot_y=item.get("group_pivot_y"),
+                    group_axis_angle=item.get("group_axis_angle"),
+                    brush_shape=valid_brush_shape(item.get("brush_shape")),
                 ) for item in values]
 
             self.candidates = {
@@ -8643,9 +10564,13 @@ F1：显示本快捷键表""")
                     values, "original" if key in self.use_original_sources else "aligned"
                 ) for key, values in data.get("strokes", {}).items()
             }
+            for key in self.strokes:
+                if Path(key).is_file():
+                    self._ensure_connected_groups(key)
             self.edit_history.clear()
             self.edit_redo.clear()
             self.shift_anchors.clear()
+            self.pending_batch_source = None
         finally:
             self.loading_adjustments = False
             self.autosave_suspended = False
@@ -8774,18 +10699,7 @@ F1：显示本快捷键表""")
             if not self.scan_inputs(reload_current=True):
                 return
         marked = {
-            Path(key): [Stroke(
-                item.points.copy(), item.width, item.feather, item.erase, item.locked, item.auto_score,
-                item.offset_x, item.offset_y, item.rotation, item.length_scale,
-                item.width_scale, item.opacity,
-                item.brightness_override, item.background_cleanup_override,
-                item.saturation_override, item.preserve_brightness_override,
-                item.match_exposure_override, item.blend_mode_override,
-                item.auto_blend_enabled, item.auto_strength, item.auto_black_point,
-                item.auto_cleanup, item.auto_brightness, item.auto_feather,
-                source_mode=item.source_mode, star_removal=item.star_removal, mask_choke=item.mask_choke,
-                black_point_override=item.black_point_override,
-            ) for item in value]
+            Path(key): self._clone_strokes(value)
             for key, value in self.strokes.items()
             if key in self.pairs and value
         }
@@ -9219,7 +11133,31 @@ F1：显示本快捷键表""")
                         continue
                     item = payload
                     kind = item[0]
-                if kind == "shared_base_preview":
+                if kind == "object_roi":
+                    _, signature, base, result, error = item
+                    if base is not self.preview_base or signature != self._object_roi_state_signature() or self.object_drag_mode is not None:
+                        continue
+                    if result is None:
+                        self.last_incremental_delete_error = error
+                        self.status.set("流星位置已保留；局部精算未完成")
+                        continue
+                    patch, box = result
+                    image = self.global_preview_rgb if self.global_preview_rgb is not None else self.preview_rgb
+                    if image is None or image.shape != base.shape:
+                        continue
+                    if image is base:
+                        image = image.copy()
+                    x0, y0, x1, y1 = box
+                    image[y0:y1, x0:x1] = patch
+                    self.last_incremental_box = box
+                    self.object_roi_pending_boxes = []
+                    self.object_roi_delivery_active = True
+                    try:
+                        self._commit_incremental_global_preview(image, validate=False, realtime=True, dirty_box=box)
+                    finally:
+                        self.object_roi_delivery_active = False
+                    self.status.set("流星局部已精确更新；未重绘画面其他区域")
+                elif kind == "shared_base_preview":
                     _, base_preview, dims, base_path, pairing_signature = item
                     if self.shared_base_loading_signature == pairing_signature:
                         self.shared_base_loading_signature = None
@@ -9251,6 +11189,11 @@ F1：显示本快捷键表""")
                     self.preview_original_source = original_preview
                     self.preview_base = base_preview
                     self.current_dims = dims
+                    pending_source = self.pending_batch_source
+                    if (pending_source is not None and pending_source[0] == request_id
+                            and pending_source[1] == str(path)):
+                        self.pending_batch_source = None
+                        self._apply_photo_source_change(str(path), pending_source[2])
                     self.full_cache_pinned_paths = {
                         str(path), str(self._effective_source_path(path)),
                         str(self.original_sources.get(str(path), path)), str(base_path),
@@ -9334,6 +11277,10 @@ F1：显示本快捷键表""")
                         self.exact_preview_full_rgb = full_image
                         self.exact_labeled_preview_full_rgb = full_labeled_image
                         self.exact_preview_signature = signature
+                        self.exact_preview_pending_signature = None
+                        if self.exact_preview_request_after_id is not None:
+                            self.after_cancel(self.exact_preview_request_after_id)
+                            self.exact_preview_request_after_id = None
                         if abs(self.base_exposure_tenths.get()) < 1:
                             self.global_preview_rgb = full_image
                             self.global_labeled_preview_rgb = full_labeled_image
@@ -9346,6 +11293,8 @@ F1：显示本快捷键表""")
                             f"精准预览完成：按原始尺寸、16 位合成了 {included} 张流星素材"
                         )
                         self._render_preview()
+                        if self.current_path is not None:
+                            self._schedule_neighbor_prefetch(self.current_path)
                         if self.exact_preview_open_when_ready:
                             self.open_exact_preview()
                     else:
@@ -9358,45 +11307,61 @@ F1：显示本快捷键表""")
                     _, results, strength, requested = item
                     applied = 0
                     local_change = None
-                    for key, index, expected_points, parameters in results:
+                    for key, index, expected_members, parameters in results:
                         values = self.strokes.get(key, [])
-                        if not (0 <= index < len(values)) or values[index].points != expected_points:
+                        member_indices = [member_index for member_index, _ in expected_members]
+                        if (not (0 <= index < len(values))
+                                or self._group_member_indices((key, index)) != member_indices
+                                or any(member_index >= len(values) or values[member_index] != expected
+                                       for member_index, expected in expected_members)):
                             continue
+                        before_group = self._clone_strokes(values) if len(member_indices) > 1 else None
                         stroke = values[index]
                         before = replace(stroke, points=stroke.points.copy())
-                        stroke.auto_blend_enabled = True
-                        stroke.auto_strength = str(parameters["strength"])
-                        stroke.auto_black_point = float(parameters["black_point"])
-                        stroke.auto_cleanup = float(parameters["cleanup"])
-                        stroke.auto_brightness = float(parameters["brightness"])
-                        stroke.auto_feather = int(parameters["feather"])
-                        # Running the recommendation is an explicit request to
-                        # use its cleanup and brightness. Existing per-object
-                        # manual overrides otherwise silently hide both values.
-                        stroke.background_cleanup_override = None
-                        stroke.brightness_override = None
-                        stroke.black_point_override = None
-                        self._sync_matching_candidate(key, stroke)
-                        after = replace(stroke, points=stroke.points.copy())
-                        if before != after:
-                            self._record_edit(key, ("adjust", index, (before, after)))
+                        feather_factor = int(parameters["feather"]) / max(3, before.feather)
+                        for member_index in member_indices:
+                            member = values[member_index]
+                            member.auto_blend_enabled = True
+                            member.auto_strength = str(parameters["strength"])
+                            member.auto_black_point = float(parameters["black_point"])
+                            member.auto_cleanup = float(parameters["cleanup"])
+                            member.auto_brightness = float(parameters["brightness"])
+                            member.auto_feather = (max(3, int(round(max(3, member.feather) * feather_factor)))
+                                                   if before_group is not None else int(parameters["feather"]))
+                            member.feather_manual = False
+                            # Explicit optimization replaces the manual cleanup and
+                            # brightness overrides for every brush in this meteor.
+                            member.background_cleanup_override = None
+                            member.brightness_override = None
+                            member.black_point_override = None
+                            if not member.erase:
+                                self._sync_matching_candidate(key, member)
+                        if before_group is not None:
+                            if before_group != values:
+                                self._record_edit(key, ("group_adjust", index,
+                                                        (before_group, self._clone_strokes(values))))
+                        else:
+                            after = replace(stroke, points=stroke.points.copy())
+                            if before != after:
+                                self._record_edit(key, ("adjust", index, (before, after)))
                         applied += 1
                         if requested == 1:
-                            local_change = ((key, index), before)
+                            local_change = ((key, index), before, before_group)
                     self.progress["value"] = 100
                     incremental = None
                     if applied == 1 and local_change is not None:
-                        reference, before = local_change
-                        # Auto-optimization changes only this object's blend
-                        # parameters. Apply its before/after pixel delta; there
-                        # is no reason to reconstruct overlapping meteors.
-                        incremental = self._incremental_adjusted_object_image(
-                            before, reference
-                        )
-                        if incremental is None:
-                            incremental = self._incremental_recomposed_object_image(
-                                reference, before, include_selected=True
+                        reference, before, before_group = local_change
+                        if before_group is not None:
+                            self._schedule_group_adjustment_roi(reference, before_group, show_mask=False)
+                        else:
+                            # One ungrouped meteor retains the existing local path.
+                            incremental = self._incremental_adjusted_object_image(
+                                before, reference
                             )
+                            if incremental is None:
+                                incremental = self._incremental_recomposed_object_image(
+                                    reference, before, include_selected=True
+                                )
                     if incremental is not None:
                         self._commit_incremental_global_preview(
                             incremental, validate=False, dirty_box=self.last_incremental_box
@@ -9577,6 +11542,16 @@ F1：显示本快捷键表""")
                     self.export_button.configure(state="normal", text="导出合成结果")
                     self.status.set("导出失败")
                     show_copyable_error(APP_NAME + " — 导出失败", text, parent=self, details=details)
+                elif kind.startswith("source_switch_error:"):
+                    _, text, details = item
+                    pending = self.pending_batch_source
+                    if pending is None or str(pending[0]) != kind.rsplit(":", 1)[-1]:
+                        continue
+                    self.pending_batch_source = None
+                    if pending is not None and hasattr(self, "material_list"):
+                        self.material_list.refresh(pending[1])
+                    self.status.set("图像来源未切换：加载失败")
+                    show_copyable_error(APP_NAME, text, parent=self, details=details)
                 elif kind == "error":
                     _, text, details = item
                     self.shared_base_loading_signature = None
@@ -9597,7 +11572,15 @@ if __name__ == "__main__":
     smoke_project = os.environ.get("METEOR_INTERACTION_SMOKE_PROJECT")
     editable_smoke_report = os.environ.get("METEOR_EDITABLE_SMOKE_REPORT")
     real_pointer_smoke_report = os.environ.get("METEOR_REAL_POINTER_SMOKE_REPORT")
-    if os.environ.get('METEOR_CONTROL_POINTS_SMOKE_REPORT'):
+    if os.environ.get("METEOR_PRETRAINED_SMOKE_REPORT"):
+        from pretrained_detection import smoke_report
+        path = Path(os.environ["METEOR_PRETRAINED_SMOKE_REPORT"])
+        try:
+            path.write_text(json.dumps(smoke_report(), ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            path.write_text(json.dumps({"failure": traceback.format_exc()}, ensure_ascii=False), encoding="utf-8")
+            raise SystemExit(1)
+    elif os.environ.get('METEOR_CONTROL_POINTS_SMOKE_REPORT'):
         from control_points_smoke import run
         from unittest.mock import patch
         with patch.object(MeteorComposer, '_restore_autosave'), patch.object(MeteorComposer, '_setup_autosave'):

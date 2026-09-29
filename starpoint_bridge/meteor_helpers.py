@@ -183,6 +183,9 @@ def match_star_pairs(
     sift = cv2.SIFT_create(nfeatures=16000, contrastThreshold=0.006, edgeThreshold=15, sigma=1.2)
     meteor_feature_mask = make_star_sky_mask(meteor.shape, meteor_stars, radius=max(12, round(min(meteor.shape) / 70)))
     base_feature_mask = make_star_sky_mask(base.shape, base_stars, radius=max(12, round(min(base.shape) / 70)))
+    from pretrained_detection import constrain_alignment_star_mask
+    meteor_feature_mask = constrain_alignment_star_mask(meteor_feature_mask, meteor_proxy)
+    base_feature_mask = constrain_alignment_star_mask(base_feature_mask, base_proxy)
     # User-confirmed meteors are not stars and must never contribute SIFT
     # control points. Coordinates are normalized, so the sidecar remains valid
     # for RAW/JPEG/TIFF proxies of different sizes.

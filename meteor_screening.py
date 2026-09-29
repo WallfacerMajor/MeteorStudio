@@ -8,7 +8,7 @@ import os
 import queue
 import shutil
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ import tifffile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps, ImageTk
+from threadpoolctl import threadpool_limits
 from platform_utils import open_folder
 from error_dialog import append_runtime_log, show_copyable_error, show_runtime_log
 from meteor_detection import (
@@ -37,7 +38,31 @@ from ui_navigation import keep_tree_row_in_navigation_runway
 
 RAW_SUFFIXES = {".arw", ".nef", ".nrw", ".cr2", ".cr3", ".crw"}
 IMAGE_SUFFIXES = RAW_SUFFIXES | {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
-SCREENING_ALGORITHM_VERSION = "2026-09-04-all-candidate-ranking-v3"
+SCREENING_ALGORITHM_VERSION = "2026-09-29-skyseg-metdetpy-v11"
+SCREENING_SCHEDULING_VERSION = "bounded-refinement-pipeline-v1"
+
+
+def screening_model_signature(model: dict | None) -> str:
+    """Tie checkpoint scores to the exact loaded model, including legacy scoring."""
+    from pretrained_detection import backend_signature
+    return hashlib.sha256(json.dumps(
+        {"ranker": model, "pretrained": backend_signature()},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def screening_frame_signature(image: np.ndarray) -> str:
+    digest = hashlib.sha256()
+    digest.update(str((image.shape, image.dtype.str)).encode("ascii"))
+    digest.update(np.ascontiguousarray(image).data)
+    return digest.hexdigest()
+
+
+def screening_decode_task(loader: Callable, *args):
+    # OpenMP's limit is thread-local on LibRaw builds. Set and restore it in
+    # the actual decoding thread, rather than only on the scheduling thread.
+    with threadpool_limits(limits=1, user_api="openmp"):
+        return loader(*args)
 
 
 def screening_memory_budgets(
@@ -147,6 +172,13 @@ class ScreeningCandidate:
     label: str = ""
     manual: bool = False
     features: list[float] = field(default_factory=list)
+    # Optional winning model-evidence geometry; display/export remains the full
+    # physical trajectory. Legacy candidates use their ordinary start/end.
+    classification_start: tuple[int, int] | None = None
+    classification_end: tuple[int, int] | None = None
+    # Model evidence is distinct from a user's explicit feedback label.
+    model_label: str = ""
+    model_confidence: float = 0.0
 
 
 @dataclass
@@ -159,6 +191,21 @@ class ScreeningResult:
     note: str = ""
     analysis_width: int = 0
     analysis_height: int = 0
+    sequence_index: int = -1
+
+
+def pretrained_screening_candidates(current, reference, trails) -> list[ScreeningCandidate]:
+    """Keep model scores and provenance; legacy features serve explicit feedback only."""
+    maps = prepare_ml_maps(current, reference) if trails else None
+    candidates = []
+    for start, end, score in trails:
+        evidence = trails.evidence[(start, end)]
+        features = candidate_feature_vector(maps, start, end, score)
+        candidates.append(ScreeningCandidate(
+            start, end, score, legacy_score=float(score), features=features.tolist(),
+            model_label=evidence.label, model_confidence=evidence.confidence,
+        ))
+    return candidates
 
 
 @dataclass(frozen=True)
@@ -167,6 +214,95 @@ class ScreeningSource:
 
     path: Path
     proxy_path: Path
+
+
+def merge_screening_user_reviews(
+    results: list[ScreeningResult], previous: list[ScreeningResult],
+    decisions: dict[str, str], decision_sources: dict[str, str], source: Path,
+    unreadable_paths: tuple[str, ...] | list[str] = (),
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Carry explicit reviews into fresh results, never old automatic proposals."""
+    def key(path) -> str:
+        return os.path.normcase(os.path.abspath(path))
+    source_key = key(source)
+    old_by_path = {key(item.path): item for item in previous
+                   if key(Path(item.path).parent) == source_key}
+    decision_by_path = {key(path): (value, decision_sources.get(path, "manual"))
+                        for path, value in decisions.items()}
+    result_paths = {key(result.path) for result in results}
+    for path in unreadable_paths:
+        old = old_by_path.get(key(path))
+        if old is None or key(path) in result_paths:
+            continue
+        value, provenance = decision_by_path.get(key(path), (None, None))
+        reviewed = [item for item in old.candidates if item.manual or item.label in {"meteor", "not_meteor"}]
+        if reviewed or provenance == "manual" and value in {"accept", "reject"}:
+            results.append(ScreeningResult(
+                old.path, [], 0, note="读取失败；保留人工判断，待重新分析",
+                analysis_width=old.analysis_width, analysis_height=old.analysis_height,
+                sequence_index=old.sequence_index,
+            ))
+            result_paths.add(key(path))
+    retained_decisions, retained_sources = {}, {}
+    for result in results:
+        path_key = key(result.path)
+        old = old_by_path.get(path_key)
+        if old is None:
+            continue
+        scale_x = max(1, result.analysis_width) / max(1, old.analysis_width) if (
+            result.analysis_width and old.analysis_width) else 1.0
+        scale_y = max(1, result.analysis_height) / max(1, old.analysis_height) if (
+            result.analysis_height and old.analysis_height) else 1.0
+        tolerance = max(1.5, min(4.0, max(result.analysis_width, result.analysis_height, 700) / 1400 * 3))
+        claimed = set()
+        for reviewed in old.candidates:
+            if not reviewed.manual and reviewed.label not in {"meteor", "not_meteor"}:
+                continue
+            restored = screening_candidate_from_json(asdict(reviewed))
+            def scaled(point):
+                return (round(point[0] * scale_x), round(point[1] * scale_y))
+            restored.start, restored.end = scaled(restored.start), scaled(restored.end)
+            if restored.classification_start is not None and restored.classification_end is not None:
+                restored.classification_start = scaled(restored.classification_start)
+                restored.classification_end = scaled(restored.classification_end)
+            # Tight endpoint agreement, including reversed lines, avoids moving
+            # a negative label to a nearby, unrelated real meteor.
+            start, end = np.asarray(restored.start), np.asarray(restored.end)
+            matches = []
+            for index, candidate in enumerate(result.candidates):
+                if index in claimed:
+                    continue
+                a, b = np.asarray(candidate.start), np.asarray(candidate.end)
+                distance = min(max(np.linalg.norm(start - a), np.linalg.norm(end - b)),
+                               max(np.linalg.norm(start - b), np.linalg.norm(end - a)))
+                if distance <= tolerance:
+                    matches.append((distance, index))
+            if matches:
+                _distance, index = min(matches)
+                candidate = result.candidates[index]
+                candidate.label = restored.label
+                if restored.manual:
+                    if candidate.start != restored.start or candidate.end != restored.end:
+                        # Auto features/core describe its original endpoints.
+                        # Explicit learning must remeasure the retained drawing.
+                        candidate.features = []
+                        candidate.classification_start = candidate.classification_end = None
+                    candidate.start, candidate.end = restored.start, restored.end
+                    candidate.manual = True
+                claimed.add(index)
+            else:
+                result.candidates.append(restored)
+                claimed.add(len(result.candidates) - 1)
+        value, provenance = decision_by_path.get(path_key, (None, None))
+        if provenance == "manual" and value in {"accept", "reject"}:
+            retained_decisions[result.path], retained_sources[result.path] = value, "manual"
+        else:
+            labels = [candidate.label for candidate in result.candidates]
+            if "meteor" in labels:
+                retained_decisions[result.path], retained_sources[result.path] = "accept", "candidate"
+            elif labels and all(label == "not_meteor" for label in labels):
+                retained_decisions[result.path], retained_sources[result.path] = "reject", "candidate"
+    return retained_decisions, retained_sources
 
 
 def discover_screening_sources(folder: Path) -> list[ScreeningSource]:
@@ -305,6 +441,64 @@ def screening_fast_preview(
         return screening_preview(path, max_dimension)
 
 
+def match_screening_display_tone(rgb: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Match RAW display tone to the first camera preview, before 8-bit output.
+
+    Centered samples at first-preview resolution fit a monotone channel curve.
+    Zero and sensor white stay fixed; bright-tail anchors retain small stars
+    and thin trails that a much smaller fitting sample would average away.
+    Image contents and analysis arrays remain untouched.
+    """
+    def sample(image: np.ndarray) -> np.ndarray:
+        height, width = image.shape[:2]
+        scale = min(1.0, 1400 / max(height, width))
+        return cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
+                          interpolation=cv2.INTER_AREA) if scale < 1 else image
+
+    # RAW/JPEG often differ by a small camera border. Center-crop only the
+    # fitting samples to a common aspect; never crop the displayed full frame.
+    source_sample, target_sample = sample(rgb), sample(reference)
+    aspect = min(source_sample.shape[1] / source_sample.shape[0],
+                 target_sample.shape[1] / target_sample.shape[0])
+    def center_crop(image: np.ndarray) -> np.ndarray:
+        width = max(1, min(image.shape[1], round(image.shape[0] * aspect)))
+        left = (image.shape[1] - width) // 2
+        return image[:, left:left + width]
+    source_sample, target_sample = center_crop(source_sample), center_crop(target_sample)
+    maximum = int(np.iinfo(rgb.dtype).max)
+    levels = np.arange(maximum + 1, dtype=np.float64)
+    percentiles = [0.5, 1, 2, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 98,
+                   99, 99.5, 99.8, 99.9, 99.95, 99.99, 99.995]
+    output = np.empty(rgb.shape, dtype=np.uint8)
+    for channel in range(3):
+        source_points = np.percentile(source_sample[..., channel], percentiles)
+        target_points = np.percentile(target_sample[..., channel], percentiles)
+        # Repeated black levels are common in night images. One anchor per
+        # source level avoids ambiguous interpolation and preserves true black.
+        valid = (source_points > 0) & (source_points < maximum)
+        points, first = np.unique(source_points[valid], return_index=True)
+        values = target_points[valid][first]
+        lut = np.rint(np.interp(levels, np.r_[0, points, maximum],
+                                np.r_[0, values, 255])).clip(0, 255).astype(np.uint8)
+        output[..., channel] = lut[rgb[..., channel]]
+    return output
+
+
+def read_screening_display_image(path: Path, reference: np.ndarray | None = None) -> np.ndarray:
+    """Full display pixels; detection keeps read_screening_image's policy."""
+    if path.suffix.lower() not in RAW_SUFFIXES:
+        return read_screening_image(path, None)
+    if reference is None:
+        reference = screening_fast_preview(path)
+    with rawpy.imread(str(path)) as raw:
+        rgb = raw.postprocess(
+            half_size=False, demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+            use_camera_wb=True, use_auto_wb=False, no_auto_bright=True,
+            output_bps=16,
+        )
+    return match_screening_display_tone(_normalize_image(np.asarray(rgb)), reference)
+
+
 def capture_sort_key(path: Path) -> tuple[str, str]:
     """Prefer EXIF capture time and fall back to the stable filename order."""
     captured = ""
@@ -436,6 +630,12 @@ def screening_candidate_from_json(payload: dict) -> ScreeningCandidate:
         label=str(payload.get("label", "")),
         manual=bool(payload.get("manual", False)),
         features=[float(value) for value in payload.get("features", [])],
+        classification_start=(tuple(int(v) for v in payload["classification_start"])
+                              if payload.get("classification_start") is not None else None),
+        classification_end=(tuple(int(v) for v in payload["classification_end"])
+                            if payload.get("classification_end") is not None else None),
+        model_label=str(payload.get("model_label", "")),
+        model_confidence=float(payload.get("model_confidence", 0.0)),
     )
 
 
@@ -450,6 +650,7 @@ def screening_result_from_json(payload: dict) -> ScreeningResult:
         note=str(payload.get("note", "")),
         analysis_width=int(payload.get("analysis_width", 0)),
         analysis_height=int(payload.get("analysis_height", 0)),
+        sequence_index=int(payload.get("sequence_index", -1)),
     )
     suppressed = suppress_dense_temporal_clutter(result)
     if suppressed:
@@ -581,10 +782,94 @@ def temporal_reference(current: np.ndarray, neighbors: list[np.ndarray]) -> tupl
     return np.clip(reference, 0, 255).astype(np.uint8), float(np.median(displacements))
 
 
+def _refine_foreground_sky_mask(
+    current: np.ndarray, reference: np.ndarray, mask: np.ndarray,
+) -> np.ndarray:
+    """Refine a coarse horizon and exclude current foreground-connected lights.
+
+    Shared current/reference silhouette evidence sharpens the coarse cells;
+    current-only clouds cannot create a new horizon. A current light-painting
+    path connected into excluded terrain is foreground even above that horizon.
+    """
+    if not np.any(mask):
+        return mask
+    height, width = mask.shape
+    scale = max(1.0, max(mask.shape)/1400.0)
+    gray = cv2.cvtColor(current, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    reference_gray = cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    has_sky = np.any(mask > 0, axis=0)
+    boundary = np.where(has_sky, height-np.argmax((mask > 0)[::-1], axis=0), 0).astype(float)
+    smooth = cv2.GaussianBlur(gray, (0, 0), 3*scale)
+    reference_smooth = cv2.GaussianBlur(reference_gray, (0, 0), 3*scale)
+    span = max(1, round(6*scale))
+    drop = np.zeros_like(gray)
+    reference_drop = np.zeros_like(gray)
+    drop[span:-span] = smooth[:-2*span]-smooth[2*span:]
+    reference_drop[span:-span] = reference_smooth[:-2*span]-reference_smooth[2*span:]
+    strength = np.minimum(
+        drop/np.maximum(4.0, smooth*.12),
+        reference_drop/np.maximum(4.0, reference_smooth*.12),
+    )
+    ys = np.arange(height)[:, None]
+    eligible = ((ys >= boundary[None, :]-height/18.0)
+                & (ys <= boundary[None, :]+3*scale) & (strength >= 1.0))
+    scores = np.where(eligible, strength, 0)
+    found = np.max(scores, axis=0) > 0
+    measured = np.argmax(scores, axis=0)-span
+    refined = np.where(found, np.minimum(boundary, measured), boundary).astype(np.float32)
+    refined = cv2.medianBlur(refined[None, :], 5)[0]
+    result = mask.copy()
+    result[ys >= refined[None, :]] = 0
+
+    highpass = gray-cv2.GaussianBlur(gray, (0, 0), 2.2*scale)
+    values = highpass[result > 0]
+    if not values.size:
+        return result
+    median = float(np.median(values))
+    mad = float(np.median(np.abs(values-median)))
+    threshold = max(8.0, median+4*1.4826*max(.7, mad))
+    lights = ((highpass > threshold)
+              & (gray > cv2.GaussianBlur(gray, (0, 0), 8*scale)+threshold)).astype(np.uint8)
+    close_size = 2*max(1, round(scale))+1
+    lights = cv2.morphologyEx(lights, cv2.MORPH_CLOSE, np.ones((close_size, close_size), np.uint8))
+    count, labels, stats, _centers = cv2.connectedComponentsWithStats(lights)
+    touching = np.unique(labels[(result == 0) & (lights > 0)])
+    sky_labels = np.unique(labels[(result > 0) & (lights > 0)])
+    anchored = np.intersect1d(touching, sky_labels)
+    anchored = anchored[(anchored > 0) & (stats[anchored, cv2.CC_STAT_AREA] >= 16*scale*scale)]
+    # Merely touching an uncertain coarse boundary is insufficient. Require
+    # multiple luminous pixels at least half a coarse cell inside foreground.
+    ground = ys >= refined[None, :]
+    foreground_distance = cv2.distanceTransform(ground.astype(np.uint8), cv2.DIST_L2, 5)
+    deep = (lights > 0) & ground & (foreground_distance >= max(6*scale, height/36.0))
+    deep_counts = np.bincount(labels[deep], minlength=count)
+    # At high star density the small closing kernel can link thousands of sky
+    # points into one network that barely brushes the excluded ground. That is
+    # not a foreground light path; cutting every occupied column would erase
+    # nearly the whole sky. Require meaningful support deep in foreground.
+    anchored = anchored[
+        (deep_counts[anchored] >= 8*scale*scale)
+        & (deep_counts[anchored] >= .06 * stats[anchored, cv2.CC_STAT_AREA])
+    ]
+    selected = np.zeros(count, np.uint8)
+    selected[anchored] = 255
+    rejected = selected[labels]
+    pad_size = 2*max(1, round(2*scale))+1
+    rejected = cv2.dilate(rejected, np.ones((pad_size, pad_size), np.uint8))
+    occupied_columns = np.any(rejected > 0, axis=0)
+    object_top = np.argmax(rejected > 0, axis=0)
+    result[(ys >= object_top[None, :]) & occupied_columns[None, :]] = 0
+    return result
+
+
 def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.ndarray:
     """Estimate the star-bearing sky above a possibly uneven foreground."""
     if current.shape[:2] != reference.shape[:2]:
         raise ValueError("当前照片与相邻参考图尺寸不一致")
+    from pretrained_detection import sky_mask
+    pretrained = sky_mask(current)
+    if pretrained is not None:
+        return pretrained
     gray_reference = cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY).astype(np.float32)
     # The temporal reference excludes the current frame and is therefore
     # already meteor-free. Deriving the horizon from it also averages moving
@@ -593,6 +878,62 @@ def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.nda
     # neighbor median alone gives a stable geometric sky around 87%.
     gray = gray_reference
     height, width = gray.shape
+
+    # In projected frames the upper image rows may be entirely black padding.
+    # Look for compact stars in the upper portion of actual image content,
+    # per column, so that padding cannot make a star field look starless.
+    def upper_content_band(image: np.ndarray) -> np.ndarray:
+        valid = np.max(image, axis=2) > 1
+        present = np.any(valid, axis=0)
+        first = np.argmax(valid, axis=0)
+        ys = np.arange(height)[:, None]
+        return (valid & present[None, :]
+                & (ys >= first[None, :] + 5)
+                & (ys < first[None, :] + np.maximum(30, ((height - first) * .35).astype(np.int32))[None, :]))
+
+    def has_compact_stars(image: np.ndarray, image_gray: np.ndarray) -> bool:
+        band = upper_content_band(image)
+        blurred = cv2.GaussianBlur(image_gray, (0, 0), 2.2)
+        peaks = image_gray - blurred
+        maxima = image_gray >= cv2.dilate(image_gray, np.ones((5, 5), np.uint8))
+        count = int(np.count_nonzero(band & maxima & (peaks > 15)))
+        return count >= max(8, int(np.count_nonzero(band) * .00008))
+
+    # Daylight/twilight frames have no usable star-density evidence. A strongly
+    # blue upper sky provides independent geometry; textured green/brown terrain
+    # must not become sky merely because its highlights resemble star seeds.
+    rgb = reference.astype(np.float32)
+    blue_excess = (rgb[..., 2] - np.maximum(rgb[..., 0], rgb[..., 1])) / np.maximum(20.0, np.mean(rgb, axis=2))
+    upper = blue_excess[:max(1, height // 4)]
+    top_gray = gray[:max(1, height // 4)]
+    has_stars = has_compact_stars(reference, gray_reference)
+    current_gray = cv2.cvtColor(current, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    current_top = current_gray[:max(1, height//4)]
+    current_has_stars = has_compact_stars(current, current_gray)
+    current_rgb = current[:max(1, height//4)].astype(np.float32)
+    current_blue = ((current_rgb[..., 2]-np.maximum(current_rgb[..., 0], current_rgb[..., 1]))
+                    / np.maximum(20.0, np.mean(current_rgb, axis=2)))
+    if not has_stars and not current_has_stars:
+        # A differently exposed/unregistered neighbor must not override clear
+        # daylight in the actual photograph. Gray/white dawn is not always blue.
+        blue_day = float(np.median(current_blue)) > .10 and float(np.median(current_top)) > 80
+        bright_neutral_day = (float(np.median(current_top)) > 160
+                              and float(np.percentile(current_top, 10)) > 100
+                              and float(np.median(top_gray)) > 100)
+        if blue_day or bright_neutral_day:
+            return np.zeros((height, width), np.uint8)
+    if not has_stars and float(np.median(upper)) > 0.10 and float(np.median(top_gray)) > 45:
+        # Bright smooth daytime sky has no star-bearing region to analyze.
+        if float(np.median(top_gray)) > 80:
+            return np.zeros((height, width), np.uint8)
+        smooth_blue = cv2.GaussianBlur(blue_excess, (0, 0), max(2.0, width / 350.0))
+        possible_sky = (smooth_blue > max(0.035, float(np.median(upper)) * 0.15)).astype(np.uint8)
+        count, labels = cv2.connectedComponents(possible_sky)
+        top_labels = np.unique(labels[:max(1, height // 30)])
+        top_labels = top_labels[top_labels > 0]
+        if top_labels.size:
+            mask = np.isin(labels, top_labels).astype(np.uint8) * 255
+            return _refine_foreground_sky_mask(current, reference, cv2.erode(mask, np.ones((7, 7), np.uint8)))
 
     background = cv2.GaussianBlur(gray, (0, 0), 2.2)
     peaks = gray - background
@@ -630,11 +971,33 @@ def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.nda
     texture = cell_means(gradient)
     luminance = cell_means(gray)
 
+    # PTGui projections can have a curved black area above the actual sky.
+    # Treating that padding as the first sky cells makes its hard lower edge
+    # look like a horizon and excludes the star field beneath it. Locate the
+    # first real image content in each coarse column before scoring a horizon.
+    content = np.max(reference, axis=2) > 1
+    content = cv2.morphologyEx(content.astype(np.uint8), cv2.MORPH_CLOSE,
+                               np.ones((5, 5), np.uint8)) > 0
+    content_columns = np.any(content, axis=0)
+    first_content = np.argmax(content, axis=0)
+    sky_start_rows = np.zeros(columns, dtype=np.int32)
+    for column in range(columns):
+        lo, hi = x_edges[column], x_edges[column + 1]
+        present = first_content[lo:hi][content_columns[lo:hi]]
+        if present.size:
+            first_y = float(np.median(present))
+            # Skip the mixed cell along the projection edge itself.
+            sky_start_rows[column] = max(0, int(np.searchsorted(y_edges, first_y, side="right")))
+
     def robust_unit(values: np.ndarray) -> np.ndarray:
         low, high = (float(value) for value in np.percentile(values, (15.0, 90.0)))
         return np.clip((values - low) / max(1e-5, high - low), 0.0, 1.0)
 
-    star_score = robust_unit(star_density)
+    # Illuminated grass and foliage also contain compact local maxima. Without
+    # independent star evidence above the landscape, normalizing those bottom
+    # peaks would make the brightest vegetation the strongest "sky" cells.
+    # Keep the geometric sky search active, but do not invent stellar evidence.
+    star_score = robust_unit(star_density) if has_stars else np.zeros_like(star_density)
     edge_score = robust_unit(edge_density)
     texture_score = robust_unit(texture)
     luminance_score = robust_unit(luminance)
@@ -646,8 +1009,9 @@ def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.nda
     data_cost = np.zeros((columns, rows + 1), np.float32)
     for column in range(columns):
         values = sky_score[:, column]
-        for boundary in range(2, rows + 1):
-            sky_cost = -float(np.mean(values[:boundary]))
+        sky_start = int(sky_start_rows[column])
+        for boundary in range(max(2, sky_start + 2), rows + 1):
+            sky_cost = -float(np.mean(values[sky_start:boundary]))
             ground_cost = float(np.mean(values[boundary:])) if boundary < rows else 0.10
             boundary_row = min(boundary, rows - 1)
             boundary_edge = float(max(
@@ -663,20 +1027,28 @@ def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.nda
                 luminance_score[boundary_row, column]
                 - luminance_score[max(0, boundary_row - 1), column]
             ))
+            if not has_stars:
+                # A cloudy sky falls to a dark mountain silhouette. The later
+                # rise from dark ground into torch-lit plants is not a skyline.
+                luminance_jump = max(0.0, float(
+                    luminance_score[max(0, boundary_row - 1), column]
+                    - luminance_score[boundary_row, column]
+                ))
             data_cost[column, boundary] = (
                 sky_cost + ground_cost
                 - 0.42 * boundary_edge
                 - 1.10 * luminance_jump
             )
-        data_cost[column, :2] = 50.0
+        data_cost[column, :max(2, sky_start + 2)] = 50.0
 
     path_cost = np.full_like(data_cost, np.inf)
     previous = np.zeros_like(data_cost, dtype=np.int16)
     path_cost[0] = data_cost[0]
     heights = np.arange(rows + 1, dtype=np.float32)
+    horizon_continuity = 0.055 if has_stars else 0.20
     for column in range(1, columns):
         for boundary in range(2, rows + 1):
-            transitions = path_cost[column - 1] + 0.055 * np.abs(heights - boundary)
+            transitions = path_cost[column - 1] + horizon_continuity * np.abs(heights - boundary)
             best = int(np.argmin(transitions))
             path_cost[column, boundary] = data_cost[column, boundary] + transitions[best]
             previous[column, boundary] = best
@@ -690,18 +1062,414 @@ def estimate_star_sky_mask(current: np.ndarray, reference: np.ndarray) -> np.nda
     # Keep the uncertain boundary cell out of the detection region. A meteor
     # crossing the horizon is ambiguous; admitting lamps, grass and buildings
     # creates far more false positives than this conservative half-cell inset.
-    pixel_horizon -= max(3.0, height / rows * 0.45)
+    pixel_horizon -= max(3.0, height / rows * 0.65)
     mask = np.zeros((height, width), np.uint8)
     for x, bottom in enumerate(pixel_horizon):
         mask[:int(np.clip(round(bottom), 1, height)), x] = 255
-    return mask
+    return _refine_foreground_sky_mask(current, reference, mask)
+
+
+def _normal_samples(
+    gray: np.ndarray, points: np.ndarray, normal: np.ndarray, offsets: np.ndarray,
+) -> np.ndarray:
+    xy = points[:, None, :] + offsets[None, :, None] * normal[None, None, :]
+    return cv2.remap(gray, xy[..., 0].astype(np.float32), xy[..., 1].astype(np.float32),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT101)
+
+
+def screening_ridge_shape(
+    gray: np.ndarray, start: tuple[int, int], end: tuple[int, int],
+) -> dict[str, float | bool]:
+    """Check the source's narrow luminous core, independently of AI confidence.
+
+    A broad cloud ridge can be brighter than both sides, and a landscape step
+    can have a large positive temporal residual. Neither proves a narrow trail.
+    Subsegments with a real core protect the whole candidate including weak tails.
+    """
+    a, b = np.asarray(start, float), np.asarray(end, float)
+    length = max(1.0, float(np.linalg.norm(b - a)))
+    normal = np.array([-(b-a)[1], (b-a)[0]]) / length
+    scale = max(1.0, max(gray.shape) / 1400.0)
+    offsets = np.arange(-16, 17, dtype=np.float32) * scale
+    points = a + np.linspace(.1, .9, int(np.clip(length, 32, 256)))[:, None] * (b-a)
+    cross = _normal_samples(gray, points, normal, offsets)
+
+    def measure(values: np.ndarray) -> tuple[float, float, float, int]:
+        inner = np.max(values[:, 13:20], axis=1)
+        left = np.mean(values[:, :9], axis=1)
+        right = np.mean(values[:, 24:], axis=1)
+        near_left = np.mean(values[:, 10:13], axis=1)
+        near_right = np.mean(values[:, 20:23], axis=1)
+        broad = float(np.median(inner - np.maximum(left, right)))
+        fine = float(np.median(inner - np.maximum(near_left, near_right)))
+        step = float(np.median(np.abs(left-right)))
+        local = values[:, 4:29]
+        baseline = left[:, None] + np.linspace(0, 1, 25)[None, :] * (right-left)[:, None]
+        profile = np.median(local-baseline, axis=0)
+        peak = int(9 + np.argmax(profile[9:16]))
+        half = max(0.0, float(profile[peak]) * .5)
+        lo = hi = peak
+        while lo > 0 and profile[lo-1] > half: lo -= 1
+        while hi < 24 and profile[hi+1] > half: hi += 1
+        return broad, fine, step, hi-lo+1
+
+    broad, fine, step, width = measure(cross)
+    blocks = np.array_split(cross, 5)
+    narrow_blocks = 0
+    for block in blocks:
+        block_broad, block_fine, _step, block_width = measure(block)
+        if block_width <= 6 and block_broad > 0 and block_fine > 0 and block_fine >= block_broad * .55:
+            narrow_blocks += 1
+    has_core = narrow_blocks >= 2
+    diffuse = width >= 8 and fine < max(0.0, broad) * .55
+    # A source boundary is monotone across the track, unlike a luminous ridge.
+    # This also rejects dark rock edges with positive registration residuals.
+    one_sided = step > max(4.0, max(0.0, fine) * 6.0) and broad <= max(0.0, step) * .08
+    unsupported = fine <= 0 and broad <= 0
+    return {"reject": one_sided or unsupported or (not has_core and diffuse), "has_core": has_core,
+            "broad": broad, "fine": fine, "step": step, "width": float(width),
+            "background": float(np.median(np.mean(cross[:, :9], axis=1)*.5
+                                           + np.mean(cross[:, 24:], axis=1)*.5))}
+
+
+def _extend_source_ridge(
+    gray: np.ndarray, sky: np.ndarray, start: tuple[int, int], end: tuple[int, int],
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Follow only a bounded, coherent source ridge; isolated stars cannot extend it."""
+    a, b = np.asarray(start, float), np.asarray(end, float)
+    length = max(1.0, float(np.linalg.norm(b-a)))
+    direction = (b-a) / length
+    normal = np.array([-direction[1], direction[0]])
+    extension = min(240, max(48, round(length * 4)))
+    ts = np.arange(-extension, length+extension+1, dtype=np.float32)
+    offsets = np.arange(-20, 21, dtype=np.float32)
+    cross = _normal_samples(gray, a + ts[:, None] * direction, normal, offsets)
+    fine = np.zeros_like(cross)
+    for k in range(6, 35):
+        fine[:, k] = cross[:, k] - .25 * (cross[:, k-6] + cross[:, k-4] + cross[:, k+4] + cross[:, k+6])
+    smooth = np.stack([np.median(fine[max(0, i-5):i+6], axis=0) for i in range(len(ts))])
+    core_columns = np.arange(14, 27)
+    best = core_columns[np.argmax(smooth[:, core_columns], axis=1)]
+    peak = smooth[np.arange(len(ts)), best]
+    controls = smooth[:, [7, 10, 30, 33]]
+    median = float(np.median(controls))
+    noise = max(.05, float(1.4826 * np.median(np.abs(controls-median))))
+    core = (ts >= 0) & (ts <= length)
+    core_signal = float(np.percentile(peak[core], 25))
+    fit_window = min(120.0, length * 2.5)
+    strong = ((peak > max(median+3*noise, core_signal*.30))
+              & (ts > -fit_window) & (ts < length+fit_window))
+    if np.count_nonzero(strong) < 12:
+        return start, end
+    support = a + ts[strong, None] * direction + offsets[best[strong], None] * normal
+    fit = cv2.fitLine(support.astype(np.float32), cv2.DIST_HUBER, 0, .01, .01).ravel()
+    fitted_direction = fit[:2].astype(float)
+    fitted_direction *= np.sign(float(fitted_direction @ direction))
+    if float(fitted_direction @ direction) < np.cos(np.deg2rad(4)):
+        return start, end
+    center = fit[2:].astype(float)
+    fitted_normal = np.array([-fitted_direction[1], fitted_direction[0]])
+    projected = np.array([(a-center) @ fitted_direction, (b-center) @ fitted_direction])
+    along = np.arange(np.floor(projected.min())-extension,
+                      np.ceil(projected.max())+extension+1, dtype=np.float32)
+    points = center + along[:, None] * fitted_direction
+    cross = _normal_samples(gray, points, fitted_normal, offsets)
+    signal = cross[:, 20] - .25 * (cross[:, 14]+cross[:, 16]+cross[:, 24]+cross[:, 26])
+    signal = np.asarray([np.median(signal[max(0, i-5):i+6]) for i in range(len(along))])
+    threshold = max(noise*.65, core_signal*.10)
+    x, y = np.rint(points).astype(int).T
+    inside = (x >= 0) & (x < gray.shape[1]) & (y >= 0) & (y < gray.shape[0])
+    in_sky = np.zeros(len(along), bool)
+    in_sky[inside] = sky[y[inside], x[inside]] > 0
+    active = (signal > threshold) & in_sky
+    seed_indices = np.flatnonzero((along >= projected.min()) & (along <= projected.max()))
+    if not seed_indices.size:
+        return start, end
+    lo, hi = int(seed_indices[0]), int(seed_indices[-1])
+    for sign, initial in ((-1, lo), (1, hi)):
+        last_supported, gap = initial, 0
+        for index in range(initial+sign, -1 if sign < 0 else len(along), sign):
+            if not in_sky[index]: break
+            if active[index]:
+                last_supported, gap = index, 0
+            else:
+                gap += 1
+                if gap >= 8: break
+        if sign < 0: lo = last_supported
+        else: hi = last_supported
+    return tuple(int(v) for v in np.rint(points[lo])), tuple(int(v) for v in np.rint(points[hi]))
+
+
+def source_ridge_is_persistent(
+    gray: np.ndarray, start: tuple[int, int], end: tuple[int, int],
+    raw_neighbors: list[np.ndarray],
+) -> bool:
+    """Require two unregistered neighbors supporting the same local narrow ridge.
+
+    Star registration can move stationary landscape lights out of the reference.
+    Sample only this bounded track's normal profiles in the existing RGB cache;
+    a two-pixel tolerance allows slight drift/flicker without searching a sky path.
+    One neighboring exposure alone cannot establish persistent structure.
+    """
+    if len(raw_neighbors) < 2:
+        return False
+    a, b = np.asarray(start, float), np.asarray(end, float)
+    length = max(1.0, float(np.linalg.norm(b-a)))
+    direction = (b-a)/length
+    normal = np.array([-direction[1], direction[0]])
+    scale = max(1.0, max(gray.shape)/1400.0)
+    points = a + np.linspace(.1, .9, int(np.clip(length, 32, 256)))[:, None]*(b-a)
+    offsets = np.arange(-26, 27, dtype=np.float32)*scale
+    current = _normal_samples(gray, points, normal, offsets)
+    rows = np.arange(len(points))
+    peaks = 23 + np.argmax(current[:, 23:30], axis=1)
+    blocks = np.array_split(rows, 5)
+
+    def contrast(cross: np.ndarray, peak: np.ndarray) -> np.ndarray:
+        # Move the side bands with the selected peak. A shifted nucleus must
+        # not fall into, and subtract itself through, a fixed background band.
+        left = np.mean(cross[rows[:, None], peak[:, None]+np.array([-6, -5, -4])], axis=1)
+        right = np.mean(cross[rows[:, None], peak[:, None]+np.array([4, 5, 6])], axis=1)
+        return cross[rows, peak]-np.maximum(left, right)
+
+    def significant_ridge(cross: np.ndarray) -> bool:
+        search = peaks[:, None]+np.arange(-2, 3)[None, :]
+        peak = search[rows, np.argmax(cross[rows[:, None], search], axis=1)]
+        fine = contrast(cross, peak)
+        controls = []
+        for shift in (-16, -10, 10, 16):
+            columns = 26+shift+np.arange(-2, 3)
+            control_peak = columns[np.argmax(cross[:, columns], axis=1)]
+            controls.append(contrast(cross, control_peak))
+        controls = np.stack(controls)
+        # Whole-profile variation includes terrain texture and changes in lamp
+        # brightness. Estimate high-frequency noise independently in this frame
+        # via second differences; sqrt(6) is their independent-noise scale.
+        # Short proposals use oversampled geometry profiles. Noise observations
+        # must be at least 1.5 analysis pixels apart, rather than treating nearby
+        # interpolated samples as independent measurements.
+        sample_step = .8*length/(len(points)-1)
+        noise_stride = max(1, int(np.ceil(1.5*scale/sample_step)))
+        high_frequency = np.diff(controls[:, ::noise_stride], n=2, axis=1)
+        center = float(np.median(high_frequency))
+        noise = float(1.4826*np.median(np.abs(high_frequency-center))/np.sqrt(6))
+        # Retain the controls' positive peak-search bias. The half-level floor
+        # accounts for quantization/interpolation of these 8-bit analysis frames.
+        threshold = max(0.0, float(np.median(controls)))+3*max(.5, noise)
+        present = fine > threshold
+        return (float(np.mean(present)) >= .5
+                and sum(float(np.mean(present[block])) >= .5 for block in blocks) >= 3)
+
+    if not significant_ridge(current):
+        return False
+    matches = 0
+    for neighbor in raw_neighbors[:6]:
+        if neighbor.shape[:2] != gray.shape:
+            continue
+        supported = False
+        for along in (-2.0, 0.0, 2.0):
+            # Convert this tiny sampled RGB profile, never the full neighbor.
+            sampled = _normal_samples(neighbor, points+along*scale*direction, normal, offsets)
+            cross = cv2.cvtColor(sampled, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            if significant_ridge(cross):
+                supported = True
+                break
+        if supported:
+            matches += 1
+            if matches >= 2:
+                return True
+    return False
+
+
+def screening_sky_support_valid(
+    sky_distance: np.ndarray, start: tuple[int, int], end: tuple[int, int],
+) -> bool:
+    """The narrow-core support band must remain in the estimated sky.
+
+    A centreline alone can lie just inside a coarse horizon while its core and
+    near-background samples mix foreground. Distance is from excluded sky pixels,
+    not the image border, so frame-edge sky trails remain eligible.
+    """
+    length = float(np.linalg.norm(np.asarray(end, float)-start))
+    points = np.rint(np.linspace(start, end, int(np.clip(length, 30, 256)))).astype(int)
+    x = points[:, 0].clip(0, sky_distance.shape[1]-1)
+    y = points[:, 1].clip(0, sky_distance.shape[0]-1)
+    margin = 6*max(1.0, max(sky_distance.shape)/1400.0)
+    inside = sky_distance[y, x] >= margin
+    middle = inside[len(inside)//4:3*len(inside)//4]
+    return float(np.mean(inside)) >= .90 and float(np.mean(middle)) >= .95
+
+
+def source_ridge_proposals(
+    gray: np.ndarray, reference_gray: np.ndarray, sky: np.ndarray,
+    raw_neighbors: list[np.ndarray] | None = None,
+    sky_distance: np.ndarray | None = None,
+) -> list[tuple[tuple[int, int], tuple[int, int], int]]:
+    """One low-contrast source pass supplements residuals hidden by background mismatch."""
+    from meteor_composer import (
+        merge_collinear_candidates, normalize_lsd_lines, _LSD_DETECT_LIMIT,
+        content_distance_map, line_inside_valid_content,
+    )
+    values = gray[sky > 0]
+    if values.size < 100:
+        return []
+    narrow = np.maximum(gray-cv2.GaussianBlur(gray, (0, 0), 2.2), 0)
+    low, high = np.percentile(narrow[sky > 0], (80, 98))
+    enhanced = np.clip((narrow-low)*255/max(1.0, high-low), 0, 255).astype(np.uint8)
+    enhanced[sky == 0] = 0
+    with _LSD_DETECT_LIMIT:
+        lines = normalize_lsd_lines(cv2.createLineSegmentDetector(cv2.LSD_REFINE_ADV).detect(enhanced)[0])
+    fragments = []
+    minimum = max(12.0, max(gray.shape)*.010)
+    # Bound physical profiling before any expensive per-line work, even on a
+    # noisy/star-rich image. The one source pass supplements the primary pass.
+    lengths = np.hypot(lines[:, 2]-lines[:, 0], lines[:, 3]-lines[:, 1]) if len(lines) else np.empty(0)
+    selected = np.flatnonzero(lengths >= minimum)
+    selected = sorted(selected, key=lambda i: float(lengths[i]), reverse=True)[:80]
+    distance = content_distance_map(np.repeat(gray[..., None], 3, axis=2))
+    if sky_distance is None:
+        sky_distance = cv2.distanceTransform(sky, cv2.DIST_L2, 5)
+
+    def allowed(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        if not line_inside_valid_content(distance, a, b):
+            return False
+        if not screening_sky_support_valid(sky_distance, a, b):
+            return False
+        points = np.rint(np.linspace(a, b, max(30, round(np.linalg.norm(np.asarray(b)-a))))).astype(int)
+        points[:, 0] = points[:, 0].clip(0, sky.shape[1]-1)
+        points[:, 1] = points[:, 1].clip(0, sky.shape[0]-1)
+        inside = sky[points[:, 1], points[:, 0]] > 0
+        middle = inside[len(inside)//4:3*len(inside)//4]
+        return float(np.mean(inside)) >= .90 and float(np.mean(middle)) >= .95
+
+    for i in selected:
+        x, y, ex, ey = lines[i]
+        length = float(np.hypot(ex-x, ey-y))
+        if length < minimum:
+            continue
+        start, end = (round(float(x)), round(float(y))), (round(float(ex)), round(float(ey)))
+        if not allowed(start, end):
+            continue
+        shape = screening_ridge_shape(gray, start, end)
+        if shape['reject'] or not shape['has_core']:
+            continue
+        ref_shape = screening_ridge_shape(reference_gray, start, end)
+        exposure_gain = float(np.clip(float(shape['background'])
+                                       / max(1.0, float(ref_shape['background'])), .25, 4.0))
+        # Registered persistent ridges/star trails do not become new meteors.
+        if float(shape['fine']) <= 0 or float(ref_shape['fine'])*exposure_gain >= float(shape['fine'])*.75:
+            continue
+        score = float(shape['fine']) * length**2.2
+        fragments.append((score, length, float(np.arctan2(ey-y, ex-x)),
+                          ((x+ex)*.5, (y+ey)*.5), start, end))
+    merged = merge_collinear_candidates(sorted(fragments, reverse=True, key=lambda c: c[0])[:40])
+    extended = []
+    for _score, _length, _angle, _center, start, end in merged[:12]:
+        start, end = _extend_source_ridge(gray, sky, start, end)
+        if not allowed(start, end):
+            continue
+        shape = screening_ridge_shape(gray, start, end)
+        if shape['reject'] or not shape['has_core']:
+            continue
+        ref_shape = screening_ridge_shape(reference_gray, start, end)
+        exposure_gain = float(np.clip(float(shape['background'])
+                                       / max(1.0, float(ref_shape['background'])), .25, 4.0))
+        if float(ref_shape['fine'])*exposure_gain >= float(shape['fine'])*.75:
+            continue
+        if raw_neighbors and source_ridge_is_persistent(gray, start, end, raw_neighbors):
+            continue
+        score = float(shape['fine']) * float(np.linalg.norm(np.asarray(end)-start))**2.2
+        extended.append((start, end, score))
+    strongest = max((item[2] for item in extended), default=0)
+    return [(a, b, int(np.clip(round(100*(score/strongest)**.35), 1, 100)))
+            for a, b, score in extended] if strongest > 0 else []
+
+
+def merge_screening_proposals(
+    primary: list[tuple], supplement: list[tuple], core_evidence: dict | None = None,
+) -> list[tuple]:
+    """Keep one physical trail and preserve a verified supplement's weak tail."""
+    trails = list(primary)
+    for a, b, rank in supplement:
+        direction = np.asarray(b, float)-a
+        length = max(1.0, float(np.linalg.norm(direction)))
+        direction /= length
+        normal = np.array([-direction[1], direction[0]])
+        center = (np.asarray(a)+b)*.5
+        matched = False
+        for index, (first, last, existing_rank) in enumerate(trails):
+            other = np.asarray(last, float)-first
+            other_length = max(1.0, float(np.linalg.norm(other)))
+            other_center = (np.asarray(first)+last)*.5
+            if (abs(float(direction @ (other/other_length))) >= np.cos(np.deg2rad(7))
+                    and abs(float((other_center-center) @ normal)) <= 2.5
+                    and abs(float((other_center-center) @ direction)) <= (length+other_length)*.5):
+                origin = np.asarray(a, float)
+                other_direction = other/other_length
+                first_projection = float((np.asarray(first)-origin) @ direction)
+                last_projection = float((np.asarray(last)-origin) @ direction)
+                overlap_start = max(0.0, min(first_projection, last_projection))
+                overlap_end = min(length, max(first_projection, last_projection))
+                if overlap_end-overlap_start < min(length, other_length)*.35:
+                    continue
+                # Centre proximity alone swallows shallow crossing trails.
+                # Require both ends of their shared interval to lie on the
+                # same narrow ridge, also preserving separate parallel cores.
+                normal_errors = []
+                for projection in (overlap_start, overlap_end):
+                    along_other = (projection-first_projection) / float(other_direction @ direction)
+                    point_other = np.asarray(first)+along_other*other_direction
+                    normal_errors.append(abs(float((point_other-origin) @ normal)))
+                if max(normal_errors) > 2.5:
+                    continue
+                if length > other_length*1.15:
+                    projections = (np.asarray([a, b, first, last])-origin) @ direction
+                    start = tuple(int(v) for v in np.rint(origin+direction*projections.min()))
+                    end = tuple(int(v) for v in np.rint(origin+direction*projections.max()))
+                    if core_evidence is not None:
+                        original = core_evidence.pop((first, last), (first, last, existing_rank))
+                        core_evidence[(start, end)] = original
+                    trails[index] = (start, end, max(rank, existing_rank))
+                matched = True
+                break
+        if not matched:
+            trails.append((a, b, rank))
+    return trails[:72]
+
+
+def classify_screening_proposal(
+    maps: tuple[np.ndarray, ...], start: tuple[int, int], end: tuple[int, int],
+    legacy_score: float, model: dict | None, core: tuple | None = None,
+) -> tuple[int, np.ndarray, tuple[int, int] | None, tuple[int, int] | None]:
+    """A verified weak tail must not dilute a nucleus's positive model evidence.
+
+    Both geometries use the same features/model. Keep the winning feature vector
+    together with its exact geometry for subsequent explicit candidate labels.
+    No fixed score floor or photo-level confidence adjustment is applied.
+    """
+    features = candidate_feature_vector(maps, start, end, legacy_score)
+    posterior = predict_gradient_boosting(features, model) if model is not None else legacy_score/100.0
+    classification_start = classification_end = None
+    if model is not None and core is not None:
+        core_start, core_end, core_legacy = core
+        if screening_ridge_shape(maps[0], core_start, core_end)['has_core']:
+            core_features = candidate_feature_vector(maps, core_start, core_end, core_legacy)
+            core_posterior = predict_gradient_boosting(core_features, model)
+            if core_posterior > posterior:
+                posterior, features = core_posterior, core_features
+                classification_start, classification_end = core_start, core_end
+    return (int(np.clip(round(100*posterior), 0, 100)), features,
+            classification_start, classification_end)
 
 
 def mark_temporal_repeats(results: list[ScreeningResult], image_shape: tuple[int, int]) -> None:
     """Flag repeating, similarly directed trails typical of planes or satellites."""
     height, width = image_shape
     diagonal = float(np.hypot(width, height))
+    moving_tracks = _continuous_moving_track_ids(results, diagonal)
     repeat_data: list[tuple[int, list[int]]] = []
+    sequence_positions = [result.sequence_index if result.sequence_index >= 0 else i
+                          for i, result in enumerate(results)]
     for index, result in enumerate(results):
         hits = 0
         candidate_hits: list[int] = []
@@ -714,8 +1482,10 @@ def mark_temporal_repeats(results: list[ScreeningResult], image_shape: tuple[int
             normal = np.asarray((-direction[1], direction[0]), np.float32)
             candidate_length = float(np.hypot(ex - sx, ey - sy))
             center = np.asarray(((sx + ex) * 0.5, (sy + ey) * 0.5), np.float32)
-            for other_index in range(max(0, index - 2), min(len(results), index + 3)):
+            for other_index in range(max(0, index - 3), min(len(results), index + 4)):
                 if other_index == index:
+                    continue
+                if abs(sequence_positions[other_index] - sequence_positions[index]) > 3:
                     continue
                 broad_matched = False
                 strict_matched = False
@@ -764,19 +1534,67 @@ def mark_temporal_repeats(results: list[ScreeningResult], image_shape: tuple[int
             result,
             candidate_hits=[repeat_counts.get(id(candidate), 0) for candidate in result.candidates],
         )
+        moving_removed = sum(id(candidate) in moving_tracks for candidate in result.candidates)
+        result.candidates[:] = [candidate for candidate in result.candidates if id(candidate) not in moving_tracks]
         retained_top = max((candidate.score for candidate in result.candidates), default=0)
         if had_candidates:
             result.score = retained_top
-            if hits >= 2 and retained_top:
-                result.score = max(0, retained_top - 25)
-        if repeated_low:
-            result.note = f"连续多帧低置信飞机/卫星轨迹已自动排除 {repeated_low} 条"
+        if moving_removed or repeated_low:
+            repeated_low += moving_removed
+            result.note = f"连续运动的飞机/卫星轨迹已自动排除 {repeated_low} 条"
         elif suppressed:
             result.note = f"连续多帧云层/结构已抑制 {suppressed} 条候选"
         elif hits >= 2:
             result.note = "疑似连续飞机/卫星，请复查"
         elif result.plane_count:
             result.note = "检测到断续灯迹，请复查"
+
+
+def _continuous_moving_track_ids(results: list[ScreeningResult], diagonal: float) -> set[int]:
+    """Require three collinear exposures with consistent motion, not direction alone."""
+    rejected: set[int] = set()
+    sequence_positions = [result.sequence_index if result.sequence_index >= 0 else i
+                          for i, result in enumerate(results)]
+    for index, result in enumerate(results):
+        for candidate in result.candidates:
+            if candidate.manual or candidate.label:
+                continue
+            start, end = np.asarray(candidate.start, float), np.asarray(candidate.end, float)
+            length = float(np.linalg.norm(end - start))
+            direction = (end - start) / max(1.0, length)
+            normal = np.array([-direction[1], direction[0]])
+            center = (start + end) * 0.5
+            matches = []
+            for other_index in range(max(0, index - 3), min(len(results), index + 4)):
+                if index == other_index:
+                    continue
+                time_delta = sequence_positions[other_index] - sequence_positions[index]
+                if not 0 < abs(time_delta) <= 3:
+                    continue
+                for other in results[other_index].candidates:
+                    a, b = np.asarray(other.start, float), np.asarray(other.end, float)
+                    other_length = float(np.linalg.norm(b - a))
+                    if not 0.4 <= other_length / max(1.0, length) <= 2.5:
+                        continue
+                    if abs(float(np.dot((b - a) / max(1.0, other_length), direction))) < np.cos(np.deg2rad(5)):
+                        continue
+                    delta = (a + b) * 0.5 - center
+                    along, across = float(delta @ direction), float(delta @ normal)
+                    # Merged weak fragments can shift a fitted centre by several
+                    # pixels. Keep direction and velocity strict, while allowing
+                    # that small cross-track fitting uncertainty.
+                    if abs(across) > max(3.0, diagonal * 0.004) or not max(5.0, length * 0.18) < abs(along) < min(diagonal * 0.30, length * 4.0):
+                        continue
+                    matches.append((time_delta, along))
+            for first in matches:
+                for second in matches:
+                    if first[0] == second[0]:
+                        continue
+                    v1, v2 = first[1] / first[0], second[1] / second[0]
+                    if v1 * v2 > 0 and abs(v1 - v2) < max(3.0, max(abs(v1), abs(v2)) * 0.30):
+                        rejected.add(id(candidate))
+                        break
+    return rejected
 
 
 def _candidate_looks_like_luminous_transient(candidate: ScreeningCandidate) -> bool:
@@ -894,6 +1712,7 @@ class MeteorScreeningWindow(tk.Toplevel):
         self.summary = tk.StringVar(value="尚未分析")
         self.files: list[Path] = []
         self.results: list[ScreeningResult] = []
+        self.results_algorithm_version = SCREENING_ALGORITHM_VERSION
         self.decisions: dict[str, str] = {}
         self.decision_sources: dict[str, str] = {}
         self.active_candidates: dict[str, int] = {}
@@ -903,6 +1722,9 @@ class MeteorScreeningWindow(tk.Toplevel):
         self.preview_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.preview_cache_bytes = 0
         self.preview_cache_budget = proxy_budget
+        # Camera display pixels must not be replaced by an analysis render
+        # (e.g. highest-precision LibRaw's automatic exposure).
+        self.display_preview_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.proxy_preview_loading: set[str] = set()
         self.proxy_preview_active_path: str | None = None
         self.full_preview_cache: OrderedDict[str, np.ndarray] = OrderedDict()
@@ -1221,6 +2043,7 @@ class MeteorScreeningWindow(tk.Toplevel):
         score_min, score_max = self._filter_score_bounds()
         return {
             "format": "meteor-screening-autosave-v1",
+            "algorithm_version": getattr(self, "results_algorithm_version", SCREENING_ALGORITHM_VERSION),
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "source_dir": self.source_dir.get(),
             "output_dir": self.output_dir.get(),
@@ -1294,6 +2117,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                     note=str(item.get("note", "")),
                     analysis_width=int(item.get("analysis_width", 0)),
                     analysis_height=int(item.get("analysis_height", 0)),
+                    sequence_index=int(item.get("sequence_index", -1)),
                 )
                 suppressed = suppress_dense_temporal_clutter(restored_result)
                 repeated_low = suppress_repeating_low_confidence_tracks(restored_result)
@@ -1354,6 +2178,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                 for key in self.decisions
                 if restored_sources.get(key, "manual") in {"manual", "candidate"}
             }
+            self.results_algorithm_version = str(payload.get("algorithm_version", "legacy"))
             self.results = restored
             self.files = [Path(item.path) for item in restored]
             self._restoring_autosave = False
@@ -1365,6 +2190,9 @@ class MeteorScreeningWindow(tk.Toplevel):
                     f"已恢复上次筛选结果：{len(self.results)} 张 · "
                     f"保存于 {payload.get('saved_at', '未知时间')}"
                 )
+            if self.results and self.results_algorithm_version != SCREENING_ALGORITHM_VERSION:
+                self.analyze_button.configure(text="重新分析（算法已更新）")
+                self.status.set(self.status.get() + "；旧版检测结果，重新分析可使用新版算法")
             self.autosave_status.set("自动保存：已恢复")
         except Exception as exc:
             self._restoring_autosave = False
@@ -1429,7 +2257,10 @@ class MeteorScreeningWindow(tk.Toplevel):
             self.analysis_generation += 1
             scheduler.cancel("analysis")
             self.analysis_running = False
-            self.analyze_button.configure(state="normal", text="开始分析")
+            self.analyze_button.configure(state="normal", text=(
+                "重新分析（算法已更新）" if self.results_algorithm_version != SCREENING_ALGORITHM_VERSION
+                else "开始分析"
+            ))
             self.status.set("照片文件夹已变化，旧分析任务已取消")
 
     def _browse_output(self) -> None:
@@ -1452,6 +2283,10 @@ class MeteorScreeningWindow(tk.Toplevel):
             or checkpoint.get("algorithm_version") != SCREENING_ALGORITHM_VERSION
         ):
             return
+        from meteor_composer import load_meteor_ranker
+        if checkpoint.get("model_signature") != screening_model_signature(load_meteor_ranker()):
+            self.status.set("分析断点的模型无法验证或已变化；已保留断点，请点击分析重新检测")
+            return
         self.status.set("检测到未完成的分析断点，正在自动继续…")
         self.analyze()
 
@@ -1466,16 +2301,11 @@ class MeteorScreeningWindow(tk.Toplevel):
         # Directory enumeration and capture-time sorting open image metadata.
         # A real shoot can contain 1000+ RAW/TIFF files on a removable drive,
         # so doing this before submitting the worker freezes Tk for minutes.
-        self.files = []
-        self.results = []
-        self.filtered_result_indices = []
-        self.filter_summary.set("显示 0/0")
-        self.decisions.clear()
-        self.decision_sources.clear()
-        self.active_candidates.clear()
-        self.selected_candidates.clear()
+        # Keep existing review data and its file list until successful commit.
+        # Cancellation, failure and close/autosave must not erase human labels.
         self.preview_cache.clear()
         self.preview_cache_bytes = 0
+        getattr(self, "display_preview_cache", {}).clear()
         self.proxy_preview_loading.clear()
         self.proxy_preview_active_path = None
         self.full_preview_cache.clear()
@@ -1485,7 +2315,6 @@ class MeteorScreeningWindow(tk.Toplevel):
         self.full_preview_window_paths = []
         self.background_tasks.cancel("proxy_preview")
         self.background_tasks.cancel("full_preview")
-        self.tree.delete(*self.tree.get_children())
         self.progress["value"] = 0
         self.status.set("正在后台扫描照片和读取拍摄时间…")
         self.analysis_generation += 1
@@ -1536,6 +2365,7 @@ class MeteorScreeningWindow(tk.Toplevel):
             sequence_signature = screening_sequence_signature(sources)
             normalized_source = os.path.normcase(os.path.abspath(source))
             model = load_meteor_ranker()
+            model_signature = screening_model_signature(model)
             cache: OrderedDict[str, np.ndarray] = OrderedDict()
             analysis_workers, decode_workers = screening_worker_counts(len(files))
             cache_limit = analysis_workers + 8
@@ -1549,6 +2379,9 @@ class MeteorScreeningWindow(tk.Toplevel):
             previous_cv_threads = cv2.getNumThreads()
             refined_paths: set[str] = set()
             checkpoint_stage = ""
+            first_pass_inputs: dict[str, dict[str, str]] = {}
+            original_inputs: set[str] = set()
+            frame_signatures: dict[str, str] = {}
 
             checkpoint = load_screening_checkpoint(checkpoint_path)
             if checkpoint and (
@@ -1556,6 +2389,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                 and checkpoint.get("analysis_mode") == analysis_mode
                 and checkpoint.get("sequence_signature") == sequence_signature
                 and checkpoint.get("algorithm_version") == SCREENING_ALGORITHM_VERSION
+                and checkpoint.get("model_signature") == model_signature
             ):
                 file_indices = {str(path): index for index, path in enumerate(files)}
                 for item in checkpoint.get("results", []):
@@ -1563,6 +2397,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                     suppress_repeating_low_confidence_tracks(result)
                     index = file_indices.get(result.path)
                     if index is not None:
+                        result.sequence_index = index
                         results_by_index[index] = result
                 decode_errors = [
                     (str(path), str(message))
@@ -1582,15 +2417,18 @@ class MeteorScreeningWindow(tk.Toplevel):
                 }
                 refined_paths = {
                     str(path) for path in checkpoint.get("refined_paths", [])
-                    if str(path) in file_indices
+                    if str(path) in file_indices and str(path) not in refine_errors
                 }
+                first_pass_inputs = checkpoint.get("first_pass_inputs", {})
+                original_inputs = set(checkpoint.get("original_inputs", []))
                 saved_shape = checkpoint.get("image_shape", [1, 1])
                 if isinstance(saved_shape, list) and len(saved_shape) == 2:
                     shape = (max(1, int(saved_shape[0])), max(1, int(saved_shape[1])))
                 checkpoint_stage = str(checkpoint.get("stage", "first_pass"))
                 resume_progress = (
-                    96.0 if checkpoint_stage in {"refine", "completed"}
-                    else 4.0 + len(results_by_index) / max(1, len(files)) * 92.0
+                    0.0 if checkpoint_stage == "refine" else
+                    99.5 if checkpoint_stage == "completed" else
+                    4.0 + len(results_by_index) / max(1, len(files)) * 95.5
                 )
                 self.work_queue.put((
                     "analysis_progress", generation, source_signature, resume_progress,
@@ -1602,6 +2440,8 @@ class MeteorScreeningWindow(tk.Toplevel):
                 write_screening_checkpoint(checkpoint_path, {
                     "format": "meteor-screening-checkpoint-v1",
                     "algorithm_version": SCREENING_ALGORITHM_VERSION,
+                    "scheduling_version": SCREENING_SCHEDULING_VERSION,
+                    "model_signature": model_signature,
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
                     "source_dir": normalized_source,
                     "analysis_mode": analysis_mode,
@@ -1615,6 +2455,8 @@ class MeteorScreeningWindow(tk.Toplevel):
                     "analysis_errors": list(analysis_errors.items()),
                     "refine_errors": list(refine_errors.items()),
                     "refined_paths": sorted(refined_paths),
+                    "first_pass_inputs": first_pass_inputs,
+                    "original_inputs": sorted(original_inputs),
                 })
 
             def load_first_pass(index: int) -> np.ndarray:
@@ -1646,34 +2488,46 @@ class MeteorScreeningWindow(tk.Toplevel):
                         neighbors.append(neighbor)
                 reference, displacement = temporal_reference(current, neighbors)
                 sky_mask = estimate_star_sky_mask(current, reference)
+                sky_distance = cv2.distanceTransform(sky_mask, cv2.DIST_L2, 5)
                 trails, planes = detect_trails(
                     current, reference, ranked=True, valid_region=sky_mask,
+                )
+                from pretrained_detection import PretrainedTrails
+                if isinstance(trails, PretrainedTrails):
+                    candidates = pretrained_screening_candidates(current, reference, trails)
+                    return ScreeningResult(
+                        str(path), candidates, candidates[0].score if candidates else 0,
+                        note=f"MetDetPy · 星空区域 {float(np.mean(sky_mask > 0)):.0%}",
+                        analysis_width=int(current.shape[1]),
+                        analysis_height=int(current.shape[0]), sequence_index=index,
+                    )
+                gray = cv2.cvtColor(current, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                reference_gray = cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                trails = [(a, b, rank) for a, b, rank in trails
+                          if screening_sky_support_valid(sky_distance, a, b)
+                          and not screening_ridge_shape(gray, a, b)['reject']]
+                core_evidence = {}
+                trails = merge_screening_proposals(
+                    trails, source_ridge_proposals(gray, reference_gray, sky_mask, neighbors, sky_distance), core_evidence,
                 )
                 # Always retain the shared model's feature vector. It is used
                 # only if the user explicitly labels this exact candidate.
                 maps = prepare_ml_maps(current, reference) if trails else None
                 measured = []
                 # Geometry ranking is only a proposal stage. Classify every
-                # bounded detector proposal (at most 60), otherwise a faint
+                # bounded detector proposal (at most 72), otherwise a faint
                 # meteor behind twelve strong cloud edges never reaches AI.
                 for start, end, legacy_score in trails:
-                    features = (
-                        candidate_feature_vector(maps, start, end, legacy_score)
-                        if maps is not None else np.empty(0, dtype=np.float32)
+                    score, features, classification_start, classification_end = classify_screening_proposal(
+                        maps, start, end, legacy_score, model, core_evidence.get((start, end)),
                     )
-                    if model is not None and features.size:
-                        score = int(round(100 * predict_gradient_boosting(
-                            features, model
-                        )))
-                    else:
-                        score = int(legacy_score)
                     measured.append((
                         int(np.clip(score, 0, 100)), start, end,
-                        float(legacy_score), features,
+                        float(legacy_score), features, classification_start, classification_end,
                     ))
                 calibrated = calibrate_secondary_candidate_scores([
                     (score, start, end, legacy_score)
-                    for score, start, end, legacy_score, _features in measured
+                    for score, start, end, legacy_score, _features, _classification_start, _classification_end in measured
                 ])
                 candidates = []
                 for (score, start, end, legacy_score), measured_item in zip(calibrated, measured):
@@ -1681,6 +2535,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                     candidates.append(ScreeningCandidate(
                         start, end, int(np.clip(score, 0, 100)), legacy_score=float(legacy_score),
                         features=features.tolist(),
+                        classification_start=measured_item[5], classification_end=measured_item[6],
                     ))
                 candidates.sort(key=lambda item: item.score, reverse=True)
                 top = candidates[0].score if candidates else 0
@@ -1689,12 +2544,11 @@ class MeteorScreeningWindow(tk.Toplevel):
                 if displacement >= 1.2:
                     note_parts.append(f"相邻星点配准 {displacement:.1f}px")
                 note = "；".join(note_parts)
-                if token.cancelled:
-                    return None
                 return ScreeningResult(
                     str(path), candidates, top, planes, note=note,
                     analysis_width=int(current.shape[1]),
                     analysis_height=int(current.shape[0]),
+                    sequence_index=index,
                 )
 
             try:
@@ -1704,226 +2558,237 @@ class MeteorScreeningWindow(tk.Toplevel):
                 # throughput and avoids severe nested-thread oversubscription.
                 cv2.setNumThreads(1)
                 with (
+                    # MSVC vcomp shares its default between threads. Hold its
+                    # baseline until both pools drain, so overlapping per-task
+                    # scopes cannot restore an unrestricted default mid-decode.
+                    # Per-task scopes still cover thread-local OpenMP builds.
+                    threadpool_limits(limits=1, user_api="openmp"),
                     ThreadPoolExecutor(max_workers=decode_workers, thread_name_prefix="meteor-decode") as decoder,
                     ThreadPoolExecutor(max_workers=analysis_workers, thread_name_prefix="meteor-analyze") as analyzer,
                 ):
-                    for batch_start in range(0, len(files), analysis_workers):
-                        if token.cancelled:
-                            return
-                        if checkpoint_stage in {"refine", "completed"}:
-                            break
-                        batch_end = min(len(files), batch_start + analysis_workers)
-                        pending_indices = [
-                            index for index in range(batch_start, batch_end)
-                            if index not in results_by_index
-                            and str(files[index]) not in failed_paths
-                        ]
-                        if not pending_indices:
-                            continue
-                        required = range(max(0, batch_start - 3), min(len(files), batch_end + 3))
-                        missing = [
-                            index for index in required
-                            if str(files[index]) not in cache and str(files[index]) not in failed_paths
-                        ]
-                        decode_futures = {
-                            decoder.submit(load_first_pass, index): index for index in missing
-                        }
-                        for decoded_count, future in enumerate(
-                            as_completed(decode_futures), start=1
-                        ):
-                            index = decode_futures[future]
-                            path_text = str(files[index])
-                            try:
-                                image = future.result()
-                            except Exception as exc:
-                                failed_paths.add(path_text)
-                                decode_errors.append((
-                                    path_text, f"{type(exc).__name__}: {exc}"
-                                ))
+                    def neighborhood(index: int) -> list[int]:
+                        return list(range(max(0, index - 3), min(len(files), index + 4)))
+
+                    def run_stage(indices: list[int], stage_cache: OrderedDict, loader, precise: bool) -> None:
+                        """Bound queued work to one wave plus a small next-wave runway.
+
+                        Each analysis receives an immutable neighborhood snapshot. Its
+                        dependencies becoming ready starts work immediately; decoding
+                        the next neighborhood overlaps the current analysis wave.
+                        """
+                        nonlocal first_preview, shape
+                        stage = "refine" if precise else "first_pass"
+                        decode_pending = {}
+                        unavailable = set(failed_paths)
+                        completed = 0
+                        total = len(indices)
+                        for group_start in range(0, total, analysis_workers):
+                            core = indices[group_start:group_start + analysis_workers]
+                            lookahead = indices[group_start + analysis_workers:
+                                                group_start + analysis_workers + decode_workers]
+                            required = sorted({other for index in core + lookahead
+                                               for other in neighborhood(index)})
+                            pinned = {str(files[other]) for other in required}
+                            # No worker reads this mutable LRU: snapshots below own
+                            # their arrays until the analysis has actually finished.
+                            for path_text in list(stage_cache):
+                                if path_text not in pinned:
+                                    stage_cache.pop(path_text, None)
+                            for other in required:
+                                path_text = str(files[other])
+                                if (path_text not in stage_cache and path_text not in unavailable
+                                        and other not in decode_pending):
+                                    decode_pending[other] = decoder.submit(
+                                        screening_decode_task, loader, other,
+                                    )
+                            remaining = set(core)
+                            running = {}
+                            failures = []
+
+                            def inputs_for(index: int) -> dict[str, str]:
+                                return {str(files[other]): frame_signatures.get(str(files[other]), "")
+                                        if str(files[other]) in stage_cache else ""
+                                        for other in neighborhood(index)}
+
+                            def commit(index: int, result, evidence: dict[str, str]) -> None:
+                                nonlocal first_preview, shape, completed
+                                if result is not None:
+                                    results_by_index[index] = result
+                                    if precise:
+                                        refined_paths.add(str(files[index]))
+                                        refine_errors.pop(str(files[index]), None)
+                                    else:
+                                        first_pass_inputs[str(files[index])] = evidence
+                                        shape = stage_cache[str(files[index])].shape[:2]
+                                        result.analysis_height, result.analysis_width = map(int, shape)
+                                        if first_preview is None:
+                                            first_preview = stage_cache[str(files[index])]
+                                completed += 1
+                                label = "阶段 2/2 · 原始素材精确复核" if precise else (
+                                    "阶段 1/2 · 首轮分析" if analysis_mode == "标准两阶段" else "照片分析"
+                                )
+                                progress = completed / max(1, total) * 99.5 if precise else (
+                                    4.0 + (len(results_by_index) + len(failed_paths)) / len(files) * 95.5
+                                )
                                 self.work_queue.put((
-                                    "analysis_progress", generation, source_signature,
-                                    4.0 + batch_start / len(files) * 92.0,
-                                    f"跳过无法读取的文件：{files[index].name}；继续分析其余照片",
+                                    "analysis_progress", generation, source_signature, min(99.5, progress),
+                                    f"{label} {completed}/{total}（分析 {analysis_workers} / 解码 {decode_workers} 线程）",
                                 ))
-                                continue
-                            cache[str(files[index])] = image
-                            self.work_queue.put((
-                                "analysis_progress", generation, source_signature,
-                                4.0 + batch_start / len(files) * 92.0,
-                                f"读取分析帧 {batch_start + decoded_count}/{len(files)}："
-                                f"{files[index].name}",
-                            ))
 
-                        analysis_futures = {
-                            analyzer.submit(analyze_frame, index, cache): index
-                            for index in pending_indices
-                            if str(files[index]) in cache
-                        }
-                        batch_results: dict[int, ScreeningResult] = {}
-                        batch_failures: dict[int, Exception] = {}
-                        for finished_count, future in enumerate(
-                            as_completed(analysis_futures), start=1
-                        ):
-                            index = analysis_futures[future]
-                            try:
-                                result = future.result()
-                            except Exception as exc:
-                                # Do not abort the shoot for an opaque native
-                                # OpenCV failure. Wait for the concurrent wave
-                                # to drain, then retry this frame synchronously.
-                                batch_failures[index] = exc
-                                result = None
-                            if result is None and token.cancelled:
-                                return
-                            if result is not None:
-                                batch_results[index] = result
-                            completed = batch_start + finished_count
-                            self.work_queue.put((
-                                "analysis_progress", generation, source_signature,
-                                4.0 + completed / len(files) * 92.0,
-                                f"并行分析 {completed}/{len(files)}（{analysis_workers} 线程）",
-                            ))
-                        for index, first_error in batch_failures.items():
+                            while remaining or running or failures:
+                                if token.cancelled:
+                                    # Running analyses can finish valid results. Commit
+                                    # these before saving, while cancelling queued work.
+                                    for future in decode_pending.values():
+                                        future.cancel()
+                                    for future in running:
+                                        future.cancel()
+                                    for future in as_completed(running):
+                                        index, snapshot, evidence = running[future]
+                                        if future.cancelled():
+                                            continue
+                                        try:
+                                            result = future.result()
+                                        except Exception:
+                                            continue
+                                        if result is not None:
+                                            commit(index, result, evidence)
+                                    save_checkpoint(stage)
+                                    return
+                                # Pause new analyses after a native failure until
+                                # its parallel wave drains, then retry synchronously.
+                                if not failures:
+                                    for index in sorted(remaining):
+                                        neighbors = neighborhood(index)
+                                        if any(other in decode_pending for other in neighbors):
+                                            continue
+                                        remaining.remove(index)
+                                        path_text = str(files[index])
+                                        evidence = inputs_for(index)
+                                        if path_text not in stage_cache or (precise and not all(evidence.values())):
+                                            if precise:
+                                                refine_errors[path_text] = "原始素材或相邻帧读取失败；保留首轮结果，待重新复核"
+                                            commit(index, None, evidence)
+                                            continue
+                                        if precise and first_pass_inputs.get(path_text) == evidence:
+                                            # Exact pixels for current AND all temporal
+                                            # inputs are identical; preserve the result.
+                                            commit(index, results_by_index[index], evidence)
+                                            continue
+                                        snapshot = {str(files[other]): stage_cache[str(files[other])]
+                                                    for other in neighbors if str(files[other]) in stage_cache}
+                                        running[analyzer.submit(analyze_frame, index, snapshot)] = (index, snapshot, evidence)
+                                if failures and not running:
+                                    for index, snapshot, evidence, first_error in failures:
+                                        if token.cancelled:
+                                            break
+                                        try:
+                                            result = analyze_frame(index, snapshot)
+                                        except Exception as retry_error:
+                                            path_text = str(files[index])
+                                            message = (f"首次：{type(first_error).__name__}: {first_error}\n"
+                                                       f"串行重试：{type(retry_error).__name__}: {retry_error}")
+                                            if precise:
+                                                refine_errors[path_text] = message
+                                                result = None
+                                            else:
+                                                analysis_errors[path_text] = message
+                                                result = ScreeningResult(
+                                                    path_text, [], 100, 0,
+                                                    note="OpenCV 分析失败；已默认保留，必须人工复核",
+                                                    sequence_index=index,
+                                                )
+                                        commit(index, result, evidence)
+                                    failures.clear()
+                                    continue
+                                pending = list(running) + list(decode_pending.values())
+                                if not pending:
+                                    break
+                                done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                                for other, future in list(decode_pending.items()):
+                                    if future not in done:
+                                        continue
+                                    del decode_pending[other]
+                                    path_text = str(files[other])
+                                    try:
+                                        image = future.result()
+                                    except Exception as exc:
+                                        unavailable.add(path_text)
+                                        if precise:
+                                            refine_errors[path_text] = f"{type(exc).__name__}: {exc}"
+                                        else:
+                                            failed_paths.add(path_text)
+                                            decode_errors.append((path_text, f"{type(exc).__name__}: {exc}"))
+                                        continue
+                                    stage_cache[path_text] = image
+                                    frame_signatures[path_text] = screening_frame_signature(image)
+                                    if precise:
+                                        refine_errors.pop(path_text, None)
+                                    if not precise and (
+                                        analysis_mode == "最高精度" or
+                                        (files[other].suffix.lower() not in RAW_SUFFIXES
+                                         and proxy_files[other] == files[other])
+                                    ):
+                                        original_inputs.add(path_text)
+                                for future in list(running):
+                                    if future not in done:
+                                        continue
+                                    index, snapshot, evidence = running.pop(future)
+                                    try:
+                                        result = future.result()
+                                    except Exception as exc:
+                                        failures.append((index, snapshot, evidence, exc))
+                                        continue
+                                    commit(index, result, evidence)
+                            save_checkpoint(stage)
                             if token.cancelled:
+                                for future in decode_pending.values():
+                                    future.cancel()
                                 return
-                            try:
-                                result = analyze_frame(index, cache)
-                            except Exception as retry_error:
-                                path_text = str(files[index])
-                                analysis_errors[path_text] = (
-                                    f"首次：{type(first_error).__name__}: {first_error}\n"
-                                    f"串行重试：{type(retry_error).__name__}: {retry_error}"
-                                )
-                                # Failure must be fail-safe: keep the photo for
-                                # manual review instead of silently discarding a
-                                # possible meteor or terminating the whole batch.
-                                result = ScreeningResult(
-                                    path_text, [], 100, 0,
-                                    note="OpenCV 分析失败；已默认保留，必须人工复核",
-                                )
-                            if result is not None:
-                                batch_results[index] = result
-                        if token.cancelled:
-                            return
-                        for index in range(batch_start, batch_end):
-                            result = batch_results.get(index)
-                            if result is None:
-                                continue
-                            results_by_index[index] = result
-                            shape = cache[result.path].shape[:2]
-                            result.analysis_height = int(shape[0])
-                            result.analysis_width = int(shape[1])
-                            if first_preview is None:
-                                first_preview = cache[result.path]
+                        # Only the limited runway can still be pending here.
+                        for future in decode_pending.values():
+                            future.cancel()
 
-                        # Keep enough overlap for the next temporal batch and a
-                        # small UI preview LRU, without retaining the whole shoot.
-                        while len(cache) > cache_limit:
-                            cache.popitem(last=False)
-                        trim_array_cache(cache, self.preview_cache_budget)
-                        save_checkpoint("first_pass")
-
-                    refined_count = 0
-                    if (
-                        analysis_mode == "标准两阶段"
-                        and checkpoint_stage != "completed"
-                        and not token.cancelled
-                    ):
+                    if checkpoint_stage not in {"refine", "completed"}:
+                        run_stage([
+                            index for index in range(len(files))
+                            if index not in results_by_index and str(files[index]) not in failed_paths
+                        ], cache, load_first_pass, False)
+                    if token.cancelled:
+                        return
+                    if analysis_mode == "标准两阶段" and checkpoint_stage != "completed":
                         candidate_indices = [
                             index for index, result in sorted(results_by_index.items())
-                            if result.candidates or result.plane_count
+                            if (result.candidates or result.plane_count)
+                            and str(files[index]) not in refined_paths
                         ]
-                        candidate_indices = [
+                        # The original decoder and proxy decoder coincide for these
+                        # inputs. All relevant frames must have that source evidence;
+                        # a neighboring RAW/proxy prevents this shortcut.
+                        duplicate_indices = [
                             index for index in candidate_indices
-                            if str(files[index]) not in refined_paths
+                            if first_pass_inputs.get(str(files[index]))
+                            and all(digest and path in original_inputs
+                                    for path, digest in first_pass_inputs[str(files[index])].items())
                         ]
-                        precise_cache: OrderedDict[str, np.ndarray] = OrderedDict()
-                        candidate_total = len(candidate_indices)
+                        for index in duplicate_indices:
+                            refined_paths.add(str(files[index]))
+                            refine_errors.pop(str(files[index]), None)
+                        candidate_indices = [index for index in candidate_indices if index not in duplicate_indices]
                         save_checkpoint("refine")
-                        if candidate_total:
-                            self.work_queue.put((
-                                "analysis_progress", generation, source_signature, 96.0,
-                                f"首轮完成，正在用原始素材精确复核 {candidate_total} 张候选…",
-                            ))
-                        for group_start in range(0, candidate_total, analysis_workers):
-                            if token.cancelled:
-                                return
-                            core = candidate_indices[group_start:group_start + analysis_workers]
-                            required = sorted({
-                                neighbor
-                                for index in core
-                                for neighbor in range(max(0, index - 3), min(len(files), index + 4))
-                                if str(files[neighbor]) not in failed_paths
-                            })
-                            missing = [
-                                index for index in required
-                                if str(files[index]) not in precise_cache
-                                and str(files[index]) not in refine_errors
-                            ]
-                            decode_futures = {
-                                decoder.submit(screening_preview, files[index]): index
-                                for index in missing
-                            }
-                            for future in as_completed(decode_futures):
-                                index = decode_futures[future]
-                                path_text = str(files[index])
-                                try:
-                                    precise_cache[path_text] = future.result()
-                                except Exception as exc:
-                                    refine_errors[path_text] = f"{type(exc).__name__}: {exc}"
-
-                            refinement_futures = {
-                                analyzer.submit(analyze_frame, index, precise_cache): index
-                                for index in core
-                                if str(files[index]) in precise_cache
-                            }
-                            refinement_failures: dict[int, Exception] = {}
-                            for future in as_completed(refinement_futures):
-                                index = refinement_futures[future]
-                                try:
-                                    result = future.result()
-                                except Exception as exc:
-                                    refinement_failures[index] = exc
-                                    result = None
-                                if result is None and token.cancelled:
-                                    return
-                                if result is not None:
-                                    results_by_index[index] = result
-                                    refined_count += 1
-                            for index, first_error in refinement_failures.items():
-                                if token.cancelled:
-                                    return
-                                path_text = str(files[index])
-                                try:
-                                    result = analyze_frame(index, precise_cache)
-                                except Exception as retry_error:
-                                    refine_errors[path_text] = (
-                                        f"首次：{type(first_error).__name__}: {first_error}\n"
-                                        f"串行重试：{type(retry_error).__name__}: {retry_error}"
-                                    )
-                                    # Keep the valid fast-pass result.
-                                    continue
-                                if result is not None:
-                                    results_by_index[index] = result
-                                    refined_count += 1
-                            completed = min(group_start + len(core), candidate_total)
-                            self.work_queue.put((
-                                "analysis_progress", generation, source_signature,
-                                96.0 + completed / max(1, candidate_total) * 3.5,
-                                f"原始素材精确复核 {completed}/{candidate_total}",
-                            ))
-
-                            # Preserve the current temporal neighborhood only.
-                            # Candidate groups can be far apart in a long shoot,
-                            # so keeping every demosaiced proxy wastes hundreds
-                            # of megabytes without improving later results.
-                            keep = {str(files[index]) for index in required[-(analysis_workers + 6):]}
-                            for cached_path in list(precise_cache):
-                                if cached_path not in keep:
-                                    precise_cache.pop(cached_path, None)
-                            trim_array_cache(precise_cache, self.preview_cache_budget)
-                            refined_paths.update(str(files[index]) for index in core)
-                            save_checkpoint("refine")
+                        self.work_queue.put((
+                            "analysis_progress", generation, source_signature, 0.0,
+                            f"阶段 2/2 · 原始素材精确复核 {len(candidate_indices)} 张；"
+                            f"相同输入复用 {len(duplicate_indices)} 张（分析 {analysis_workers} / 解码 {decode_workers} 线程）",
+                        ))
+                        # Reuse original first-pass pixels that are still resident.
+                        precise_cache = OrderedDict((path, image) for path, image in cache.items()
+                                                    if path in original_inputs)
+                        def load_precise(index: int) -> np.ndarray:
+                            return screening_preview(files[index])
+                        run_stage(candidate_indices, precise_cache, load_precise, True)
+                        if token.cancelled:
+                            return
             finally:
                 cv2.setNumThreads(previous_cv_threads)
             results = [
@@ -1946,9 +2811,15 @@ class MeteorScreeningWindow(tk.Toplevel):
                     shape = first_preview.shape[:2]
                 except Exception:
                     first_preview = None
+            pending_refinement = bool(refine_errors) and analysis_mode == "标准两阶段"
+            if pending_refinement:
+                # Temporal cleanup removes tracks. Preserve the unfiltered
+                # neighbor evidence for a later retry of failed precise frames.
+                save_checkpoint("refine")
             if checkpoint_stage != "completed":
                 mark_temporal_repeats(results, shape)
-            save_checkpoint("completed")
+            if not pending_refinement:
+                save_checkpoint("completed")
             # The UI selects the first result after completion. Keep that proxy
             # ready so completion cannot synchronously decode a large RAW/TIFF
             # on the Tk thread after a long analysis.
@@ -2020,6 +2891,8 @@ class MeteorScreeningWindow(tk.Toplevel):
             return False
         label_filter = self.filter_label.get()
         labels = {candidate.label for candidate in result.candidates}
+        model_aircraft = any(candidate.model_label == "PLANE/SATELLITE" and not candidate.label
+                             for candidate in result.candidates)
         if label_filter == "有候选" and not result.candidates:
             return False
         if label_filter == "无候选" and result.candidates:
@@ -2033,10 +2906,10 @@ class MeteorScreeningWindow(tk.Toplevel):
         if label_filter == "已确认误选" and "not_meteor" not in labels:
             return False
         if label_filter == "需人工复核" and not (
-            "复核" in result.note or "分析失败" in result.note
+            "复核" in result.note or "分析失败" in result.note or model_aircraft
         ):
             return False
-        if label_filter == "飞机/卫星" and "飞机/卫星" not in result.note:
+        if label_filter == "飞机/卫星" and "飞机/卫星" not in result.note and not model_aircraft:
             return False
         return True
 
@@ -2078,34 +2951,52 @@ class MeteorScreeningWindow(tk.Toplevel):
     def _apply_filters(self, preserve_selection: bool = True) -> None:
         self.filter_after_id = None
         selected_path = None
+        selected_index = None
         selection = self.tree.selection()
         if preserve_selection and selection:
             index = int(selection[0])
             if 0 <= index < len(self.results):
                 selected_path = self.results[index].path
+                selected_index = index
+        if preserve_selection and selected_path is None:
+            selected_path = self.preview_path
+            selected_index = next(
+                (i for i, item in enumerate(self.results) if item.path == selected_path), None,
+            )
         indices = [
             index for index, result in enumerate(self.results)
             if self._result_matches_filters(result)
         ]
         self.filtered_result_indices = indices
-        self.tree.delete(*self.tree.get_children())
+        unchanged_rows = tuple(self.tree.get_children()) == tuple(map(str, indices))
+        if not unchanged_rows:
+            self.tree.delete(*self.tree.get_children())
         for index in indices:
             result = self.results[index]
-            self.tree.insert(
-                "", "end", iid=str(index), text=Path(result.path).name,
+            row = dict(text=Path(result.path).name,
                 values=(
                     self._decision_label(result), result.score,
                     len(result.candidates), result.note or "—",
                 ),
                 tags=(self._decision_tag(result),),
             )
+            if unchanged_rows:
+                self.tree.item(str(index), **row)
+            else:
+                self.tree.insert("", "end", iid=str(index), **row)
+        fallback = indices[0] if indices else None
+        if selected_index is not None and indices:
+            fallback = next(
+                (i for i in indices if i > selected_index), indices[-1],
+            )
         chosen = next(
             (index for index in indices if self.results[index].path == selected_path),
-            indices[0] if indices else None,
+            fallback,
         )
         if chosen is not None:
             iid = str(chosen)
-            self.tree.selection_set(iid)
+            if self.tree.selection() != (iid,):
+                self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.see(iid)
         else:
@@ -2167,6 +3058,15 @@ class MeteorScreeningWindow(tk.Toplevel):
         return self.results[index] if 0 <= index < len(self.results) else None
 
     def _store_proxy_preview(self, path: str, image: np.ndarray) -> None:
+        display_cache = getattr(self, "display_preview_cache", None)
+        if display_cache is not None:
+            display_cache[path] = image
+            display_cache.move_to_end(path)
+            trim_array_cache(display_cache, self.preview_cache_budget)
+            # Preserve any analysis frame already loaded. Its pixel policy and
+            # coordinate dimensions belong to detection, not display rendering.
+            if path in self.preview_cache:
+                return
         previous = self.preview_cache.pop(path, None)
         if previous is not None:
             self.preview_cache_bytes -= int(previous.nbytes)
@@ -2221,9 +3121,11 @@ class MeteorScreeningWindow(tk.Toplevel):
             self.manual_mark_label.set("手动标记漏检流星")
             if result.candidates:
                 self.active_candidates.setdefault(result.path, 0)
-        image = self.preview_cache.get(result.path)
+        display_cache = getattr(self, "display_preview_cache", self.preview_cache)
+        image = display_cache.get(result.path)
         self._ensure_proxy_previews()
         if image is None:
+            self.canvas.delete("candidate-overlay")
             # Keep the last fully rendered frame until the newly selected one
             # is ready. Clearing the canvas here produced a black flash every
             # time keyboard navigation outran RAW/TIFF decoding. Canvas-to-image
@@ -2235,7 +3137,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                 f"正在后台读取预览：{Path(result.path).name}…{suffix}"
             )
             return
-        self.preview_cache.move_to_end(result.path)
+        display_cache.move_to_end(result.path)
         self._rebuild_preview_overlay()
 
     def _ensure_proxy_previews(self) -> None:
@@ -2251,7 +3153,7 @@ class MeteorScreeningWindow(tk.Toplevel):
         window = preview_window(paths, current, radius)
         missing = [
             path for path in window
-            if path not in self.preview_cache
+            if path not in getattr(self, "display_preview_cache", self.preview_cache)
         ]
         if not missing:
             return
@@ -2288,8 +3190,6 @@ class MeteorScreeningWindow(tk.Toplevel):
         )
 
     def _original_preview_changed(self) -> None:
-        self.preview_zoom = 1.0
-        self.preview_pan_x = self.preview_pan_y = 0.0
         if self.use_original_preview.get():
             self._ensure_original_preview()
         self._rebuild_preview_overlay()
@@ -2336,7 +3236,8 @@ class MeteorScreeningWindow(tk.Toplevel):
                 if token.cancelled:
                     break
                 try:
-                    image = read_screening_image(Path(path), None)
+                    reference = getattr(self, "display_preview_cache", {}).get(path)
+                    image = screening_decode_task(read_screening_display_image, Path(path), reference)
                 except Exception as exc:
                     self.work_queue.put((
                         "full_preview_error", generation, source_signature, path, str(exc),
@@ -2360,122 +3261,111 @@ class MeteorScreeningWindow(tk.Toplevel):
                 self.full_preview_cache.move_to_end(self.preview_path)
                 return original
             self._ensure_original_preview()
-        return self.preview_cache.get(self.preview_path)
+        return getattr(self, "display_preview_cache", self.preview_cache).get(self.preview_path)
 
     @staticmethod
     def _draw_candidate_marker(
-        image: np.ndarray, candidate: ScreeningCandidate, color: tuple[int, int, int], active: bool,
-        coordinate_scale: float = 1.0, selected: bool = False,
+        canvas, start: np.ndarray, end: np.ndarray, score: int, color: str,
+        active: bool, selected: bool = False, candidate_index: int | None = None,
+        label_side: float = 1.0, show_score: bool = True,
     ) -> None:
-        start = np.asarray(candidate.start, dtype=np.float32)
-        end = np.asarray(candidate.end, dtype=np.float32)
         direction = end - start
         length = float(np.linalg.norm(direction))
         if length < 2:
             return
         normal = np.asarray((-direction[1], direction[0]), np.float32) / length
-        offset = max(7.0, 7.0 * coordinate_scale)
-        thickness = max(1, round((2 if active else 1) * coordinate_scale))
-        if selected:
-            highlight = (70, 235, 255)
-            highlight_thickness = max(thickness + 3, round(5 * coordinate_scale))
-            for sign in (-1.0, 1.0):
-                delta = normal * offset * sign
-                a = tuple(np.round(start + delta).astype(int))
-                b = tuple(np.round(end + delta).astype(int))
-                cv2.line(
-                    image, a, b, highlight, highlight_thickness, cv2.LINE_AA,
-                )
+        unit = direction / length
+        # All decoration is in canvas pixels; image zoom only moves endpoints.
+        # Leave the core and the endpoints themselves completely unobscured.
+        guide_color = "#70cbd9" if selected else color
+        thickness = 1.5 if active or selected else 1
+        tick = min(10.0, length * 0.35)
+        tags = ("candidate-overlay", f"candidate:{candidate_index}")
         for sign in (-1.0, 1.0):
-            delta = normal * offset * sign
-            a = tuple(np.round(start + delta).astype(int))
-            b = tuple(np.round(end + delta).astype(int))
-            cv2.line(image, a, b, color, thickness, cv2.LINE_AA)
-        # Short end caps make the selected extent visible while leaving the
-        # meteor core and tail unobscured between the two guide lines.
-        for point in (start, end):
-            a = tuple(np.round(point - normal * offset).astype(int))
-            b = tuple(np.round(point + normal * offset).astype(int))
-            cv2.line(image, a, b, color, thickness, cv2.LINE_AA)
-        if selected:
-            badge = start - normal * max(18.0, 18.0 * coordinate_scale)
-            center = tuple(np.round(badge).astype(int))
-            radius = max(7, round(8 * coordinate_scale))
-            cv2.circle(image, center, radius, (20, 20, 20), -1, cv2.LINE_AA)
-            cv2.circle(image, center, radius, (70, 235, 255), max(2, round(2 * coordinate_scale)), cv2.LINE_AA)
-            p1 = tuple(np.round(badge + np.asarray((-radius * 0.45, 0.0))).astype(int))
-            p2 = tuple(np.round(badge + np.asarray((-radius * 0.10, radius * 0.38))).astype(int))
-            p3 = tuple(np.round(badge + np.asarray((radius * 0.50, -radius * 0.40))).astype(int))
-            cv2.line(image, p1, p2, (70, 235, 255), max(2, round(2 * coordinate_scale)), cv2.LINE_AA)
-            cv2.line(image, p2, p3, (70, 235, 255), max(2, round(2 * coordinate_scale)), cv2.LINE_AA)
-        midpoint = (start + end) * 0.5 + normal * max(14.0, 14.0 * coordinate_scale)
-        label = f"{candidate.score}%"
-        if candidate.label == "meteor":
-            label = "流星 " + label
-        elif candidate.label == "not_meteor":
-            label = "误选 " + label
-        elif candidate.score < 20:
-            label = "LOW " + label
-        else:
-            label = "CANDIDATE " + label
-        origin = tuple(np.round(midpoint).astype(int))
-        font_scale = max(0.52, 0.52 * coordinate_scale)
-        cv2.putText(
-            image, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0),
-            max(3, round(4 * coordinate_scale)), cv2.LINE_AA,
-        )
-        cv2.putText(
-            image, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, color,
-            max(1, round(coordinate_scale)), cv2.LINE_AA,
-        )
+            a, b = start + normal * 8 * sign, end + normal * 8 * sign
+            segments = [(a, b)] if active else [(a, a + unit * tick), (b - unit * tick, b)]
+            for p1, p2 in segments:
+                canvas.create_line(*p1, *p2, fill=guide_color, width=thickness,
+                                   tags=tags)
+        if active and show_score:
+            label_point = (start + end) * 0.5 + normal * 22 * label_side
+            canvas.create_text(*label_point, text=str(score), fill=guide_color,
+                               font=("TkDefaultFont", -11), tags=tags)
+
+    def _candidate_coordinate_size(self, result: ScreeningResult) -> tuple[int, int]:
+        width, height = result.analysis_width, result.analysis_height
+        if width > 0 and height > 0:
+            return width, height
+        analysis = self.preview_cache.get(result.path)
+        if analysis is not None:
+            return analysis.shape[1], analysis.shape[0]
+        return self.preview_render_rgb.shape[1], self.preview_render_rgb.shape[0]
+
+    def _candidate_canvas_points(self, candidate: ScreeningCandidate, result: ScreeningResult,
+                                 geometry) -> tuple[np.ndarray, np.ndarray]:
+        width, height = self._candidate_coordinate_size(result)
+        scale, left, top, _cw, _ch = geometry
+        shown_height, shown_width = self.preview_render_rgb.shape[:2]
+        factor = np.asarray((shown_width * scale / width, shown_height * scale / height))
+        origin = np.asarray((left, top))
+        return (np.asarray(candidate.start) * factor + origin,
+                np.asarray(candidate.end) * factor + origin)
+
+    def _render_candidate_overlay(self) -> None:
+        self.canvas.delete("candidate-overlay")
+        result = self._selected_result()
+        geometry = self._view_geometry()
+        if (result is None or result.path != self.preview_path or geometry is None
+                or self._source_preview() is not self.preview_render_rgb
+                or not self.show_candidate_marks.get() or self.candidate_marks_temporarily_hidden):
+            return
+        active_index = self.active_candidates.get(result.path, 0)
+        selected_indices = self.selected_candidates.get(result.path, set())
+        projected = [self._candidate_canvas_points(c, result, geometry) for c in result.candidates]
+        for index, candidate in enumerate(result.candidates):
+            active = index == active_index
+            color = ("#63b879" if candidate.label == "meteor" else
+                     "#b57670" if candidate.label == "not_meteor" else
+                     "#87919a" if candidate.score < 20 else "#b9a16c")
+            start, end = projected[index]
+            label_side = 1.0
+            show_score = True
+            length = float(np.linalg.norm(end - start))
+            if active and length >= 2 and len(projected) > 1:
+                delta = end - start
+                normal = np.asarray((-delta[1], delta[0])) / length
+                midpoint = (start + end) * 0.5
+                clearance = [min(self._point_segment_distance(midpoint + normal * 22 * side, a, b)
+                                 for j, (a, b) in enumerate(projected) if j != index)
+                             for side in (1.0, -1.0)]
+                if clearance[0] < 20 and clearance[1] > clearance[0]:
+                    label_side = -1.0
+                show_score = max(clearance) >= 20
+            self._draw_candidate_marker(self.canvas, start, end, candidate.score, color,
+                                        active, index in selected_indices, candidate_index=index,
+                                        label_side=label_side, show_score=show_score)
+        if self.manual_mark_start is not None:
+            anchor = ScreeningCandidate(self.manual_mark_start, self.manual_mark_start, 100)
+            point, _end = self._candidate_canvas_points(anchor, result, geometry)
+            self.canvas.create_oval(point[0] - 5, point[1] - 5, point[0] + 5, point[1] + 5,
+                                    outline="#70cbd9", width=1.5, tags="candidate-overlay")
 
     def _rebuild_preview_overlay(self) -> None:
         source = self._source_preview()
         result = self._selected_result()
         if source is None or result is None:
             return
-        image = source.copy()
-        analysis = self.preview_cache.get(result.path)
-        if analysis is None:
+        if result.path != self.preview_path:
+            self._show_selected()
             return
-        scale_x = source.shape[1] / max(1, analysis.shape[1])
-        scale_y = source.shape[0] / max(1, analysis.shape[0])
-        coordinate_scale = float((scale_x + scale_y) * 0.5)
-        marks_visible = self.show_candidate_marks.get() and not self.candidate_marks_temporarily_hidden
         active_index = self.active_candidates.get(result.path, 0)
         selected_indices = self.selected_candidates.get(result.path, set())
-        if marks_visible:
-            for index, candidate in enumerate(result.candidates):
-                if candidate.label == "meteor":
-                    color = (55, 230, 95)
-                elif candidate.label == "not_meteor":
-                    color = (235, 90, 80)
-                elif candidate.score < 20:
-                    color = (145, 155, 165)
-                else:
-                    color = (255, 190, 45)
-                display_candidate = ScreeningCandidate(
-                    (round(candidate.start[0] * scale_x), round(candidate.start[1] * scale_y)),
-                    (round(candidate.end[0] * scale_x), round(candidate.end[1] * scale_y)),
-                    candidate.score, legacy_score=candidate.legacy_score,
-                    label=candidate.label, manual=candidate.manual,
-                )
-                self._draw_candidate_marker(
-                    image, display_candidate, color,
-                    index == active_index, coordinate_scale,
-                    selected=index in selected_indices,
-                )
-            if self.manual_mark_start is not None:
-                display_start = (
-                    round(self.manual_mark_start[0] * scale_x),
-                    round(self.manual_mark_start[1] * scale_y),
-                )
-                cv2.circle(
-                    image, display_start, max(8, round(8 * coordinate_scale)),
-                    (70, 210, 255), max(2, round(2 * coordinate_scale)), cv2.LINE_AA,
-                )
-        self.preview_render_rgb = image
-        self._render_canvas()
+        if self.preview_render_rgb is source and getattr(self, "preview_render_path", None) == result.path:
+            self._render_candidate_overlay()
+        else:
+            self.preview_render_rgb = source
+            self.preview_render_path = result.path
+            self._render_canvas()
         if result.candidates and 0 <= active_index < len(result.candidates):
             candidate = result.candidates[active_index]
             if candidate.label == "meteor":
@@ -2484,6 +3374,8 @@ class MeteorScreeningWindow(tk.Toplevel):
                 state = "已确认是误选"
             elif candidate.score < 20:
                 state = "低置信候选，并非已确认流星"
+            elif candidate.model_label == "PLANE/SATELLITE":
+                state = "模型倾向飞机／卫星，待复核"
             else:
                 state = "未确认候选，并非已确认流星"
             selected_note = (
@@ -2491,7 +3383,7 @@ class MeteorScreeningWindow(tk.Toplevel):
             )
             self.candidate_status.set(
                 f"第 {active_index + 1}/{len(result.candidates)} 条 · "
-                f"AI {candidate.score}% · {state}{selected_note}"
+                f"候选分数 {candidate.score} · {state}{selected_note}"
             )
         else:
             self.candidate_status.set("没有自动候选；可用“手动标记漏检流星”补充。")
@@ -2503,7 +3395,7 @@ class MeteorScreeningWindow(tk.Toplevel):
             quality = "快速预览"
         self.status.set(
             f"{Path(result.path).name} · {self._decision_label(result)} · "
-            f"{quality} · AI流星可能性 {result.score}%"
+            f"{quality} · 候选分数 {result.score}"
         )
 
     def _view_geometry(self) -> tuple[float, float, float, int, int] | None:
@@ -2541,6 +3433,7 @@ class MeteorScreeningWindow(tk.Toplevel):
         self.preview_photo = ImageTk.PhotoImage(Image.fromarray(shown))
         self.canvas.delete("all")
         self.canvas.create_image(left + x0 * scale, top + y0 * scale, image=self.preview_photo, anchor="nw")
+        self._render_candidate_overlay()
 
     def _canvas_configured(self, _event=None) -> None:
         if self.preview_resize_after is not None:
@@ -2598,16 +3491,18 @@ class MeteorScreeningWindow(tk.Toplevel):
     def _canvas_to_image(self, x: float, y: float) -> tuple[int, int] | None:
         geometry = self._view_geometry()
         source = self._source_preview()
-        analysis = self.preview_cache.get(self.preview_path or "")
-        if geometry is None or source is None or analysis is None:
+        result = self._selected_result()
+        if (geometry is None or source is None or result is None or result.path != self.preview_path
+                or source is not self.preview_render_rgb):
             return None
+        width, height = self._candidate_coordinate_size(result)
         scale, left, top, _cw, _ch = geometry
         ix = int(round((x - left) / scale))
         iy = int(round((y - top) / scale))
         if 0 <= ix < source.shape[1] and 0 <= iy < source.shape[0]:
             return (
-                int(np.clip(round(ix * analysis.shape[1] / source.shape[1]), 0, analysis.shape[1] - 1)),
-                int(np.clip(round(iy * analysis.shape[0] / source.shape[0]), 0, analysis.shape[0] - 1)),
+                int(np.clip(round(ix * width / source.shape[1]), 0, width - 1)),
+                int(np.clip(round(iy * height / source.shape[0]), 0, height - 1)),
             )
         return None
 
@@ -2645,11 +3540,13 @@ class MeteorScreeningWindow(tk.Toplevel):
         self.preview_dragged = False
         if dragged:
             return
-        point = self._canvas_to_image(event.x, event.y)
         result = self._selected_result()
-        if point is None or result is None:
+        if result is None or result.path != self.preview_path:
             return
         if self.manual_mark_mode:
+            point = self._canvas_to_image(event.x, event.y)
+            if point is None:
+                return
             if self.manual_mark_start is None:
                 self.manual_mark_start = point
                 self.manual_mark_label.set("点击流星终点（Esc取消）")
@@ -2678,22 +3575,37 @@ class MeteorScreeningWindow(tk.Toplevel):
             return
         if not result.candidates:
             return
-        image_point = np.asarray(point, np.float32)
+        geometry = self._view_geometry()
+        if geometry is None or self._source_preview() is not self.preview_render_rgb:
+            return
+        image_point = np.asarray((event.x, event.y), np.float32)
         distances = [
             self._point_segment_distance(
-                image_point, np.asarray(candidate.start, np.float32), np.asarray(candidate.end, np.float32)
+                image_point, *self._candidate_canvas_points(candidate, result, geometry)
             ) for candidate in result.candidates
         ]
-        index = int(np.argmin(distances))
-        geometry = self._view_geometry()
-        source = self._source_preview()
-        analysis = self.preview_cache.get(result.path)
-        if geometry and source is not None and analysis is not None:
-            analysis_to_display = geometry[0] * source.shape[1] / max(1, analysis.shape[1])
-            tolerance = 18.0 / max(analysis_to_display, 1e-6)
-        else:
-            tolerance = 18.0
-        if distances[index] <= tolerance:
+        nearest = int(np.argmin(distances))
+        # A click on a real core belongs to that track, even if another
+        # candidate's text/guide overlaps it.
+        index = nearest if distances[nearest] <= 6.0 else None
+        items = () if index is not None else self.canvas.find_overlapping(
+            event.x - 1, event.y - 1, event.x + 1, event.y + 1)
+        for item in reversed(items):
+            for tag in self.canvas.gettags(item):
+                if tag.startswith("candidate:"):
+                    value = tag.partition(":")[2]
+                    if value.isdigit() and 0 <= int(value) < len(result.candidates):
+                        index = int(value)
+                        break
+            if index is not None:
+                break
+        if index is None:
+            if self._canvas_to_image(event.x, event.y) is None or geometry is None:
+                return
+            index = nearest
+            if distances[index] > 18.0:
+                return
+        if index is not None:
             self.active_candidates[result.path] = index
             selected = self.selected_candidates.setdefault(result.path, set())
             if self.candidate_multi_select_mode.get():
@@ -2762,8 +3674,6 @@ class MeteorScreeningWindow(tk.Toplevel):
     @staticmethod
     def _recalculate_candidate_score(result: ScreeningResult) -> None:
         score = max((candidate.score for candidate in result.candidates), default=0)
-        if result.temporal_hits >= 2:
-            score = max(0, score - 25)
         result.score = int(np.clip(score, 0, 100))
 
     def _remove_candidate_indices(
@@ -2852,7 +3762,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                 )
         self._sync_photo_decision_from_candidates(result)
         self._refresh_tree()
-        self._rebuild_preview_overlay()
+        self._show_selected()
         self._schedule_autosave()
         action = {
             "meteor": "标记为流星",
@@ -2919,6 +3829,10 @@ class MeteorScreeningWindow(tk.Toplevel):
                     "candidate_index": int(candidate_index),
                     "start": list(candidate.start),
                     "end": list(candidate.end),
+                    "classification_start": (list(candidate.classification_start)
+                                             if candidate.classification_start is not None else None),
+                    "classification_end": (list(candidate.classification_end)
+                                           if candidate.classification_end is not None else None),
                     "score": int(candidate.score),
                     "legacy_score": float(candidate.legacy_score),
                     "manual": bool(candidate.manual),
@@ -3018,9 +3932,15 @@ class MeteorScreeningWindow(tk.Toplevel):
                     "source_path": result.path,
                     "neighbor_paths": neighbor_paths,
                     "candidate_index": candidate_index,
-                    "start": list(candidate.start), "end": list(candidate.end),
+                    "start": list(candidate.classification_start or candidate.start),
+                    "end": list(candidate.classification_end or candidate.end),
+                    "classification_start": (list(candidate.classification_start)
+                                             if candidate.classification_start is not None else None),
+                    "classification_end": (list(candidate.classification_end)
+                                           if candidate.classification_end is not None else None),
                     "label": 1 if candidate.label == "meteor" else 0,
-                    "legacy": float(candidate.legacy_score) / 100.0,
+                    "legacy": (float(candidate.features[0]) if candidate.features
+                               else float(candidate.legacy_score) / 100.0),
                     "features": candidate.features,
                     "manual": bool(candidate.manual),
                     "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -3174,6 +4094,14 @@ class MeteorScreeningWindow(tk.Toplevel):
                     if source_signature != str(Path(self.source_dir.get().strip()).expanduser()):
                         self.status.set("分析期间照片文件夹已变化，旧结果已丢弃")
                         continue
+                    self.decisions, self.decision_sources = merge_screening_user_reviews(
+                        results, getattr(self, "results", []), getattr(self, "decisions", {}),
+                        getattr(self, "decision_sources", {}), Path(source_signature),
+                        [path for path, _message in decode_errors],
+                    )
+                    getattr(self, "active_candidates", {}).clear()
+                    getattr(self, "selected_candidates", {}).clear()
+                    self.results_algorithm_version = SCREENING_ALGORITHM_VERSION
                     self.results = results
                     self.files = [Path(result.path) for result in results]
                     self.preview_cache = preview_cache
@@ -3231,7 +4159,7 @@ class MeteorScreeningWindow(tk.Toplevel):
                     # Persist the completed UI state before removing the more
                     # granular worker checkpoint. If autosave itself fails, the
                     # completed checkpoint remains recoverable on next launch.
-                    if self._save_autosave():
+                    if self._save_autosave() and not refine_errors:
                         try:
                             screening_analysis_checkpoint_file_path().unlink(missing_ok=True)
                         except OSError as exc:
@@ -3272,8 +4200,6 @@ class MeteorScreeningWindow(tk.Toplevel):
                     self.full_preview_loading.discard(path)
                     self._store_full_preview(path, image)
                     if path == self.preview_path and self.use_original_preview.get():
-                        self.preview_zoom = 1.0
-                        self.preview_pan_x = self.preview_pan_y = 0.0
                         self._rebuild_preview_overlay()
                         self.status.set(
                             f"原图精细预览：{Path(path).name} · "
@@ -3299,7 +4225,10 @@ class MeteorScreeningWindow(tk.Toplevel):
                     if generation != self.analysis_generation:
                         continue
                     self.analysis_running = False
-                    self.analyze_button.configure(state="normal", text="开始分析")
+                    self.analyze_button.configure(state="normal", text=(
+                        "重新分析（算法已更新）" if getattr(self, "results_algorithm_version", SCREENING_ALGORITHM_VERSION)
+                        != SCREENING_ALGORITHM_VERSION else "开始分析"
+                    ))
                     self.status.set("分析失败：" + message)
                     show_copyable_error(
                         "流星批量筛选", message, parent=self, details=details

@@ -54,6 +54,10 @@ def estimate(image, settings, token):
     h, w = image.shape[:2]
     scale = min(1., 900/max(h, w))
     small = cv2.resize(image, (max(1, round(w*scale)), max(1, round(h*scale))), interpolation=cv2.INTER_AREA)
+    from pretrained_detection import sky_mask
+    semantic_sky = sky_mask(np.right_shift(small, 8).astype(np.uint8))
+    if semantic_sky is not None and not np.any(semantic_sky):
+        raise ValueError('天空分割未找到可用天空，无法估计背景')
     linear = decode_srgb(small.astype(np.float32)/65535)
     sh, sw = linear.shape[:2]
     samples, weights = [], []
@@ -64,8 +68,12 @@ def estimate(image, settings, token):
             # Reject any cell touching a protected region, not only its center.
             if any(xx[-1]/max(1, sw-1) >= a and xx[0]/max(1, sw-1) <= c and yy[-1]/max(1, sh-1) >= b and yy[0]/max(1, sh-1) <= d for a,b,c,d in settings['protected']):
                 continue
+            if semantic_sky is not None and np.mean(semantic_sky[yy[0]:yy[-1]+1, xx[0]:xx[-1]+1] > 0) < .8:
+                continue
             patch = linear[yy[0]:yy[-1]+1, xx[0]:xx[-1]+1].reshape(-1, 3)
             valid = (patch.min(axis=1) > .0003) & (patch.max(axis=1) < .8)
+            if semantic_sky is not None:
+                valid &= (semantic_sky[yy[0]:yy[-1]+1, xx[0]:xx[-1]+1].reshape(-1) > 0)
             if valid.mean() < .8:
                 continue
             samples.append(np.percentile(patch[valid], 30, axis=0))

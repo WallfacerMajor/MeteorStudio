@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -8,6 +8,23 @@ from meteor_composer import detect_trails
 
 
 class DynamicDetectionTests(unittest.TestCase):
+    def test_zero_signal_lsd_edges_do_not_divide_by_zero(self):
+        source = np.zeros((100, 160, 3), np.uint8)
+        detector = MagicMock()
+        detector.detect.return_value = (np.array([[[30, 40, 110, 50]]], np.float32), None, None, None)
+        with patch('meteor_composer.cv2.createLineSegmentDetector', return_value=detector):
+            self.assertEqual(detect_trails(source, source, ranked=True, valid_region=np.ones((100, 160), np.uint8)), ([], 0))
+
+    def test_lsd_edge_beside_faint_core_keeps_cross_track_support(self):
+        base = np.random.default_rng(8083).integers(10, 30, (100, 160, 3), dtype=np.uint8)
+        source = base.copy()
+        cv2.line(source, (30, 42), (110, 42), (100, 100, 100), 1)
+        detector = MagicMock()
+        detector.detect.return_value = (np.array([[[30, 40, 110, 40]]], np.float32), None, None, None)
+        with patch('meteor_composer.cv2.createLineSegmentDetector', return_value=detector):
+            trails, _ = detect_trails(source, base, ranked=True, valid_region=np.ones((100, 160), np.uint8))
+        self.assertTrue(trails)
+
     def test_default_uses_material_geometry_not_composite_base(self):
         source = np.zeros((360, 560, 3), np.uint8)
         base = source.copy()

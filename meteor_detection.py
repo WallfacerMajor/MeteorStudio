@@ -142,13 +142,24 @@ def calibrate_secondary_candidate_scores(
         return candidates
 
     calibrated = []
+    anchor_midpoint = np.mean(np.asarray((anchor[1], anchor[2]), dtype=np.float32), axis=0)
+    # The model often saturates at 94-99 for several unrelated structures.
+    # A long, strong source trail with similarly high model confidence should
+    # remain among the first four batch suggestions despite those small
+    # probability differences.
+    anchor_score = min(100, max(int(item[0]) for item in candidates) + 1) if int(anchor[0]) >= 80 else int(anchor[0])
     for item in candidates:
         score, start, end, legacy = item
         item_length = length(item)
+        midpoint = np.mean(np.asarray((start, end), dtype=np.float32), axis=0)
+        near_anchor = float(np.linalg.norm(midpoint - anchor_midpoint)) <= anchor_length * 0.8
+        if item is anchor:
+            score = anchor_score
         if (
             item is not anchor
             and float(legacy) < 55.0
             and item_length < anchor_length * 0.38
+            and near_anchor
         ):
             score = min(int(score), 49)
         calibrated.append((int(score), start, end, float(legacy)))

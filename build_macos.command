@@ -24,6 +24,8 @@ args=(
   --name MeteorStudio
   --icon build/app-icons/nightscape.icns
   --collect-data setuptools._vendor.jaraco.text
+  --collect-all ncnn
+  --collect-all onnxruntime
   --osx-bundle-identifier com.wallfacemajor.meteorstudio
   --hidden-import background_tasks
   --hidden-import meteor_detection
@@ -38,6 +40,8 @@ args=(
   --hidden-import project_import_smoke
   --hidden-import control_points_workspace
   --hidden-import control_points_smoke
+  --hidden-import pretrained_detection
+  --hidden-import metdetpy_inference
   --exclude-module torch
   --exclude-module torchvision
   --exclude-module transformers
@@ -45,12 +49,15 @@ args=(
   --exclude-module llvmlite
   --exclude-module numba
   --exclude-module onnx
-  --exclude-module onnxruntime
   --exclude-module matplotlib
   --exclude-module timm
   --exclude-module tokenizers
   --add-data "meteor_ranker.json:."
   --add-data "candidate_dataset.npz:."
+  --add-data "model_assets:model_assets"
+  --add-data "third_party_licenses:third_party_licenses"
+  --add-data "docs/PRETRAINED_MODELS.md:docs"
+  --add-data "metdetpy_inference.py:third_party_source"
   --add-data "experiments/star_reduction_compare/dist/StarReductionCompare:star_reduction"
 )
 

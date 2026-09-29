@@ -22,6 +22,19 @@ def usable_mark(stroke):
     return not stroke.erase and stroke.opacity > 0 and bool(stroke.points)
 
 
+def meteor_object_count(strokes, active_keys):
+    """Count visible logical meteors, not the brush paths inside each one."""
+    seen = set()
+    for key, marks in strokes.items():
+        if key not in active_keys:
+            continue
+        for index, mark in enumerate(marks):
+            if usable_mark(mark):
+                identity = (key, "group", mark.group_id) if mark.group_id else (key, "stroke", index)
+                seen.add(identity)
+    return len(seen)
+
+
 class CompositeWorkflow(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=(0, 6))
@@ -47,8 +60,7 @@ class CompositeWorkflow(ttk.Frame):
     def refresh(self):
         app = self.app
         ready = bool(app.files and app.pairs and app.pairing_signature == app._base_selection_signature())
-        count = sum(usable_mark(mark) for key, marks in app.strokes.items()
-                    if key in app.pairs for mark in marks)
+        count = meteor_object_count(app.strokes, app.pairs)
         busy = bool(app.export_running)
         detection = any(button.instate(['disabled']) and not getattr(button, '_workflow_disabled', False)
                         for button in (app.auto_detect_button, app.detect_current_button))

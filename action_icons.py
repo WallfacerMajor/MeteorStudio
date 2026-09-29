@@ -9,11 +9,12 @@ TOOLS = {
     '视频动态': 'film', 'Siril + PTGui 控制点': 'nodes', '白平衡与改机校准': 'temperature',
     '光污染渐变校正': 'horizon', '星轨叠加': 'trails', '已对齐降噪': 'stack', '批量画质体检': 'chart', '缩星': 'star_reduce',
 }
-TOGGLES = ('画笔', '橡皮擦', '查看原图', '原图精细预览', '候选标记', '取样', '最终效果', '来源标注', '保留音频', '拖框保护')
+TOGGLES = ('画笔', '橡皮擦', '手型平移', '查看原图', '原图精细预览', '候选标记', '取样', '最终效果', '来源标注', '保留音频', '拖框保护')
 
 
 def action_key(text):
     plain = str(text).strip(' …')
+    if plain == '手型平移':return 'hand'
     if plain in TOOLS:
         return TOOLS[plain]
     if plain == '设置':return 'gear'
@@ -102,6 +103,10 @@ def icon_image(key, size=22, color='#eeeeee'):
     elif key=='home':line([(3,11),(12,3),(21,11),(19,11),(19,21),(14,21),(14,14),(10,14),(10,21),(5,21),(5,11)])
     elif key=='back':line([(12,5),(5,12),(12,19)]);line([(5,12),(21,12)])
     elif key=='play':line([(6,3),(21,12),(6,21),(6,3)])
+    elif key=='hand':
+        line([(6,21),(4,16),(4,13),(6,12),(9,15),(9,5),(10,3),(12,3),(13,5),(13,10)])
+        line([(13,10),(14,4),(16,4),(17,6),(17,11)])
+        line([(17,11),(18,7),(20,8),(21,10),(21,15),(18,21),(6,21)])
     elif key=='original':box((3,3,21,21),1);line([(5,18),(10,12),(14,16),(18,9),(21,13)]);oval((6,6,9,9))
     elif key=='batch':
         box((7,7,21,21),1);line([(17,3),(3,3),(3,17)]);line([(10,14),(13,17),(18,11)])
@@ -191,6 +196,8 @@ def is_icon_action(widget):
 
 def hint_text(widget):
     text = action_text(widget)
+    if text == '手型平移':
+        return '手型平移 · 拖动画布；空格或中键可临时平移'
     if text == '恢复自动值':
         return '恢复自动值 · 恢复自动优化参数'
     if text == '恢复原始融合':

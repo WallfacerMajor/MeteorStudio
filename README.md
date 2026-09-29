@@ -143,6 +143,19 @@ Release 中的三个安装包由 GitHub Actions 在对应操作系统上从当�
 - 五折留图验证中，旧公式的 AUC/平均精确率为 0.664/0.290，新模型为 0.913/0.761；逐图取最高分候选的正确率从 27/64（42.2%）提高到 55/64（85.9%）。
 - AI 负责候选判断和排序，传统图像算法仍负责候选生成和蒙版形状。因此候选阶段完全漏掉的流星仍需手工补充或后续扩展高召回检测器。
 
+## 预训练模型与第三方许可
+
+流星筛选与合成中的候选检测共用 SkySeg 天空分割和 MetDetPy / MetDetPhoto 流星模型。权重随程序提供，CPU 离线运行，无需另行启动服务或上传照片。模型仅提出候选；飞机／卫星分类保留为较低分的待复核轨迹，不能直接替代用户判断，也不能把未标注候选自动作为训练负样本。模型缺失、损坏或运行时不可用时，程序在运行日志中说明原因并回退原算法。
+
+| 组件 | 来源与许可核验 | 当前状态 |
+| --- | --- | --- |
+| SkySeg 小型天空模型 | [上游项目](https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing)标注 MIT；其 U²-Net 架构上游为 Apache-2.0 | 已接入，保留作者声明及许可证 |
+| MetDetPy / MetDetPhoto 代码 | [上游项目](https://github.com/LilacMeteorObservatory/MetDetPy)标注 MPL-2.0 | 适配文件 `metdetpy_inference.py` 保持 MPL-2.0；构建脚本附带该文件源码 |
+| `yolov5s_v2.onnx` 权重 | MetDetPy 公开提供；未找到明确说明该文件与 YOLOv5 上游许可关系的独立授权声明 | 已接入并纳入构建资源；完整权重授权链仍未核实 |
+| 推理运行时 | ncnn：BSD-3-Clause；ONNX Runtime：MIT | 保留许可证及运行时自带声明 |
+
+模型版本、文件校验、试验口径和待确认事项见 [预训练模型说明](docs/PRETRAINED_MODELS.md)。许可证原文保存在 [third_party_licenses](third_party_licenses/)。这些第三方声明不改变本项目其余文件的许可，也不表示所有权重的授权已全部确认。
+
 ## 导出时自动学习
 
 - 点击“导出合成结果”后会出现三项选择：“是”代表导出后自动学习，“否”代表仅导出，“取消”停止操作。

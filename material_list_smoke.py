@@ -1,4 +1,4 @@
-"""Exercise list filters and source-state menus using real Tk events."""
+"""Exercise list filters and per-photo source actions using real Tk events."""
 import tempfile
 import time
 from pathlib import Path
@@ -56,8 +56,8 @@ def run_smoke(app):
         browser=app.material_list;browser.refresh()
         assert app.blend_preview_label.get()=='显示融合'
         assert app.source_preview_label.get()=='显示来源'
-        assert app.tree.item('0','values')==('对齐图','2 · 混合')
-        assert app.tree.item('2','values')==('原始图','—')
+        assert app.tree.item('0','values')==('对齐图','⇄','2 · 混合')
+        assert app.tree.item('2','values')==('原始图','','—')
         combos=[w for w in widgets(browser.tree.master) if isinstance(w,ttk.Combobox)]
         source_combo=next(w for w in combos if str(w.cget('textvariable'))==str(browser.source_filter))
         state_combo=next(w for w in combos if str(w.cget('textvariable'))==str(browser.status_filter))
@@ -79,20 +79,15 @@ def run_smoke(app):
         assert app._project_data()==before, 'Filtering changed project/export state'
         choose(app,source_combo,'对齐图',pump)
         app._select_tree_item('0',load=False)
-        box=app.tree.bbox('0','source')
+        box=app.tree.bbox('0','switch')
         x,y=box[0]+box[2]//2,box[1]+box[3]//2
         app.tree.event_generate('<ButtonPress-1>',x=x,y=y)
         app.tree.event_generate('<ButtonRelease-1>',x=x,y=y)
-        pump(app,.2)
-        popup=str(app.tk.call('ttk::combobox::PopdownWindow',str(browser.source_editor)))+'.f.l'
-        bounds=app.tk.call(popup,'bbox',1)
-        y=int(bounds[1])+int(bounds[3])//2
-        for event in ('<Motion>','<ButtonPress-1>','<ButtonRelease-1>'):
-            app.tk.call('event','generate',popup,event,'-x',10,'-y',y)
+        wait(lambda: app.pending_batch_source is None and keys[0] in app.use_original_sources)
         pump(app,1.65)
         assert keys[0] in app.use_original_sources
         assert app.tree.item('0','values')[0]=='原始图'
-        assert [s.source_mode for s in app.strokes[keys[0]]]==['aligned','original']
+        assert [s.source_mode for s in app.strokes[keys[0]]]==['original','original']
         assert app.tree.get_children()==('1',), 'Source filter did not follow changed state'
         choose(app,source_combo,'原始图',pump)
         app.canvas.focus_force()
@@ -108,4 +103,4 @@ def run_smoke(app):
         assert app.tree.get_children()==('0','1','2')
     return dict.fromkeys(('view_names','source_column','mixed_meteor_sources','source_and_state_filters',
         'empty_filter','filter_preserves_viewport_and_starts_no_pixel_workers','filter_does_not_change_export',
-        'click_row_source_selector','view_switch_preserves_per_meteor_sources','filtered_keyboard_navigation','rescan_detached_rows'),'passed')
+        'click_row_source_action','view_switch_updates_all_meteor_sources','filtered_keyboard_navigation','rescan_detached_rows'),'passed')

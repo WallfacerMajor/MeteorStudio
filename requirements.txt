@@ -7,3 +7,5 @@ tifffile>=2024.8
 astropy>=6.0
 scikit-learn>=1.7,<2.0
 scipy>=1.13
+onnxruntime>=1.22,<2
+ncnn==1.0.20260526

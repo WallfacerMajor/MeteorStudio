@@ -42,7 +42,6 @@ def exercise_light_pollution(root, window):
         pump(root, .2)
         assert len(window.protected) == 1
         click(root, window.protect_button)
-        click(root, window.analyze_button)
         wait_for(lambda: window.model is not None and not window.busy)
         assert window.model['amplitude'][0] > .05
         view = (window.zoom, window.center, window.canvas.bbox(window.image_item), window.canvas.winfo_width(), window.canvas.winfo_height())
@@ -98,6 +97,6 @@ def exercise_light_pollution(root, window):
         assert window.edit_inspector.winfo_rootx() >= window.canvas.winfo_rootx()+window.canvas.winfo_width()
         capture(window, 'light-pollution-small.png')
         click(root, window.clear_button)
-        pump(root, 1.45)
-        assert not window.protected and window.model is None and str(window.export_button['state']) == 'disabled'
+        wait_for(lambda: window.model is not None and not window.model_pending)
+        assert not window.protected and str(window.export_button['state']) == 'normal'
     return {'lp_gradient_preview':'passed', 'lp_protected_pixels':'passed', 'lp_16bit_export':'passed', 'lp_cancel_stale_jobs':'passed', 'lp_right_small_window':'passed'}

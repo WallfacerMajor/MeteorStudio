@@ -21,6 +21,7 @@ from meteor_screening import (
     temporal_reference,
     screening_memory_budgets,
     screening_worker_counts,
+    screening_model_signature,
     save_screening_diagnostic_event,
     confirmed_track_item,
     load_screening_checkpoint,
@@ -36,6 +37,15 @@ from background_tasks import CancellationToken
 
 
 class TemporalReferenceTests(unittest.TestCase):
+    def setUp(self):
+        # Some real-Tk tests destroy the window after their narrower path patch
+        # ends. Keep a temporary profile active for the entire test lifetime.
+        profile = tempfile.TemporaryDirectory(prefix="meteor-screening-test-")
+        self.addCleanup(profile.cleanup)
+        location = patch("meteor_composer.autosave_file_path", return_value=Path(profile.name) / "autosave.json")
+        location.start()
+        self.addCleanup(location.stop)
+
     def test_confirmed_track_export_keeps_only_user_confirmed_meteors(self):
         item = confirmed_track_item(Path("D:/shoot/frame.arw"), "frame.arw", {
             "analysis_width": 101, "analysis_height": 51,
@@ -141,6 +151,7 @@ class TemporalReferenceTests(unittest.TestCase):
         window._sync_photo_decision_from_candidates = MagicMock()
         window._refresh_tree = MagicMock()
         window._rebuild_preview_overlay = MagicMock()
+        window._show_selected = MagicMock()
         window._schedule_autosave = MagicMock()
         window.status = SimpleNamespace(set=MagicMock())
         window._score_cutoff = MagicMock(return_value=50)
@@ -246,7 +257,9 @@ class TemporalReferenceTests(unittest.TestCase):
             ):
                 MeteorScreeningWindow.analyze(window)
         self.assertTrue(window.analysis_running)
-        self.assertEqual(window.files, [])
+        self.assertEqual(window.files, [Path("old.jpg")])
+        self.assertEqual(window.decisions, {"old": "accept"})
+        self.assertEqual(window.decision_sources, {"old": "manual"})
         scheduler.submit.assert_called_once()
         self.assertEqual(scheduler.submit.call_args.args[0], "analysis")
 
@@ -293,7 +306,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 # The fourth first-pass frame is the sole candidate. Its
                 # precise review must load itself and all ±3 temporal frames.
                 if int(round(float(np.mean(current)))) == 15:
-                    return [((12, 36), (82, 34), 80)], 0
+                    return [((12, 36), (82, 34), 80)], 1
                 return [], 0
 
             with (
@@ -482,6 +495,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 "source_dir": os.path.normcase(os.path.abspath(source)),
                 "analysis_mode": "标准两阶段",
                 "stage": "first_pass",
+                "model_signature": screening_model_signature(None),
             })
             window = SimpleNamespace(
                 analysis_running=False,
@@ -493,7 +507,7 @@ class TemporalReferenceTests(unittest.TestCase):
             with patch(
                 "meteor_screening.screening_analysis_checkpoint_file_path",
                 return_value=checkpoint_path,
-            ):
+            ), patch("meteor_composer.load_meteor_ranker", return_value=None):
                 MeteorScreeningWindow._resume_analysis_checkpoint(window)
         window.analyze.assert_called_once_with()
         window.status.set.assert_called_once_with("检测到未完成的分析断点，正在自动继续…")
@@ -502,7 +516,7 @@ class TemporalReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)
             for index in range(8):
-                (source / f"frame_{index}.jpg").touch()
+                (source / f"frame_{index}.arw").touch()
             checkpoint_path = source / "checkpoint.json"
 
             def preview(path: Path, _max_dimension: int = 1400, **_kwargs):
@@ -510,7 +524,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 return np.full((72, 108, 3), 12 + index, dtype=np.uint8)
 
             def candidate(_current, _reference, **_kwargs):
-                return [((12, 36), (82, 34), 80)], 0
+                return [((12, 36), (82, 34), 80)], 1
 
             first_token = CancellationToken("analysis", 1)
 
@@ -523,7 +537,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
                 patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
                 patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_screening.screening_preview", side_effect=preview),
+                patch("meteor_screening.screening_preview", side_effect=lambda path: preview(path) + 1),
                 patch("meteor_composer.load_meteor_ranker", return_value=None),
                 patch("meteor_composer.detect_trails", side_effect=candidate),
                 patch("meteor_screening.write_screening_checkpoint", side_effect=stop_after_refine_group),
@@ -541,13 +555,13 @@ class TemporalReferenceTests(unittest.TestCase):
             def resumed_candidate(_current, _reference, **_kwargs):
                 nonlocal resumed_calls
                 resumed_calls += 1
-                return [((12, 36), (82, 34), 80)], 0
+                return [((12, 36), (82, 34), 80)], 1
 
             with (
                 patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
                 patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
                 patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_screening.screening_preview", side_effect=preview),
+                patch("meteor_screening.screening_preview", side_effect=lambda path: preview(path) + 1),
                 patch("meteor_composer.load_meteor_ranker", return_value=None),
                 patch("meteor_composer.detect_trails", side_effect=resumed_candidate),
             ):
@@ -648,7 +662,7 @@ class TemporalReferenceTests(unittest.TestCase):
         ):
             MeteorScreeningWindow._show_selected(window)
         window._ensure_proxy_previews.assert_called_once_with()
-        window.canvas.delete.assert_not_called()
+        window.canvas.delete.assert_called_once_with("candidate-overlay")
         self.assertIs(window.preview_render_rgb, retained)
         self.assertIs(window.preview_photo, retained_photo)
         self.assertIn("暂时保留上一张画面", window.status.set.call_args.args[0])
@@ -674,7 +688,7 @@ class TemporalReferenceTests(unittest.TestCase):
             _visible_preview_paths=lambda: [str(path) for path in paths],
         )
         with patch(
-            "meteor_screening.read_screening_image",
+            "meteor_screening.read_screening_display_image",
             return_value=np.zeros((8, 12, 3), np.uint8),
         ):
             MeteorScreeningWindow._ensure_original_preview(window)
@@ -856,6 +870,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 ]
                 window.files = [Path(first), Path(second)]
                 window.preview_cache[first] = np.full((80, 120, 3), 32, np.uint8)
+                window.display_preview_cache[first] = window.preview_cache[first]
                 window.preview_cache_bytes = window.preview_cache[first].nbytes
                 window.background_tasks.submit = MagicMock()
                 window._apply_filters(False)
@@ -942,6 +957,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 window.results = [result]
                 window.files = [Path(path)]
                 window.preview_cache[path] = np.full((150, 300, 3), 30, np.uint8)
+                window.display_preview_cache[path] = window.preview_cache[path]
                 window.preview_cache_bytes = window.preview_cache[path].nbytes
                 window.background_tasks.submit = MagicMock()
                 window._apply_filters(False)
@@ -1055,6 +1071,82 @@ class TemporalReferenceTests(unittest.TestCase):
         self.assertGreater(float(np.mean(mask > 0)), 0.70)
         self.assertLess(float(np.mean(mask[325:] > 0)), 0.05)
 
+    def test_bright_daylight_landscape_has_no_star_bearing_detection_region(self):
+        reference = np.full((360, 560, 3), (85, 140, 200), np.uint8)
+        reference[190:] = (95, 100, 40)
+        current = reference.copy()
+        cv2.line(current, (40, 260), (500, 250), (245, 245, 245), 3)
+        mask = estimate_star_sky_mask(current, reference)
+        self.assertFalse(np.any(mask))
+        self.assertEqual(detect_trails(current, reference, ranked=True, valid_region=mask), ([], 0))
+
+    def test_bright_blue_night_sky_with_stars_is_not_daylight(self):
+        reference = np.full((360, 560, 3), (60, 90, 140), np.uint8)
+        rng = np.random.default_rng(33)
+        for _ in range(300):
+            cv2.circle(reference, (int(rng.integers(5, 555)), int(rng.integers(5, 285))), 1, (240, 240, 255), -1)
+        reference[305:] = (8, 8, 8)
+        mask = estimate_star_sky_mask(reference, reference)
+        self.assertGreater(np.mean(mask > 0), 0.65)
+
+    def test_starless_cloud_sky_does_not_follow_illuminated_foliage(self):
+        height, width = 360, 560
+        reference = np.zeros((height, width, 3), np.uint8)
+        horizon = np.rint(195 + 18 * np.sin(np.arange(width) / 80)).astype(int)
+        for x, bottom in enumerate(horizon):
+            reference[:bottom, x] = np.rint(np.linspace(90, 72, bottom))[:, None]
+            reference[bottom:, x] = 12
+        rng = np.random.default_rng(4706)
+        for x in (60, 140, 235, 410, 495):
+            for _ in range(8):
+                sx = x + int(rng.integers(-16, 16))
+                sy = int(rng.integers(270, 350))
+                cv2.line(reference, (sx, sy),
+                         (sx + int(rng.integers(-10, 10)), sy - 35), (160, 210, 85), 2)
+        current = reference.copy()
+        cv2.line(current, (64, 315), (72, 273), (230, 245, 170), 2)
+        mask = estimate_star_sky_mask(current, reference)
+        self.assertGreater(np.mean(mask[40:130] > 0), 0.95)
+        self.assertLess(np.mean(mask[240:] > 0), 0.02)
+        self.assertFalse(any((a[1] + b[1]) / 2 > 240 for a, b, _ in
+                             detect_trails(current, reference, ranked=True, valid_region=mask)[0]))
+
+    def test_starless_horizon_follows_height_with_bright_or_dark_ground(self):
+        for height in (100, 180, 260):
+            for bright_ground in (False, True):
+                with self.subTest(height=height, bright_ground=bright_ground):
+                    reference = np.full((360, 560, 3), 45, np.uint8)
+                    rng = np.random.default_rng(32)
+                    for x in range(560):
+                        bottom = round(height + 14 * np.sin(x / 80))
+                        reference[bottom:, x] = rng.integers(
+                            80 if bright_ground else 15, 135 if bright_ground else 35,
+                            (360 - bottom, 3), dtype=np.uint8,
+                        )
+                    mask = estimate_star_sky_mask(reference, reference)
+                    self.assertGreater(np.mean(mask[height - 55:height - 35] > 0), 0.95)
+                    self.assertLess(np.mean(mask[height + 50:] > 0), 0.02)
+
+    def test_high_scoring_consistent_aircraft_motion_is_removed(self):
+        results = [ScreeningResult(str(i), [ScreeningCandidate((20+i*40, 60), (75+i*40, 60), 88)], 88) for i in range(4)]
+        mark_temporal_repeats(results, (180, 300))
+        self.assertTrue(all(not result.candidates for result in results))
+
+    def test_same_direction_different_tracks_do_not_form_aircraft_motion(self):
+        results = [ScreeningResult(str(i), [ScreeningCandidate((20+i*40, 30+i*35), (75+i*40, 30+i*35), 88)], 88) for i in range(4)]
+        mark_temporal_repeats(results, (180, 300))
+        self.assertTrue(all(len(result.candidates) == 1 for result in results))
+
+    def test_aircraft_in_same_photo_does_not_penalize_independent_meteor(self):
+        results = [ScreeningResult(str(i), [ScreeningCandidate((20+i*40, 60), (75+i*40, 60), 88)], 88) for i in range(4)]
+        meteor = ScreeningCandidate((60, 125), (140, 100), 65)
+        results[1].candidates.append(meteor)
+        mark_temporal_repeats(results, (180, 300))
+        self.assertEqual(results[1].candidates, [meteor])
+        self.assertEqual(results[1].score, 65)
+        MeteorScreeningWindow._recalculate_candidate_score(results[1])
+        self.assertEqual(results[1].score, 65)
+
     def test_temporal_repeat_marks_probable_aircraft_sequence(self):
         results = []
         for index in range(3):
@@ -1064,7 +1156,9 @@ class TemporalReferenceTests(unittest.TestCase):
             results.append(ScreeningResult(f"frame_{index}.tif", [candidate], 82))
         mark_temporal_repeats(results, (180, 300))
         self.assertGreaterEqual(results[1].temporal_hits, 2)
-        self.assertLess(results[1].score, 82)
+        # Broad direction similarity is a review hint, not a photo-wide score
+        # deduction; only a verified moving candidate may be removed.
+        self.assertEqual(results[1].score, 82)
         self.assertIn("飞机/卫星", results[1].note)
 
     def test_7246_style_weak_moving_track_is_not_kept_as_meteor_candidate(self):
@@ -1135,20 +1229,27 @@ class TemporalReferenceTests(unittest.TestCase):
         self.assertEqual(result.score, 48)
 
     def test_candidate_guides_do_not_cover_meteor_center(self):
-        image = np.zeros((120, 240, 3), dtype=np.uint8)
-        candidate = ScreeningCandidate((30, 60), (210, 60), 88)
-        MeteorScreeningWindow._draw_candidate_marker(image, candidate, (255, 190, 45), True)
-        self.assertTrue(np.all(image[60, 120] == 0))
-        self.assertGreater(int(image[53, 120].max()), 0)
-
-    def test_selected_candidate_has_strong_cyan_outline_and_check_badge(self):
-        image = np.zeros((140, 260, 3), dtype=np.uint8)
-        candidate = ScreeningCandidate((40, 70), (210, 70), 88)
+        canvas = MagicMock()
         MeteorScreeningWindow._draw_candidate_marker(
-            image, candidate, (255, 190, 45), True, selected=True,
+            canvas, np.asarray((30, 60)), np.asarray((210, 60)), 88, "#b9a16c", True,
         )
-        cyan = np.all(image == np.asarray((70, 235, 255), np.uint8), axis=2)
-        self.assertGreater(int(np.count_nonzero(cyan)), 100)
+        for call in canvas.create_line.call_args_list:
+            self.assertEqual(abs(call.args[1] - 60), 8)
+            self.assertEqual(call.args[1], call.args[3])
+            self.assertEqual(call.kwargs["width"], 1.5)
+        self.assertEqual(canvas.create_text.call_args.kwargs["text"], "88%")
+
+    def test_selected_candidate_has_subtle_fixed_screen_guides(self):
+        canvas = MagicMock()
+        MeteorScreeningWindow._draw_candidate_marker(
+            canvas, np.asarray((40, 70)), np.asarray((210, 70)), 88, "#b9a16c", False, selected=True,
+        )
+        self.assertEqual(canvas.create_line.call_count, 4)
+        for call in canvas.create_line.call_args_list:
+            self.assertEqual(call.kwargs["fill"], "#70cbd9")
+            self.assertLessEqual(call.kwargs["width"], 1.5)
+            self.assertAlmostEqual(abs(call.args[2] - call.args[0]), 10)
+        canvas.create_text.assert_not_called()
 
     def test_learning_uses_only_explicit_candidate_labels(self):
         feature_names = [f"f{index}" for index in range(4)]

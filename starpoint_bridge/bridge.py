@@ -47,6 +47,7 @@ def make_proxy(path, output, longest=2400):
         rgb = read_raster(path)
     if rgb.ndim == 3 and rgb.shape[0] in (3, 4) and rgb.shape[-1] not in (3, 4):
         rgb = np.moveaxis(rgb, 0, -1)
+    color = rgb[..., :3] if rgb.ndim == 3 else np.repeat(rgb[..., None], 3, axis=2)
     if rgb.ndim == 3:
         rgb = rgb[..., :3].astype(np.float32).mean(axis=2)
     if rgb.ndim != 2:
@@ -61,6 +62,10 @@ def make_proxy(path, output, longest=2400):
     lo, hi = float(np.percentile(finite, 1)), float(finite.max())
     gray = np.clip(np.nan_to_num((gray - lo) / max(hi - lo, 1e-6)), 0, 1)
     gray = np.uint8(np.sqrt(gray) * 255)
+    color = cv2.resize(color.astype(np.float32), (pw, ph), interpolation=cv2.INTER_AREA)
+    color = np.uint8(np.sqrt(np.clip(np.nan_to_num((color - lo) / max(hi - lo, 1e-6)), 0, 1)) * 255)
+    from pretrained_detection import write_alignment_sky_sidecar
+    write_alignment_sky_sidecar(color, output)
     ok, encoded = cv2.imencode('.png', gray)
     if not ok:
         raise ValueError('无法创建检测缓存')
@@ -257,6 +262,8 @@ def run(images, project_file, output_root, siril, ptgui=None, mode='adjacent',
                                              f'image_{index:04d}', cancel_check=check)
                 (cache / f'siril_{index:04d}.log').write_text(log, encoding='utf-8')
                 stars = filter_sky_stars(stars, (dims['ph'], dims['pw']))
+                from pretrained_detection import filter_alignment_stars
+                stars = filter_alignment_stars(stars, proxy)
                 np.savetxt(cache / f'centroids_{index:04d}.csv', stars, delimiter=',', header='x,y', comments='')
                 detected[index] = (proxy, stars, dims)
                 report['images'].append({'index': index, 'path': str(path), 'stars': len(stars), **dims})

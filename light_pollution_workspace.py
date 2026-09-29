@@ -140,7 +140,7 @@ class LightPollutionWindow(WhiteBalanceWindow):
 
     def show_help(self):
         messagebox.showinfo('光污染校正说明',
-            '先框选保护地景、银河和星云，再估计背景。\n调整方向、起点、曲线或保护区后，会自动更新背景。\n\n本工具处理单方向平滑渐变，不会自动识别天空。\n均匀星云可能被误当背景；请与原图对比。\n过曝、灯光眩光和复杂局部色块不适用。', parent=self)
+            '先框选保护地景、银河和星云，再估计背景。\n调整方向、起点、曲线或保护区后，会自动更新背景。\n\n本工具自动识别天空用于背景估计，不能识别银河和星云。\n均匀星云可能被误当背景；请与原图对比。\n过曝、灯光眩光和复杂局部色块不适用。', parent=self)
 
     def pollution_settings(self):
         return dict(direction=DIRECTIONS[self.direction.get()], start=self.start.get()/100,

@@ -38,8 +38,16 @@ class MeteorDetectionModuleTests(unittest.TestCase):
             (91, (30, 40), (65, 40), 40.0),
         ]
         calibrated = calibrate_secondary_candidate_scores(candidates)
-        self.assertEqual(calibrated[0][0], 88)
+        self.assertEqual(calibrated[0][0], 92)
         self.assertEqual(calibrated[1][0], 49)
+
+    def test_secondary_calibration_preserves_distant_independent_track(self):
+        candidates = [
+            (98, (100, 700), (340, 700), 100.0),
+            (94, (650, 360), (690, 390), 40.0),
+        ]
+        calibrated = calibrate_secondary_candidate_scores(candidates)
+        self.assertEqual(calibrated[1][0], 94)
 
 
 if __name__ == "__main__":

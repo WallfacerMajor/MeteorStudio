@@ -1,0 +1,30 @@
+{
+  "version": "2026-09-29-pretrained-v1",
+  "models": {
+    "skysegsmall_sim-opt-fp16.param": {
+      "size": 29420,
+      "sha256": "7af3523130445db42d94503558c08ce991932f843b92e4e921c99d732768895e"
+    },
+    "skysegsmall_sim-opt-fp16.bin": {
+      "size": 2257156,
+      "sha256": "ff1e18f71dc0a0cf8a56b634c59f68d296deffd015cbed27a6d5e302f991faf2"
+    },
+    "yolov5s_v2.onnx": {
+      "size": 28709172,
+      "sha256": "f97d3e92e69c42fba74c1835adc210891595aff183bd7e937376b9a7d728cfeb"
+    }
+  },
+  "sources": {
+    "skyseg": {
+      "url": "https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing",
+      "commit": "1f7811b32b64ddc957269defff84bc87a3f0b74f",
+      "repository_license": "MIT"
+    },
+    "metdetpy": {
+      "url": "https://github.com/LilacMeteorObservatory/MetDetPy",
+      "commit": "ee58d91621a45fb63e2b20e787bf2c0fad0698a1",
+      "code_license": "MPL-2.0",
+      "weight_license_status": "Repository publishes weights; independent YOLOv5 upstream weight authorization chain not confirmed. See docs/PRETRAINED_MODELS.md."
+    }
+  }
+}
