@@ -605,7 +605,7 @@ class MeteorComposer(tk.Tk):
 
         self.canvas_toolbar_tools = ttk.Frame(canvas_toolbar)
         self.canvas_fit_button = ttk.Button(
-            self.canvas_toolbar_tools, text="适合", width=5, command=self._canvas_fit_with_feedback,
+            canvas_toolbar, text="适合", width=5, command=self._canvas_fit_with_feedback,
         )
         self.canvas_zoom_out_button = ttk.Button(
             self.canvas_toolbar_tools, text="−", width=3, command=lambda: self._canvas_zoom_with_feedback(1 / 1.25),
@@ -626,7 +626,7 @@ class MeteorComposer(tk.Tk):
             self.canvas_toolbar_tools, text="强制刷新融合", command=self._force_refresh_with_feedback, width=3,
         )
         for button in (
-            self.canvas_fit_button, self.hand_tool_button, self.canvas_zoom_out_button,
+            self.hand_tool_button, self.canvas_zoom_out_button,
             self.canvas_zoom_in_button, self.canvas_actual_size_button,
             self.region_clear_tool_button, self.force_refresh_button,
         ):
@@ -2039,7 +2039,7 @@ class MeteorComposer(tk.Tk):
         self._set_canvas_toolbar_labels(compact)
         for widget in (
             self.canvas_toolbar_navigation, self.canvas_toolbar_views,
-            self.canvas_toolbar_tools, self.canvas_toolbar_more,
+            self.canvas_fit_button, self.canvas_toolbar_tools, self.canvas_toolbar_more,
             self.canvas_toolbar_current_view,
         ):
             widget.pack_forget()
@@ -2048,6 +2048,7 @@ class MeteorComposer(tk.Tk):
             self.canvas_toolbar_current_view.pack(side="left", padx=(0, 6), pady=3)
         elif not minimal:
             self.canvas_toolbar_views.pack(side="left", padx=(0, 6), pady=3)
+        self.canvas_fit_button.pack(side="left", padx=(0, 3), pady=3)
         if inline_tools:
             self.canvas_toolbar_tools.pack(side="left", pady=3)
         else:
