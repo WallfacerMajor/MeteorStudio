@@ -801,6 +801,63 @@ def add_residual(frame: np.ndarray, layer: ResidualLayer, strength: float = 1.0)
     frame[layer.y0:layer.y1, layer.x0:layer.x1] += layer.residual * strength
 
 
+def _residual_component_groups(
+    samples: list[tuple[ResidualLayer, float]],
+) -> list[list[tuple[ResidualLayer, float]]]:
+    """Group layers whose pixel rectangles overlap, retaining source order."""
+    parents = list(range(len(samples)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for index, (layer, _) in enumerate(samples):
+        for earlier in range(index):
+            other = samples[earlier][0]
+            if (layer.x0 < other.x1 and other.x0 < layer.x1 and
+                    layer.y0 < other.y1 and other.y0 < layer.y1):
+                parents[root(index)] = root(earlier)
+    groups: dict[int, list[tuple[ResidualLayer, float]]] = {}
+    for index, sample in enumerate(samples):
+        groups.setdefault(root(index), []).append(sample)
+    return list(groups.values())
+
+
+def overlay_residual_layers(
+    frame: np.ndarray, samples: list[tuple[ResidualLayer, float]],
+) -> np.ndarray:
+    """Add ordered layers in float32 over independent overlapping regions."""
+    if not samples:
+        if frame.dtype == np.uint8:
+            return frame.copy()
+        return np.clip(frame.astype(np.float32), 0, 255).astype(np.uint8)
+    groups = _residual_component_groups(samples) if len(samples) <= 64 else [samples]
+    x0 = min(layer.x0 for layer, _ in samples)
+    y0 = min(layer.y0 for layer, _ in samples)
+    x1 = max(layer.x1 for layer, _ in samples)
+    y1 = max(layer.y1 for layer, _ in samples)
+    # A nearly full-frame meteor needs no second uint8 copy before conversion.
+    if frame.dtype != np.uint8 or (len(groups) == 1 and
+            (x1 - x0) * (y1 - y0) * 4 >= frame.shape[0] * frame.shape[1] * 3):
+        work = frame.astype(np.float32)
+        for layer, strength in samples:
+            add_residual(work, layer, strength)
+        return np.clip(work, 0, 255).astype(np.uint8)
+    result = frame.copy()
+    for group in groups:
+        left = min(layer.x0 for layer, _ in group)
+        top = min(layer.y0 for layer, _ in group)
+        right = max(layer.x1 for layer, _ in group)
+        bottom = max(layer.y1 for layer, _ in group)
+        work = result[top:bottom, left:right].astype(np.float32)
+        for layer, strength in group:
+            work[layer.y0-top:layer.y1-top, layer.x0-left:layer.x1-left] += layer.residual * strength
+        result[top:bottom, left:right] = np.clip(work, 0, 255).astype(np.uint8)
+    return result
+
+
 def retained_clip_samples(clip: EventClip, age: int, fps: float,
                           persistent: ResidualLayer) -> list[tuple[ResidualLayer, float]]:
     """Use the configured fade to reveal the complete trail continuously."""
@@ -895,7 +952,7 @@ def same_screen_frame(background: np.ndarray, clips: list[EventClip],
             roi = result[layer.y0:layer.y1, layer.x0:layer.x1]
             roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
         return result
-    result = background.astype(np.float32)
+    samples: list[tuple[ResidualLayer, float]] = []
     ordered = sorted(clips, key=lambda item: item.start_frame)
     for index, clip in enumerate(ordered):
         if retain_finished:
@@ -905,12 +962,12 @@ def same_screen_frame(background: np.ndarray, clips: list[EventClip],
             if source_frame > last:
                 persistent = (persistent_layers[index] if persistent_layers is not None
                               else persistent_clip_layer(clip))
-                add_residual(result, persistent)
+                samples.append((persistent, 1.0))
             else:
                 for layer in clip.layers:
                     if layer.frame == source_frame:
-                        add_residual(result, layer)
-    return np.clip(result, 0, 255).astype(np.uint8)
+                        samples.append((layer, 1.0))
+    return overlay_residual_layers(background, samples)
 
 
 def fixed_video_background(video_path: Path, clean_video_path: Path | None,
@@ -1197,9 +1254,9 @@ def render_video(
                 # Most source frames have no visible meteor. Keep those exact
                 # uint8 source pixels and avoid a full 4K float copy and clip.
                 if active or finished:
-                    frame_float = frame.astype(np.float32)
-                    for layer in finished:
-                        add_residual(frame_float, layer)
+                    overlay_samples: list[tuple[ResidualLayer, float]] = [
+                        (layer, 1.0) for layer in finished
+                    ]
                     remaining: list[tuple[int, EventClip]] = []
                     for trigger, clip in active:
                         age = output_index - trigger
@@ -1207,13 +1264,13 @@ def render_video(
                                    persistent_by_clip[id(clip)]) if retain_finished
                                    else sample_clip(clip, age, info.fps))
                         for layer, strength in samples:
-                            add_residual(frame_float, layer, strength)
+                            overlay_samples.append((layer, strength))
                         if age + 1 < clip_duration_frames(clip, info.fps):
                             remaining.append((trigger, clip))
                         elif retain_finished:
                             finished.append(persistent_by_clip[id(clip)])
                     active = remaining
-                    frame = np.clip(frame_float, 0, 255).astype(np.uint8)
+                    frame = overlay_residual_layers(frame, overlay_samples)
             # Popen's pipe accepts a contiguous buffer directly.  A 4K BGR
             # frame is ~24 MiB; tobytes() made a second full-frame allocation
             # for every output frame without changing any pixels.

@@ -62,11 +62,16 @@ class ScreeningCliTests(unittest.TestCase):
             self.assertEqual(first["status"], "complete")
             data = json.loads(Path(first["result_path"]).read_text(encoding="utf-8"))
             self.assertEqual(data["format"], "meteor-screening-results-v1")
+            timings = data["stats"]["timings"]
+            self.assertGreaterEqual(timings["elapsed_seconds"], 0)
+            self.assertGreaterEqual(timings["first_pass_wall_seconds"], 0)
+            self.assertGreaterEqual(timings["checkpoint_write_count"], 1)
             checkpoint_before = digest(first["checkpoint_path"])
             resumed = analyze({"source_dir": str(source), "output_dir": str(output),
                                "analysis_mode": "标准两阶段",
                                "checkpoint_path": first["checkpoint_path"]})
             self.assertEqual(resumed["photos"], 5)
+            self.assertEqual(resumed["stats"]["timings"]["first_pass_wall_seconds"], 0)
             self.assertNotEqual(resumed["output_dir"], first["output_dir"])
             self.assertEqual(digest(first["checkpoint_path"]), checkpoint_before)
             wrong = root / "unrelated.json"

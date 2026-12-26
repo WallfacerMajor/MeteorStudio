@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import threading
 import tempfile
 import tkinter as tk
 import unittest
@@ -22,9 +23,12 @@ from meteor_screening import (
     screening_memory_budgets,
     screening_worker_counts,
     screening_model_signature,
+    screening_sequence_signature,
+    sort_screening_sources,
     save_screening_diagnostic_event,
     confirmed_track_item,
     load_screening_checkpoint,
+    inspect_screening_checkpoint,
     write_screening_checkpoint,
     preview_window,
     suppress_dense_temporal_clutter,
@@ -229,8 +233,10 @@ class TemporalReferenceTests(unittest.TestCase):
     def test_analyze_click_dispatches_directory_metadata_scan_without_reading_files(self):
         with tempfile.TemporaryDirectory() as folder:
             scheduler = MagicMock()
+            scheduler.active_count.return_value = 0
             window = SimpleNamespace(
                 analysis_running=False,
+                analysis_cancel_pending=False,
                 export_running=False,
                 source_dir=SimpleNamespace(get=lambda: folder),
                 files=[Path("old.jpg")], results=[object()],
@@ -239,7 +245,9 @@ class TemporalReferenceTests(unittest.TestCase):
                 selected_candidates={"old": {0}},
                 preview_cache=OrderedDict((('old', np.zeros((1, 1, 3), np.uint8)),)),
                 preview_cache_bytes=3,
+                display_preview_cache=OrderedDict(),
                 proxy_preview_loading={"old"}, proxy_preview_active_path="old",
+                _proxy_preview_failed=set(), _proxy_preview_versions={},
                 full_preview_cache=OrderedDict((('old', np.zeros((1, 1, 3), np.uint8)),)),
                 full_preview_cache_bytes=3,
                 full_preview_loading={"old"}, full_preview_active_path="old",
@@ -255,11 +263,18 @@ class TemporalReferenceTests(unittest.TestCase):
                 analysis_generation=4, analyze_button=SimpleNamespace(configure=MagicMock()),
                 cancel_button=SimpleNamespace(configure=MagicMock()),
                 _activate_review_archive=MagicMock(),
+                _invalidate_resume=MagicMock(),
+                _stop_proxy_preview_work=MagicMock(),
+                _stop_full_preview_work=MagicMock(),
+                _set_progress_ui=MagicMock(),
+                _show_empty_analysis_overlay=MagicMock(),
+                _tick_analysis_elapsed=MagicMock(),
             )
             with patch(
                 "meteor_screening_core.capture_sort_key",
                 side_effect=AssertionError("metadata read leaked onto Tk caller"),
-            ):
+            ), patch("meteor_screening.screening_analysis_checkpoint_file_path",
+                     return_value=Path(folder) / "checkpoint.json"):
                 MeteorScreeningWindow.analyze(window)
         self.assertTrue(window.analysis_running)
         self.assertEqual(window.files, [Path("old.jpg")])
@@ -291,6 +306,7 @@ class TemporalReferenceTests(unittest.TestCase):
             work_queue = queue.Queue()
             window = SimpleNamespace(work_queue=work_queue, preview_cache_budget=32 << 20)
             fast_calls = []
+            fast_retention = []
             precise_calls = []
 
             def image_for(path: Path):
@@ -299,8 +315,10 @@ class TemporalReferenceTests(unittest.TestCase):
 
             def fast_preview(
                 path: Path, _max_dimension: int = 1400, fallback_path: Path | None = None,
+                retain_raw_preview: bool = False,
             ):
                 fast_calls.append(path.name)
+                fast_retention.append((path.name, retain_raw_preview))
                 return image_for(path)
 
             def precise_preview(path: Path, _max_dimension: int = 1400):
@@ -315,6 +333,8 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
+                patch.dict(os.environ, {"METEOR_DISABLE_PRETRAINED": "1",
+                                     "METEOR_CACHE_DISABLE": "1"}),
                 patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
                 patch("meteor_screening_core.screening_fast_preview", side_effect=fast_preview),
                 patch("meteor_screening_core.screening_preview", side_effect=precise_preview),
@@ -331,6 +351,8 @@ class TemporalReferenceTests(unittest.TestCase):
         self.assertFalse(any(item[0] == "analysis_error" for item in messages))
         finished = next(item for item in messages if item[0] == "analysis_finished")
         self.assertEqual(len(fast_calls), 7)
+        self.assertEqual(sorted(fast_retention),
+                         [(f"frame_{index}.arw", index < 5) for index in range(7)])
         self.assertEqual(sorted(precise_calls), [f"frame_{index}.arw" for index in range(7)])
         self.assertEqual(finished[6]["refined_count"], 1)
 
@@ -414,6 +436,15 @@ class TemporalReferenceTests(unittest.TestCase):
     def test_analysis_checkpoint_resumes_batches_and_invalidates_on_source_change(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)
+            isolated = patch.dict(os.environ, {
+                "METEOR_DISABLE_PRETRAINED": "1",
+                "METEOR_CACHE_DISABLE": "0",
+                "METEOR_CACHE_DIR": str(source / "isolated-cache"),
+                "METEOR_CACHE_CONFIG": str(source / "isolated-cache-config.json"),
+                "METEOR_AUTOSAVE_PATH": str(source / "autosave.json"),
+            })
+            isolated.start()
+            self.addCleanup(isolated.stop)
             for index in range(8):
                 (source / f"frame_{index}.jpg").touch()
             checkpoint_path = source / "checkpoint.json"
@@ -428,6 +459,7 @@ class TemporalReferenceTests(unittest.TestCase):
             def stop_after_first_batch(path: Path, payload: dict):
                 write_screening_checkpoint(path, payload)
                 if payload["stage"] == "first_pass" and len(payload["results"]) == 4:
+                    first_token.pause_requested = True
                     first_token.cancel()
 
             with (
@@ -445,6 +477,11 @@ class TemporalReferenceTests(unittest.TestCase):
             saved = load_screening_checkpoint(checkpoint_path)
             self.assertIsNotNone(saved)
             self.assertEqual(len(saved["results"]), 4)
+            self.assertTrue(saved["paused_by_user"])
+            with patch("meteor_composer_core.load_meteor_ranker", return_value=None):
+                summary = inspect_screening_checkpoint(checkpoint_path, source, "快速预筛")
+            self.assertEqual(summary["progress"], "首轮 4/8")
+            self.assertTrue(summary["paused_by_user"])
 
             resumed_calls = 0
 
@@ -460,15 +497,27 @@ class TemporalReferenceTests(unittest.TestCase):
                 patch("meteor_composer_core.load_meteor_ranker", return_value=None),
                 patch("meteor_composer_core.detect_trails", side_effect=resumed_detect),
             ):
+                resumed_queue = queue.Queue()
                 MeteorScreeningWindow._analyze_worker(
-                    SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
+                    SimpleNamespace(work_queue=resumed_queue, preview_cache_budget=32 << 20),
                     source, 2, str(source), CancellationToken("analysis", 2),
                     "快速预筛", checkpoint_path,
                 )
             self.assertEqual(resumed_calls, 4)
-            self.assertEqual(load_screening_checkpoint(checkpoint_path)["stage"], "completed")
+            resumed = next(item for item in resumed_queue.queue
+                           if item[0] == "analysis_finished")
+            # Four results come from the checkpoint, not the persistent raw cache.
+            self.assertEqual(resumed[6]["incremental_cache"]["first_pass_hits"], 0)
+            self.assertEqual(resumed[6]["incremental_cache"]["first_pass_computed"], 4)
+            self.assertEqual(load_screening_checkpoint(checkpoint_path)["stage"], "completed",
+                             list(resumed_queue.queue)[-3:])
+            with patch("meteor_composer_core.load_meteor_ranker", return_value=None):
+                completed_summary = inspect_screening_checkpoint(checkpoint_path, source, "快速预筛")
+            self.assertEqual(completed_summary["progress"], "已完成 8/8；待恢复审核结果")
+            self.assertFalse(completed_summary["paused_by_user"])
 
             (source / "frame_0.jpg").write_bytes(b"changed")
+            self.assertIsNone(inspect_screening_checkpoint(checkpoint_path, source, "快速预筛"))
             invalidated_calls = 0
 
             def invalidated_detect(_current, _reference, **_kwargs):
@@ -483,14 +532,21 @@ class TemporalReferenceTests(unittest.TestCase):
                 patch("meteor_composer_core.load_meteor_ranker", return_value=None),
                 patch("meteor_composer_core.detect_trails", side_effect=invalidated_detect),
             ):
+                invalidated_queue = queue.Queue()
                 MeteorScreeningWindow._analyze_worker(
-                    SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
+                    SimpleNamespace(work_queue=invalidated_queue, preview_cache_budget=32 << 20),
                     source, 3, str(source), CancellationToken("analysis", 3),
                     "快速预筛", checkpoint_path,
                 )
-            self.assertEqual(invalidated_calls, 8)
+            # The changed frame and its temporal neighbors are recomputed;
+            # independent frames remain valid in the persistent raw cache.
+            self.assertEqual(invalidated_calls, 4)
+            invalidated = next(item for item in invalidated_queue.queue
+                               if item[0] == "analysis_finished")
+            self.assertEqual(invalidated[6]["incremental_cache"]["first_pass_hits"], 4)
+            self.assertEqual(invalidated[6]["incremental_cache"]["first_pass_computed"], 4)
 
-    def test_workspace_reopen_automatically_starts_matching_checkpoint(self):
+    def test_workspace_reopen_checks_checkpoint_in_background(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)
             checkpoint_path = source / "checkpoint.json"
@@ -504,18 +560,90 @@ class TemporalReferenceTests(unittest.TestCase):
             })
             window = SimpleNamespace(
                 analysis_running=False,
+                analysis_cancel_pending=False,
+                _checkpoint_probe_generation=0,
                 source_dir=SimpleNamespace(get=lambda: str(source)),
                 analysis_mode=SimpleNamespace(get=lambda: "标准两阶段"),
-                status=SimpleNamespace(set=MagicMock()),
+                status=SimpleNamespace(set=MagicMock(), get=lambda: ""),
+                background_tasks=SimpleNamespace(submit=MagicMock()),
                 analyze=MagicMock(),
             )
             with patch(
                 "meteor_screening.screening_analysis_checkpoint_file_path",
                 return_value=checkpoint_path,
-            ), patch("meteor_composer.load_meteor_ranker", return_value=None):
+            ):
                 MeteorScreeningWindow._resume_analysis_checkpoint(window)
-        window.analyze.assert_called_once_with()
-        window.status.set.assert_called_once_with("检测到未完成的分析断点，正在自动继续…")
+        window.background_tasks.submit.assert_called_once()
+        window.analyze.assert_not_called()
+        window.status.set.assert_called_once_with("正在后台核对分析断点…")
+
+    def test_failed_pause_checkpoint_does_not_report_saved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            for index in range(4):
+                (source / f"frame_{index}.jpg").touch()
+            token = CancellationToken("analysis", 1)
+            def pause_detection(*_args, **_kwargs):
+                token.pause_requested = True
+                token.cancel()
+                return [], 0
+            with (
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(2, 1)),
+                patch("meteor_screening_core.screening_fast_preview", return_value=np.zeros((40, 60, 3), np.uint8)),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=pause_detection),
+                patch("meteor_screening_core.write_screening_checkpoint", side_effect=OSError("disk full")),
+            ):
+                MeteorScreeningWindow._analyze_worker(
+                    SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=8 << 20),
+                    source, 1, str(source), token, "快速预筛", source / "checkpoint.json",
+                )
+            self.assertFalse(getattr(token, "pause_checkpoint_saved", False))
+            self.assertFalse((source / "checkpoint.json").exists())
+
+    def test_empty_paused_checkpoint_matches_only_current_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "current"
+            other = root / "other"
+            source.mkdir()
+            other.mkdir()
+            for directory in (source, other):
+                for index in range(3):
+                    (directory / f"frame_{index}.jpg").touch()
+            ordered = sort_screening_sources(discover_screening_sources(source))
+            checkpoint_path = root / "checkpoint.json"
+            write_screening_checkpoint(checkpoint_path, {
+                "format": "meteor-screening-checkpoint-v1",
+                "raw_result_revision": 1,
+                "algorithm_version": SCREENING_ALGORITHM_VERSION,
+                "source_dir": os.path.normcase(os.path.abspath(source)),
+                "analysis_mode": "快速预筛",
+                "sequence_signature": screening_sequence_signature(ordered),
+                "frame_keys": [{"first_pass": "a", "refine": "b"} for _ in ordered],
+                "model_signature": screening_model_signature(None),
+                "stage": "first_pass",
+                "paused_by_user": True,
+                "results": [],
+                "decode_errors": [],
+            })
+            with patch("meteor_composer_core.load_meteor_ranker", return_value=None):
+                self.assertEqual(inspect_screening_checkpoint(checkpoint_path, source, "快速预筛")["progress"], "首轮 0/3")
+                self.assertIsNone(inspect_screening_checkpoint(checkpoint_path, other, "快速预筛"))
+                self.assertIsNone(inspect_screening_checkpoint(checkpoint_path, source, "标准两阶段"))
+            window = SimpleNamespace(
+                analysis_running=False, analysis_cancel_pending=False,
+                source_dir=SimpleNamespace(get=lambda: ""),
+                background_tasks=SimpleNamespace(active_count=MagicMock(return_value=0)),
+                export_running=False, status=SimpleNamespace(set=MagicMock()),
+                analyze_button=SimpleNamespace(configure=MagicMock()),
+                _checkpoint_probe_generation=0, _resume_available=False,
+            )
+            with patch("meteor_screening.show_copyable_error") as error:
+                MeteorScreeningWindow.analyze(window)
+            error.assert_called_once()
+            window.background_tasks.active_count.assert_called_once_with("analysis")
 
     def test_standard_checkpoint_resumes_only_unfinished_refinement(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -656,7 +784,15 @@ class TemporalReferenceTests(unittest.TestCase):
             manual_mark_mode=False, manual_mark_start=None,
             manual_mark_label=SimpleNamespace(set=MagicMock()),
             active_candidates={}, preview_cache=OrderedDict(),
+            display_preview_cache=OrderedDict(), full_preview_cache=OrderedDict(),
+            use_original_preview=SimpleNamespace(get=lambda: False),
+            _proxy_preview_failed=set(), _review_filter_restore=None,
+            _preview_failed_path=None, preview_render_path="previous.arw",
             _ensure_proxy_previews=MagicMock(),
+            _update_preview_retry=MagicMock(), _sync_review_sections=MagicMock(),
+            _set_preview_badge=MagicMock(), _set_candidate_status=MagicMock(),
+            _request_preview_poll=MagicMock(),
+            _retained_previous_preview=lambda path: path != "previous.arw",
             preview_render_rgb=retained, preview_photo=retained_photo,
             tree=SimpleNamespace(selection=MagicMock(return_value=())),
             canvas=SimpleNamespace(delete=MagicMock()), status=SimpleNamespace(set=MagicMock()),
@@ -684,9 +820,15 @@ class TemporalReferenceTests(unittest.TestCase):
         scheduler = ImmediateScheduler()
         window = SimpleNamespace(
             preview_path=str(paths[5]), files=paths,
-            full_preview_cache=OrderedDict(), full_preview_loading=set(),
+            full_preview_cache=OrderedDict(), full_preview_cache_bytes=0,
+            full_preview_loading=set(),
             full_preview_cache_budget=1536 << 20,
             full_preview_active_path=None, full_preview_window_paths=[],
+            _full_preview_last_index=None, _full_preview_direction=1,
+            _full_preview_failed=set(), _full_preview_lock=threading.Lock(),
+            _full_preview_pending=[], _full_preview_inflight=None,
+            _full_preview_epoch=0, _full_preview_worker_running=False,
+            use_original_preview=SimpleNamespace(get=lambda: True),
             status=SimpleNamespace(set=MagicMock()), analysis_generation=2,
             source_dir=SimpleNamespace(get=lambda: "folder"),
             work_queue=work_queue, background_tasks=scheduler,
@@ -701,10 +843,17 @@ class TemporalReferenceTests(unittest.TestCase):
         while not work_queue.empty():
             queued.append(work_queue.get_nowait()[3])
         self.assertEqual(scheduler.channel, "full_preview")
-        self.assertEqual(
-            queued,
-            [str(paths[index]) for index in (5, 6, 7, 8, 9, 10, 4, 3, 2, 1, 0)],
-        )
+        self.assertEqual(queued, [str(paths[5])])
+        current = np.zeros((8, 12, 3), np.uint8)
+        window.full_preview_cache[str(paths[5])] = current
+        window.full_preview_cache_bytes = current.nbytes
+        window.full_preview_loading.discard(str(paths[5]))
+        with patch("meteor_screening.read_screening_display_image", return_value=current):
+            MeteorScreeningWindow._ensure_original_preview(window)
+        queued = []
+        while not work_queue.empty():
+            queued.append(work_queue.get_nowait()[3])
+        self.assertEqual(queued, [str(paths[6])])
 
     def test_raw_proxy_prefetch_window_expands_to_seventeen_frames(self):
         paths = [Path(f"frame_{index}.arw") for index in range(21)]
@@ -717,6 +866,11 @@ class TemporalReferenceTests(unittest.TestCase):
         window = SimpleNamespace(
             preview_path=str(paths[10]), files=paths,
             preview_cache=OrderedDict(), proxy_preview_loading=set(),
+            _proxy_preview_lock=threading.Lock(), _proxy_preview_pending=[],
+            _proxy_preview_inflight=None, _proxy_preview_completed=set(),
+            _proxy_preview_worker_running=False, _proxy_preview_epoch=0,
+            _proxy_preview_failed=set(), _proxy_preview_versions={},
+            display_preview_cache=OrderedDict(),
             proxy_preview_active_path=None, analysis_generation=2,
             source_dir=SimpleNamespace(get=lambda: "folder"),
             work_queue=work_queue, background_tasks=ImmediateScheduler(),
@@ -745,6 +899,11 @@ class TemporalReferenceTests(unittest.TestCase):
         window = SimpleNamespace(
             preview_path=str(paths[3]), files=paths,
             preview_cache=OrderedDict(), proxy_preview_loading=set(),
+            _proxy_preview_lock=threading.Lock(), _proxy_preview_pending=[],
+            _proxy_preview_inflight=None, _proxy_preview_completed=set(),
+            _proxy_preview_worker_running=False, _proxy_preview_epoch=0,
+            _proxy_preview_failed=set(), _proxy_preview_versions={},
+            display_preview_cache=OrderedDict(),
             proxy_preview_active_path=None, analysis_generation=2,
             source_dir=SimpleNamespace(get=lambda: "folder"),
             work_queue=work_queue, background_tasks=ImmediateScheduler(),
@@ -897,11 +1056,10 @@ class TemporalReferenceTests(unittest.TestCase):
                 self.assertEqual(window.tree.selection(), ("1",))
                 self.assertIs(window.preview_render_rgb, retained_render)
                 self.assertIs(window.preview_photo, retained_photo)
-                self.assertEqual(window.canvas.find_all(), retained_items)
+                self.assertTrue(set(retained_items).issubset(window.canvas.find_all()))
+                self.assertTrue(window.canvas.find_withtag("preview-loading"))
                 self.assertIn("暂时保留上一张画面", window.status.get())
             finally:
-                for after_id in window.tk.call("after", "info"):
-                    window.after_cancel(after_id)
                 window.destroy()
                 root.destroy()
 
@@ -954,6 +1112,7 @@ class TemporalReferenceTests(unittest.TestCase):
             with patch("meteor_screening.screening_autosave_file_path", return_value=autosave):
                 window = MeteorScreeningWindow(root)
             try:
+                window.autosave_path = autosave
                 path = "D:/shoot/frame_multi.ARW"
                 result = ScreeningResult(path, [
                     ScreeningCandidate((30, 40), (100, 40), 82),
@@ -985,7 +1144,8 @@ class TemporalReferenceTests(unittest.TestCase):
                 click_image(65, 40)
                 click_image(220, 100)
                 self.assertEqual(window.selected_candidates[path], {0, 1})
-                self.assertIn("选中 2 条", window.candidate_status.get())
+                self.assertIn("选2条", window.candidate_status.get())
+                self.assertIn("选2条", window._candidate_status_detail)
                 click_image(220, 100)
                 self.assertEqual(window.selected_candidates[path], {0})
                 window.select_all_candidates_button.invoke()
@@ -995,6 +1155,12 @@ class TemporalReferenceTests(unittest.TestCase):
                 window.update()
                 self.assertEqual(result.candidates, [])
                 self.assertEqual(result.score, 0)
+                self.assertEqual(window.tree.item("0", "values")[2], "0")
+                settled = tk.BooleanVar(value=False)
+                window.after(1300, lambda: settled.set(True))
+                window.wait_variable(settled)
+                self.assertEqual(result.candidates, [])
+                self.assertEqual(window.selected_candidates.get(path, set()), set())
                 self.assertEqual(window.tree.item("0", "values")[2], "0")
             finally:
                 for after_id in window.tk.call("after", "info"):

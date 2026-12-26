@@ -7,6 +7,7 @@ to read source files afresh. Decoder work and copies never hold the cache lock.
 from __future__ import annotations
 
 import threading
+import hashlib
 from collections import OrderedDict
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from PIL import Image, ImageOps
 
 _POLICY = 'tifffile-native-series-v1'
 _PIL_POLICY = 'pillow-exif-rgb-v1'
+_RAW_JPEG_POLICY = 'raw-embedded-jpeg-rgb-rotation-area-v1'
+_RAW_JPEG_LIMIT = 48 << 20
 _LOCK = threading.RLock()
 _CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
 _FLIGHTS: dict[tuple, '_Flight'] = {}
@@ -42,6 +45,19 @@ def _trim_locked(limit: int) -> None:
     while _BYTES > limit and _CACHE:
         _, removed = _CACHE.popitem(last=False)
         _BYTES -= removed.nbytes
+        _STATS['evictions'] += 1
+
+
+def _trim_raw_locked() -> None:
+    global _BYTES
+    keys = [key for key in _CACHE if key[0] == _RAW_JPEG_POLICY]
+    total = sum(_CACHE[key].nbytes for key in keys)
+    for key in keys:
+        if total <= _RAW_JPEG_LIMIT:
+            break
+        removed = _CACHE.pop(key)
+        _BYTES -= removed.nbytes
+        total -= removed.nbytes
         _STATS['evictions'] += 1
 
 
@@ -159,3 +175,66 @@ def _decode_pillow_rgb(path: Path) -> np.ndarray:
 def cached_pillow_rgb(path: Path, *, copy: bool = True) -> np.ndarray:
     """Exact full-resolution Pillow RGB/EXIF policy; never a draft decoder."""
     return _cached_array(path, _PIL_POLICY, _decode_pillow_rgb, copy=copy)
+
+
+def cached_raw_embedded_jpeg(encoded: bytes, flip: int, max_dimension: int,
+                             decoder, *, retain: bool = True) -> np.ndarray:
+    """Single-flight exact RGB preview decode under the shared pixel budget.
+
+    A complete JPEG digest verifies contents on every request. RAW sensor
+    pixels, fallback paths and exported frames are outside this cache.
+    """
+    global _BYTES
+    key = (_RAW_JPEG_POLICY, hashlib.sha256(encoded).digest(), int(flip),
+           max_dimension)
+    budget = _budget()
+    with _LOCK:
+        generation = _GENERATION
+        _trim_locked(budget)
+        found = _CACHE.get(key)
+        if found is not None:
+            _CACHE.move_to_end(key)
+            _STATS['hits'] += 1
+            return found
+        flight = _FLIGHTS.get(key)
+        owner = flight is None
+        if owner:
+            flight = _Flight()
+            _FLIGHTS[key] = flight
+            _STATS['misses'] += 1
+        else:
+            _STATS['waits'] += 1
+    if not owner:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        if flight.value is None:
+            raise RuntimeError('RAW embedded JPEG decode returned no pixels')
+        return flight.value
+    try:
+        decoded = np.asarray(decoder())
+        if (decoded.ndim != 3 or decoded.shape[2] != 3
+                or decoded.dtype != np.uint8 or not decoded.size):
+            raise ValueError('RAW embedded JPEG decoder returned invalid RGB pixels')
+        decoded.setflags(write=False)
+        insert_budget = _budget()
+        with _LOCK:
+            if (retain and generation == _GENERATION
+                    and decoded.nbytes <= min(_RAW_JPEG_LIMIT, insert_budget)):
+                _trim_locked(max(0, insert_budget - decoded.nbytes))
+                _CACHE[key] = decoded
+                _BYTES += decoded.nbytes
+                _trim_raw_locked()
+                _trim_locked(insert_budget)
+            elif retain:
+                _STATS['skipped'] += 1
+            flight.value = decoded
+        return decoded
+    except BaseException as error:
+        flight.error = error
+        raise
+    finally:
+        with _LOCK:
+            if _FLIGHTS.get(key) is flight:
+                _FLIGHTS.pop(key, None)
+            flight.event.set()

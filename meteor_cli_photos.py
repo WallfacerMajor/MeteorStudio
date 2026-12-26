@@ -78,7 +78,8 @@ def screen(payload: dict) -> dict:
             semantic_sky = detection_sky_mask(current)
             if semantic_sky is not None and not np.any(semantic_sky):
                 semantic_sky = None
-            region = semantic_sky if semantic_sky is not None else ((current.max(axis=2) > 1) * 255).astype(np.uint8)
+            from valid_pixels import valid_pixel_mask
+            region = semantic_sky if semantic_sky is not None else valid_pixel_mask(current)
             trails, planes = detect_trails(current, reference, ranked=True, valid_region=region)
             candidates = []
             if isinstance(trails, PretrainedTrails):

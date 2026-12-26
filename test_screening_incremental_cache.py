@@ -17,6 +17,58 @@ from meteor_screening_core import run_screening_analysis, screening_sky_status_c
 
 
 class ScreeningIncrementalCacheTests(unittest.TestCase):
+    def test_low_space_memory_reuse_and_three_changed_windows(self):
+        from persistent_cache import get_cache
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input"
+            source.mkdir()
+            environment = {
+                "APPDATA": str(root / "appdata"),
+                "LOCALAPPDATA": str(root / "localappdata"),
+                "METEOR_CACHE_DIR": str(root / "cache"),
+                "METEOR_CACHE_CONFIG": str(root / "settings.json"),
+                "METEOR_CACHE_MIN_FREE_GB": "1000",
+                "METEOR_DISABLE_PRETRAINED": "1",
+            }
+            def write(index, value):
+                Image.fromarray(np.full((48, 72, 3), value, np.uint8)).save(
+                    source / f"frame_{index:03}.png")
+            for index in range(24):
+                write(index, index + 1)
+            def run(disabled=False):
+                events = []
+                with patch.dict(os.environ, {**environment,
+                                              "METEOR_CACHE_DISABLE": "1" if disabled else "0"}), \
+                     patch("meteor_composer_core.detect_trails", return_value=([], 0)):
+                    run_screening_analysis(source, 1, str(source),
+                                           CancellationToken("low-space", 1),
+                                           "快速预筛", None, events.append, 16 << 20)
+                error = next((item for item in events if item[0] == "analysis_error"), None)
+                if error:
+                    raise AssertionError(error[3])
+                finished = next(item for item in events if item[0] == "analysis_finished")
+                return ({item.path: asdict(item) for item in finished[3]},
+                        finished[6]["incremental_cache"])
+            cold, stats = run()
+            self.assertEqual(stats["first_pass_computed"], 24)
+            self.assertGreater(stats["memory_bytes"], 0)
+            warm, stats = run()
+            self.assertEqual(warm, cold)
+            self.assertEqual(stats["first_pass_hits"], 24)
+            self.assertEqual(stats["memory_hits"], 24)
+            for index in (3, 11, 20):
+                write(index, index + 100)
+            changed, stats = run()
+            self.assertEqual(stats["first_pass_computed"], 21)
+            self.assertEqual(stats["memory_hits"], 3)
+            with patch.dict(os.environ, environment):
+                cache = get_cache()
+                self.assertTrue(cache.clear()["cleared"])
+                self.assertEqual(cache.screening_memory_stats()["bytes"], 0)
+            self.assertEqual(changed, run(disabled=True)[0])
+            self.assertFalse((root / "cache" / "entries.sqlite3").exists())
+
     def test_sky_result_identity_accepts_edge_verification_not_device_failure(self):
         self.assertTrue(screening_sky_status_cacheable({"requested": "CPU", "actual": "CPU"}))
         self.assertTrue(screening_sky_status_cacheable({"requested": "VulkanFP32",
@@ -78,6 +130,7 @@ class ScreeningIncrementalCacheTests(unittest.TestCase):
                            "LOCALAPPDATA": str(root / "localappdata"),
                            "METEOR_CACHE_DIR": str(cache_dir),
                            "METEOR_CACHE_CONFIG": str(root / "cache-config.json"),
+                           "METEOR_CACHE_MIN_FREE_GB": "0",
                            "METEOR_DISABLE_PRETRAINED": "1"}
 
             def write(index, name=None):

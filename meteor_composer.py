@@ -4,6 +4,11 @@ from __future__ import annotations
 import multiprocessing as _meteor_multiprocessing
 _meteor_multiprocessing.freeze_support()
 import os as _meteor_os
+if __name__ == "__mp_main__":
+    # Spawn imports this module before calling the child target. Keep NumPy's
+    # OpenBLAS reservation local to the named SkySeg process.
+    from skyseg_child_env import configure_skyseg_child_openblas
+    configure_skyseg_child_openblas()
 if __name__ == "__main__" and _meteor_os.environ.get("METEOR_SKYSEG_PROCESS_SMOKE_REPORT"):
     from screening_skyseg_process import run_packaged_smoke
     raise SystemExit(run_packaged_smoke(

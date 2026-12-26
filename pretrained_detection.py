@@ -26,6 +26,7 @@ _ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 _ASSETS = _ROOT / "model_assets"
 _sky_lock = threading.RLock()
 _sky_thread_status = threading.local()
+_sky_thread_identity = threading.local()
 _meteor_lock = threading.RLock()
 _sky_net = None
 _sky_nets: dict[str, object] = {}
@@ -45,7 +46,12 @@ _meteor_net = None
 _sky_net_version = None
 _meteor_net_version = None
 _sky_cache: OrderedDict[str, tuple[tuple[int, int], str, bytes]] = OrderedDict()
+_sky_cache_budget = 64 << 20
+_sky_cache_bytes = 0
+_sky_cache_entries = 0
 _meteor_cache: OrderedDict[tuple, tuple] = OrderedDict()
+_meteor_disk_fingerprints: dict[tuple, str] = {}
+_meteor_cache_counts = {"hits": 0, "misses": 0, "forwards": 0}
 _reported: set[str] = set()
 
 
@@ -194,6 +200,34 @@ def skyseg_last_call_status() -> dict[str, str | bool | None] | None:
     return None if value is None else dict(value)
 
 
+def skyseg_last_cpu_identity() -> tuple | None:
+    """Verified CPU input identity from this thread's most recent mask call."""
+    return getattr(_sky_thread_identity, "value", None)
+
+
+def _record_sky_cpu_identity(key: str, version: tuple, backend: str) -> None:
+    fingerprint = _sky_disk_fingerprints.get("CPU")
+    if (backend == "CPU" and not _sky_gpu_requested() and not _sky_device_failure
+            and fingerprint is not None):
+        _sky_thread_identity.value = (key, version, fingerprint)
+
+
+def _sync_sky_asset_version(version: tuple) -> None:
+    """Keep process-local masks and model state tied to the current assets."""
+    global _sky_net_version, _sky_cache_bytes, _sky_cache_entries, _sky_last_backend
+    if version == _sky_net_version:
+        return
+    _close_sky_net()
+    _sky_cache.clear()
+    _sky_cache_bytes = 0
+    _sky_cache_entries = 0
+    _sky_net_version = version
+    _sky_last_backend = None
+    _sky_adaptive_cpu_shapes.clear()
+    _sky_edge_streaks.clear()
+    _sky_disk_fingerprints.clear()
+
+
 def _record_sky_call_status() -> None:
     _sky_thread_status.last = skyseg_runtime_status()
 
@@ -254,32 +288,50 @@ def _asset_version(*names: str) -> tuple:
     for name in names:
         try:
             stat = (_ASSETS / name).stat()
-            values.append((name, stat.st_size, stat.st_mtime_ns))
+            values.append((name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
         except OSError:
-            values.append((name, None, None))
+            values.append((name, None, None, None))
     return tuple(values)
 
 
-def _put_sky_mask(key: str, mask: np.ndarray) -> None:
+def _put_sky_mask(key: str, mask: np.ndarray, *, known_binary: bool = False,
+                  nonzero_count: int | None = None) -> None:
     # SkySeg produces 0/255. Pack it losslessly so a normal photo series can
     # be revisited without a full model run. Preserve nonbinary masks exactly.
-    budget = 64 << 20
-    minimum, maximum, _, _ = cv2.minMaxLoc(mask)
+    global _sky_cache_bytes, _sky_cache_entries
+    budget = _sky_cache_budget
+    if mask.ndim != 2 or mask.dtype != np.uint8:
+        raise ValueError("SkySeg cache mask must be two-dimensional uint8")
+    if nonzero_count is None:
+        minimum, maximum, _, _ = cv2.minMaxLoc(mask)
+    else:
+        # Only pass a count already checked against every byte of a binary mask.
+        minimum = 255 if nonzero_count == mask.size else 0
+        maximum = 0 if nonzero_count == 0 else 255
     if maximum == 0:
         kind, payload = "zero", b""
     elif minimum == 255:
         kind, payload = "full", b""
-    elif np.all((mask == 0) | (mask == 255)):
-        kind, payload = "bits", np.packbits((mask != 0).ravel()).tobytes()
+    elif known_binary or np.all((mask == 0) | (mask == 255)):
+        kind, payload = "bits", np.packbits(mask.ravel()).tobytes()
     else:
         kind, payload = "raw", mask.tobytes(order="C")
     if len(payload) > budget:
         return
-    _put(_sky_cache, key, (tuple(mask.shape), kind, payload), 512)
-    total = sum(len(value[2]) for value in _sky_cache.values())
-    while total > budget and _sky_cache:
+    # A caller may explicitly clear this private cache during a test or on
+    # model invalidation. Normal insertions use constant-time byte accounting.
+    if len(_sky_cache) != _sky_cache_entries:
+        _sky_cache_bytes = sum(len(value[2]) for value in _sky_cache.values())
+    previous = _sky_cache.get(key)
+    if previous is not None:
+        _sky_cache_bytes -= len(previous[2])
+    _sky_cache[key] = (tuple(mask.shape), kind, payload)
+    _sky_cache.move_to_end(key)
+    _sky_cache_bytes += len(payload)
+    while (len(_sky_cache) > 2048 or _sky_cache_bytes > budget) and _sky_cache:
         _key_old, removed = _sky_cache.popitem(last=False)
-        total -= len(removed[2])
+        _sky_cache_bytes -= len(removed[2])
+    _sky_cache_entries = len(_sky_cache)
 
 
 def _restore_sky_mask(entry: tuple[tuple[int, int], str, bytes]) -> np.ndarray:
@@ -292,6 +344,87 @@ def _restore_sky_mask(entry: tuple[tuple[int, int], str, bytes]) -> np.ndarray:
         bits = np.unpackbits(np.frombuffer(payload, np.uint8), count=shape[0] * shape[1])
         return (bits.reshape(shape) * 255).astype(np.uint8)
     return np.frombuffer(payload, np.uint8).reshape(shape).copy()
+
+
+def skyseg_cpu_memory_ready() -> bool:
+    """Cheap gate before the supervisor copies a frame for a cache lookup."""
+    if not _enabled() or _sky_gpu_requested() or not sky_configured():
+        return False
+    version = _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
+                             "skysegsmall_sim-opt-fp16.bin")
+    with _sky_lock:
+        return bool(version == _sky_net_version and
+                    "CPU" in _sky_disk_fingerprints and _sky_cache)
+
+
+def skyseg_cpu_memory_lookup(rgb: np.ndarray) -> tuple[str | None, np.ndarray | None]:
+    """Supervisor-only CPU lookup; returns a key only for verified cache state."""
+    if not skyseg_cpu_memory_ready():
+        return None, None
+    version = _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
+                             "skysegsmall_sim-opt-fp16.bin")
+    with _sky_lock:
+        if version != _sky_net_version or "CPU" not in _sky_disk_fingerprints or not _sky_cache:
+            return None, None
+    key = _key(rgb)
+    with _sky_lock:
+        if (not _enabled() or _sky_gpu_requested() or not sky_configured()
+                or version != _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
+                                             "skysegsmall_sim-opt-fp16.bin")
+                or version != _sky_net_version or "CPU" not in _sky_disk_fingerprints):
+            return None, None
+        entry = _sky_cache.get(f"CPU:{key}")
+        if entry is None or entry[0] != tuple(rgb.shape[:2]):
+            return key, None
+        _sky_cache.move_to_end(f"CPU:{key}")
+        return key, _restore_sky_mask(entry)
+
+
+def skyseg_adopt_child_cpu_mask(mask: np.ndarray, status: dict, identity: tuple | None) -> bool:
+    """Adopt only a validated CPU result into the existing 64 MiB LRU."""
+    if (not _enabled() or _sky_gpu_requested() or not sky_configured()
+            or not isinstance(status, dict) or status.get("requested") != "CPU"
+            or status.get("actual") != "CPU" or status.get("strategy") != "CPU"
+            or status.get("gpu_executed") or status.get("device_failure")
+            or status.get("gpu_unavailable")
+            or status.get("edge_verified_cpu") or status.get("adaptive_cpu")
+            or status.get("result_source") not in {"inference", "memory_cache", "disk_cache"}
+            or not isinstance(identity, tuple) or len(identity) != 3
+            or not isinstance(mask, np.ndarray) or mask.dtype != np.uint8 or mask.ndim != 2):
+        return False
+    key, version, fingerprint = identity
+    if (not isinstance(key, str) or len(key) != 32
+            or any(char not in "0123456789abcdef" for char in key)
+            or not isinstance(version, tuple) or not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(char not in "0123456789abcdef" for char in fingerprint)):
+        return False
+    current = _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
+                             "skysegsmall_sim-opt-fp16.bin")
+    if version != current:
+        return False
+    if not mask.size:
+        return False
+    minimum, maximum, _, _ = cv2.minMaxLoc(mask)
+    if minimum == maximum and minimum in {0, 255}:
+        nonzero_count = mask.size if maximum else 0
+    else:
+        # A uint8 value is binary iff sum(values) == 255 * count(nonzero).
+        # OpenCV accumulates into float64, exact for our bounded image sizes.
+        nonzero_count = cv2.countNonZero(mask)
+        if cv2.sumElems(mask)[0] != 255 * nonzero_count:
+            return False
+    with _sky_lock:
+        _sync_sky_asset_version(current)
+        try:
+            import ncnn
+            if _sky_disk_fingerprint("CPU", ncnn) != fingerprint:
+                return False
+        except Exception:
+            return False
+        _put_sky_mask(f"CPU:{key}", mask, known_binary=True,
+                      nonzero_count=nonzero_count)
+    return True
 
 
 def _meteor_cache_identity(model, version: tuple) -> tuple:
@@ -308,6 +441,80 @@ def _meteor_cache_identity(model, version: tuple) -> tuple:
         float(getattr(model, "hw_tolerance", .2)),
         str(getattr(model, "input_color_order", "rgb")),
     )
+
+
+def screening_inference_cache_stats() -> dict[str, int]:
+    """Process-wide, thread-safe totals for successful reuse and model calls."""
+    with _meteor_lock:
+        return dict(_meteor_cache_counts)
+
+
+def _meteor_disk_fingerprint(model, version: tuple) -> str:
+    """Bind disk entries to verified weights, code, runtime and actual backend."""
+    identity = _meteor_cache_identity(model, version)
+    with _meteor_lock:
+        existing = _meteor_disk_fingerprints.get(identity)
+        if existing is not None:
+            return existing
+        _verified("yolov5s_v2.onnx")
+        manifest = json.loads((_ASSETS / "manifest.json").read_text(encoding="utf-8"))
+        backend = model.backend
+        session = getattr(backend, "model_session", None)
+        providers = session.get_providers() if session is not None else [backend.device]
+        # Source revisions also invalidate the postprocessing and preprocessing.
+        # Frozen builds use their application version in addition to model data.
+        sources = []
+        if not getattr(sys, "frozen", False):
+            for name in ("pretrained_detection.py", "metdetpy_inference.py"):
+                sources.append(hashlib.sha256((_ROOT / name).read_bytes()).hexdigest())
+        payload = ("meteor-single-frame-evidence-v1", VERSION, identity,
+                   manifest["models"]["yolov5s_v2.onnx"]["sha256"],
+                   _runtime_fingerprint("onnxruntime"), tuple(providers),
+                   tuple(backend.input_shape), sources)
+        result = hashlib.sha256(repr(payload).encode()).hexdigest()
+        _meteor_disk_fingerprints[identity] = result
+        return result
+
+
+def _meteor_disk_key(fingerprint: str, rgb_key: str, sky_key: str) -> str:
+    return hashlib.sha256(f"{fingerprint}:{rgb_key}:{sky_key}".encode()).hexdigest()
+
+
+def _encode_meteor_result(values, evidence) -> bytes:
+    rows = []
+    for start, end, score in values:
+        item = evidence[(start, end)]
+        rows.append([list(start), list(end), score, item.label,
+                     item.confidence, list(item.box)])
+    return json.dumps({"version": 1, "rows": rows}, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def _decode_meteor_result(data: bytes, width: int, height: int):
+    obj = json.loads(data)
+    if not isinstance(obj, dict) or obj.get("version") != 1 or not isinstance(obj.get("rows"), list) or len(obj["rows"]) > 72:
+        raise ValueError("invalid meteor cache header")
+    values, evidence = [], {}
+    for row in obj["rows"]:
+        if not isinstance(row, list) or len(row) != 6:
+            raise ValueError("invalid meteor cache row")
+        start, end, score, label, confidence, box = row
+        if (not all(isinstance(p, list) and len(p) == 2 and all(type(v) is int for v in p) for p in (start, end))
+                or type(score) is not int or not 0 <= score <= 100
+                or label not in ("METEOR", "PLANE/SATELLITE")
+                or type(confidence) not in (int, float) or not 0 <= confidence <= 1
+                or not isinstance(box, list) or len(box) != 4 or not all(type(v) is int for v in box)):
+            raise ValueError("invalid meteor cache evidence")
+        x1, y1, x2, y2 = box
+        if (not 0 <= x1 < x2 <= width or not 0 <= y1 < y2 <= height
+                or any(not 0 <= p[0] < width or not 0 <= p[1] < height for p in (start, end))):
+            raise ValueError("meteor cache geometry out of bounds")
+        a, b = tuple(start), tuple(end)
+        if (a, b) in evidence:
+            raise ValueError("duplicate meteor cache evidence")
+        values.append((a, b, score))
+        evidence[(a, b)] = ModelEvidence(label, float(confidence), tuple(box))
+    return tuple(values), evidence
 
 
 def _sky_mask_once(rgb: np.ndarray, ncnn, *, gpu: bool) -> np.ndarray:
@@ -360,20 +567,24 @@ def _sky_mask_once(rgb: np.ndarray, ncnn, *, gpu: bool) -> np.ndarray:
     # single sky pixel even with FP32 Vulkan. An uncertain image is recomputed
     # by the CPU model rather than accepting a changed detection boundary.
     uncertain = gpu and bool(np.any(np.abs(probability - .5) <= .0001))
-    return (probability >= .5).astype(np.uint8) * 255, uncertain
+    mask = (probability >= .5).view(np.uint8)
+    mask *= 255
+    return mask, uncertain
 
 
-def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
+def sky_mask(rgb: np.ndarray, *, _precomputed_key: str | None = None) -> np.ndarray | None:
     """Return raw SkySeg 0/255 output; CPU fallback preserves image coverage."""
     global _sky_net_version, _sky_gpu_unavailable, _sky_gpu_initialized, _sky_last_backend
     global _sky_edge_verified_cpu, _sky_device_failure, _sky_adaptive_cpu
     global _sky_result_source, _sky_gpu_executed
+    global _sky_cache_bytes, _sky_cache_entries
+    _sky_thread_identity.value = None
     if not _enabled():
         _sky_thread_status.last = {"requested": "CPU", "actual": None,
                                    "result_source": None, "device_failure": False,
                                    "edge_verified_cpu": False, "adaptive_cpu": False}
         return None
-    key = _key(rgb)
+    key = _precomputed_key if _precomputed_key is not None else _key(rgb)
     with _sky_lock:
         _sky_edge_verified_cpu = False
         _sky_device_failure = False
@@ -382,14 +593,7 @@ def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
         shape = tuple(rgb.shape[:2])
         version = _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
                                  "skysegsmall_sim-opt-fp16.bin")
-        if version != _sky_net_version:
-            _close_sky_net()
-            _sky_cache.clear()
-            _sky_net_version = version
-            _sky_last_backend = None
-            _sky_adaptive_cpu_shapes.clear()
-            _sky_edge_streaks.clear()
-            _sky_disk_fingerprints.clear()
+        _sync_sky_asset_version(version)
         _sky_adaptive_cpu = _sky_gpu_requested() and shape in _sky_adaptive_cpu_shapes
         try:
             import ncnn
@@ -417,6 +621,7 @@ def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
                 _sky_cache.move_to_end(cache_key)
                 _sky_last_backend = "VulkanFP32" if gpu else "CPU"
                 _sky_result_source = "memory_cache"
+                _record_sky_cpu_identity(key, version, _sky_last_backend)
                 _record_sky_call_status()
                 return _restore_sky_mask(_sky_cache[cache_key])
             fingerprint = None
@@ -428,9 +633,10 @@ def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
                 if stored is not None:
                     _sky_last_backend = "VulkanFP32" if gpu else "CPU"
                     _sky_result_source = "disk_cache"
-                    _put_sky_mask(cache_key, stored)
+                    _put_sky_mask(cache_key, stored, known_binary=True)
+                    _record_sky_cpu_identity(key, version, _sky_last_backend)
                     _record_sky_call_status()
-                    return stored.copy()
+                    return stored
             except Exception:
                 # Disk cache failure never changes the model result.
                 pass
@@ -449,7 +655,8 @@ def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
                     _sky_edge_streaks[shape] = 0
                 _sky_last_backend = "VulkanFP32" if gpu else "CPU"
                 _sky_result_source = "inference"
-                _put_sky_mask(cache_key, mask)
+                _put_sky_mask(cache_key, mask, known_binary=True)
+                _record_sky_cpu_identity(key, version, _sky_last_backend)
                 if fingerprint is not None:
                     try:
                         from semantic_mask_cache import save_mask
@@ -458,7 +665,7 @@ def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
                     except Exception:
                         pass
                 _record_sky_call_status()
-                return mask.copy()
+                return mask
             except Exception as error:
                 _close_sky_net("VulkanFP32" if gpu else "CPU")
                 _sky_last_backend = None
@@ -488,7 +695,8 @@ def alignment_sky_mask(rgb: np.ndarray) -> np.ndarray | None:
     mask = detection_sky_mask(rgb)
     if mask is None:
         return None
-    return cv2.bitwise_and(mask, ((rgb.max(axis=2) > 1) * 255).astype(np.uint8))
+    from valid_pixels import valid_pixel_mask
+    return cv2.bitwise_and(mask, valid_pixel_mask(rgb))
 
 
 def write_alignment_sky_sidecar(rgb: np.ndarray, proxy: Path) -> None:
@@ -567,7 +775,8 @@ def smoke_report() -> dict:
         if not isinstance(real_candidates, PretrainedTrails):
             raise RuntimeError("真实照片 MetDetPy 推理未完成")
         semantic = detection_sky_mask(rgb)
-        valid = rgb.max(axis=2) > 1
+        from valid_pixels import valid_pixel_mask
+        valid = valid_pixel_mask(rgb) > 0
         report["real_image"] = {
             "path": str(path), "shape": list(rgb.shape),
             "sky_restriction": "skyseg" if semantic is not None else "unrestricted_valid_image",
@@ -714,11 +923,14 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *
     if valid_region is None:
         valid_region = detection_sky_mask(rgb)
     h, w = rgb.shape[:2]
-    valid = rgb.max(axis=2) > 1
     if valid_region is not None:
-        sky = cv2.resize(valid_region.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        region = valid_region.astype(np.uint8, copy=False)
+        if region.ndim != 2 or region.shape != (h, w):
+            region = cv2.resize(region, (w, h), interpolation=cv2.INTER_NEAREST)
+        sky = region > 0
     else:
-        sky = valid
+        from valid_pixels import valid_pixel_mask
+        sky = valid_pixel_mask(rgb) > 0
     version = _asset_version("manifest.json", "yolov5s_v2.onnx")
     model = screening_model if screening_model is not None else _meteor_net
     key = (_meteor_cache_identity(model, version), _key(rgb), _key(sky))
@@ -730,10 +942,12 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *
             if version != _meteor_net_version:
                 _meteor_net = None
                 _meteor_cache.clear()
+                _meteor_disk_fingerprints.clear()
                 _meteor_net_version = version
             if key in _meteor_cache:
                 _meteor_cache.move_to_end(key)
                 values, evidence = _meteor_cache[key]
+                _meteor_cache_counts["hits"] += 1
                 return PretrainedTrails(values, evidence)
         try:
             if screening_model is None and _meteor_net is None:
@@ -743,7 +957,37 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *
                                        multiscale_partition=2, providers_key="cpu")
                 _log_once("meteor-ready", "流星候选：MetDetPy，CPU 离线推理；分类结果需复核")
             model = screening_model if screening_model is not None else _meteor_net
-            boxes, predictions = model.forward(np.ascontiguousarray(rgb[..., ::-1]))
+            disk_cache = disk_key = None
+            try:
+                from persistent_cache import get_cache
+                disk_cache = get_cache()
+                if disk_cache.reason in {"ready", "low_space_readonly", "over_budget"}:
+                    fingerprint = _meteor_disk_fingerprint(model, version)
+                    disk_key = _meteor_disk_key(fingerprint, key[1], key[2])
+                    stored = disk_cache.get("meteor_single_frame_v1", disk_key)
+                    if stored is not None:
+                        values, evidence = _decode_meteor_result(stored, w, h)
+                        with _meteor_lock:
+                            _put(_meteor_cache, key, (values, evidence), 128)
+                            _meteor_cache_counts["hits"] += 1
+                        return PretrainedTrails(values, evidence)
+            except Exception:
+                # A disabled, damaged or unavailable cache cannot alter inference.
+                disk_cache = disk_key = None
+            with _meteor_lock:
+                _meteor_cache_counts["misses"] += 1
+                _meteor_cache_counts["forwards"] += 1
+            # The bundled YOLOModel converts public BGR inputs back to RGB
+            # before its FP32 preprocessing. A channel-reversed view avoids an
+            # otherwise redundant full-frame uint8 copy; other model adapters
+            # retain their original contiguous BGR input contract.
+            if type(model).__name__ == "YOLOModel" and getattr(model, "input_color_order", None) == "rgb":
+                model_input = rgb[..., ::-1]
+            else:
+                model_input = np.ascontiguousarray(rgb[..., ::-1])
+            boxes, predictions = model.forward(model_input)
+            if getattr(model, "last_forward_complete", True) is False:
+                raise RuntimeError("MetDetPy model forward incomplete")
             values, evidence = [], {}
             proposals = sorted(zip(boxes, predictions), key=lambda item: float(np.max(item[1])), reverse=True)
             for raw_box, scores in proposals:
@@ -763,7 +1007,8 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *
                 start, end = line
                 samples = np.rint(np.linspace(start, end, max(16, int(np.linalg.norm(np.subtract(end, start)))))).astype(int)
                 sx, sy = np.clip(samples[:, 0], 0, w - 1), np.clip(samples[:, 1], 0, h - 1)
-                if float(valid[sy, sx].mean()) < .95 or float(sky[sy, sx].mean()) < .6:
+                if (float((rgb[sy, sx].max(axis=1) > 1).mean()) < .95
+                        or float(sky[sy, sx].mean()) < .6):
                     continue
                 # Do not silently drop a meteor because the image-only network
                 # calls it a plane. Keep it below the default automatic threshold.
@@ -785,6 +1030,12 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *
             evidence = {(a, b): evidence[(a, b)] for a, b, _ in values}
             with _meteor_lock:
                 _put(_meteor_cache, key, (tuple(values), evidence), 128)
+            if disk_cache is not None and disk_key is not None:
+                try:
+                    disk_cache.put("meteor_single_frame_v1", disk_key,
+                                   _encode_meteor_result(values, evidence))
+                except Exception:
+                    pass
             return PretrainedTrails(values, evidence)
         except Exception as error:
             _log_once("meteor-fallback", f"MetDetPy 不可用，使用原候选算法：{error}")

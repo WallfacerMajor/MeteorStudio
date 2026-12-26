@@ -88,6 +88,8 @@ def icon_image(key, size=22, color='#dce2e6'):
     elif key in ('search','search_all'):
         oval((3,3,16,16));line([(15,15),(21,21)])
         if key=='search_all':line([(5,9),(14,9)]);line([(9.5,5),(9.5,14)])
+    elif key == 'filter':
+        line([(3,5),(21,5),(14,13),(14,20),(10,18),(10,13),(3,5)])
     elif key in ('open','folder'):
         line([(3,19),(3,6),(9,6),(11,9),(21,9),(18,19),(3,19)])
         if key=='open':line([(7,14),(17,14)]);line([(12,11),(12,17)])

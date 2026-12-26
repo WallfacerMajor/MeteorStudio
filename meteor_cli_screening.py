@@ -1,7 +1,6 @@
 """Headless access to the desktop screening worker and its resumable checkpoint."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
 import os
 import shutil
@@ -14,7 +13,7 @@ def analyze(payload: dict) -> dict:
     from meteor_screening_core import (discover_screening_sources, sort_screening_sources,
                                   screening_sequence_signature, screening_model_signature,
                                   load_screening_checkpoint, run_screening_analysis,
-                                  SCREENING_ALGORITHM_VERSION)
+                                  SCREENING_ALGORITHM_VERSION, screening_json_default)
 
     source = Path(payload["source_dir"]).expanduser().resolve()
     if not source.is_dir():
@@ -44,24 +43,28 @@ def analyze(payload: dict) -> dict:
     checkpoint_path = folder / "analysis_checkpoint.json"
     if resume is not None:
         shutil.copy2(resume, checkpoint_path)
-    events = []
+    terminal = None
+    def capture_terminal(event: tuple) -> None:
+        nonlocal terminal
+        if event[0] == "analysis_finished":
+            terminal = (*event[:4], None, *event[5:])
+        elif event[0] == "analysis_error":
+            terminal = event
     run_screening_analysis(source, 1, str(source), CancellationToken("cli-analysis", 1),
-                           mode, checkpoint_path, events.append, 128 << 20)
-    failed = next((item for item in events if item[0] == "analysis_error"), None)
-    if failed:
-        raise ValueError(f"分析失败：{failed[3]}")
-    completed = next((item for item in events if item[0] == "analysis_finished"), None)
-    if completed is None:
+                           mode, checkpoint_path, capture_terminal, 128 << 20)
+    if terminal is not None and terminal[0] == "analysis_error":
+        raise ValueError(f"分析失败：{terminal[3]}")
+    if terminal is None:
         raise RuntimeError("分析未产生完成结果")
-    results, _cache, decode_errors, stats = completed[3:7]
+    results, _cache, decode_errors, stats = terminal[3:7]
     result_file = folder / "screening_results.json"
     result_file.write_text(json.dumps({
         "format": "meteor-screening-results-v1",
         "source_dir": str(source), "analysis_mode": mode,
         "algorithm_version": SCREENING_ALGORITHM_VERSION,
-        "results": [asdict(item) for item in results],
+        "results": results,
         "decode_errors": decode_errors, "stats": stats,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2, default=screening_json_default), encoding="utf-8")
     errors = [*decode_errors, *(stats.get("analysis_errors") or []),
               *(stats.get("refine_errors") or [])]
     status = "partial" if errors else "complete"

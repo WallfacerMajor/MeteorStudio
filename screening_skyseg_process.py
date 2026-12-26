@@ -1,10 +1,11 @@
-"""One bounded SkySeg child for overlapping RAW decode and model inference."""
+"""Bounded SkySeg children for overlapping CPU masks and model inference."""
 from __future__ import annotations
 
 import multiprocessing as mp
 import os
 import queue
 import threading
+import time
 from concurrent.futures import Future, InvalidStateError
 
 
@@ -16,7 +17,23 @@ def _skyseg_child(connection) -> None:
         fake = os.environ.get("METEOR_SKYSEG_PROCESS_TEST_FAKE") == "1"
         if not fake:
             import pretrained_detection as sky
+            once_seconds = 0.0
+            once_count = 0
+            original_once = sky._sky_mask_once
+            def timed_once(*args, **kwargs):
+                nonlocal once_seconds, once_count
+                started = time.monotonic()
+                try:
+                    return original_once(*args, **kwargs)
+                finally:
+                    once_seconds += time.monotonic() - started
+                    once_count += 1
+            sky._sky_mask_once = timed_once
             sky._log_once = lambda *_args: None
+            # These workers live only for one screening run. Their result
+            # masks also travel back to the parent and are persisted when the
+            # cache volume permits, so retain only a small recent window here.
+            sky._sky_cache_budget = 8 << 20
             # Keep a single model in this long-lived child. sky_mask chooses
             # CPU or the opt-in Vulkan FP32 backend and handles device loss.
         connection.send(("ready", os.getpid()))
@@ -24,19 +41,27 @@ def _skyseg_child(connection) -> None:
             message = connection.recv()
             if message is None:
                 return
-            job_id, rgb = message
+            job_id, rgb, *provided = message
+            precomputed_key = provided[0] if provided else None
             try:
                 delay = os.environ.get("METEOR_SKYSEG_PROCESS_TEST_DELAY")
                 if delay:
-                    import time
                     time.sleep(float(delay))
                 if os.environ.get("METEOR_SKYSEG_PROCESS_TEST_FAIL") == "1":
                     raise RuntimeError("injected SkySeg child failure")
-                mask = ((rgb[:, :, 0] > 127).astype("uint8") * 255) if fake else sky.sky_mask(rgb)
+                if not fake:
+                    once_seconds = 0.0
+                    once_count = 0
+                call_started = time.monotonic()
+                mask = ((rgb[:, :, 0] > 127).astype("uint8") * 255) if fake else sky.sky_mask(
+                    rgb, _precomputed_key=precomputed_key)
                 if mask is None:
                     raise RuntimeError("SkySeg unavailable in child")
+                call_seconds = time.monotonic() - call_started
                 status = {"actual": "fake", "strategy": "fake"} if fake else sky.skyseg_runtime_status()
-                connection.send(("result", job_id, mask, status))
+                identity = None if fake else sky.skyseg_last_cpu_identity()
+                connection.send(("result", job_id, mask, status, identity, call_seconds,
+                                 0.0 if fake else once_seconds, 0 if fake else once_count))
             except Exception as exc:
                 connection.send(("error", job_id, f"{type(exc).__name__}: {exc}"))
     except (EOFError, BrokenPipeError):
@@ -50,10 +75,27 @@ def _skyseg_child(connection) -> None:
         connection.close()
 
 
+def _skyseg_child_scheduled(connection, worker_index: int, worker_count: int) -> None:
+    from skyseg_child_env import configure_skyseg_child_openblas
+    configure_skyseg_child_openblas()
+    # A Windows hybrid CPU may schedule these sustained OpenMP workers on
+    # efficiency cores under contention. This hint changes only this child;
+    # unavailable APIs, pre-existing restrictions, and homogeneous CPUs keep
+    # the operating system's original scheduling policy.
+    if os.environ.get("METEOR_SKYSEG_CPUSETS_DISABLE") != "1":
+        try:
+            from skyseg_cpu_sets import prefer_fast_cores
+            prefer_fast_cores(worker_index, worker_count)
+        except Exception:
+            pass
+    _skyseg_child(connection)
+
+
 class SkySegProcessPool:
     """Spawn one child lazily; a supervisor owns all IPC and Future resolution."""
 
-    def __init__(self, max_pending: int = 2, timeout: float = 20.0):
+    def __init__(self, max_pending: int = 2, timeout: float = 20.0,
+                 worker_index: int = 0, worker_count: int = 1):
         self._jobs: queue.Queue = queue.Queue(maxsize=max(1, max_pending))
         self._timeout = timeout
         self._closing = threading.Event()
@@ -69,6 +111,8 @@ class SkySegProcessPool:
         self._tasks_completed = 0
         self._backend: str | None = None
         self._last_status: dict | None = None
+        self._worker_index = worker_index
+        self._worker_count = worker_count
 
     @property
     def backend(self) -> str | None:
@@ -119,6 +163,7 @@ class SkySegProcessPool:
             self._next_id += 1
             job_id = self._next_id
         try:
+            future.skyseg_submitted_at = time.monotonic()
             self._jobs.put_nowait((job_id, rgb, future))
         except queue.Full:
             future.set_exception(RuntimeError("SkySeg process queue full"))
@@ -140,7 +185,9 @@ class SkySegProcessPool:
         try:
             context = mp.get_context("spawn")
             parent, child = context.Pipe()
-            process = context.Process(target=_skyseg_child, args=(child,), name="MeteorStudio-SkySeg")
+            process = context.Process(target=_skyseg_child_scheduled,
+                                      args=(child, self._worker_index, self._worker_count),
+                                      name="MeteorStudio-SkySeg")
             process.daemon = True
             with self._stop_lock:
                 if self._aborting.is_set():
@@ -170,10 +217,71 @@ class SkySegProcessPool:
                 if not future.set_running_or_notify_cancel():
                     active = None
                     continue
-                parent.send((job_id, rgb))
+                picked_at = time.monotonic()
+                queue_seconds = max(0.0, picked_at - future.skyseg_submitted_at)
+                transfer_rgb = rgb
+                precomputed_key = None
+                if os.environ.get("METEOR_SKYSEG_PROCESS_TEST_FAKE") != "1":
+                    try:
+                        import numpy as np
+                        import pretrained_detection as sky
+                        if sky.skyseg_cpu_memory_ready():
+                            # The queue's caller can still own a mutable array.
+                            # Hash and send the same private snapshot.
+                            transfer_rgb = np.array(rgb, copy=True, order="C")
+                            precomputed_key, cached = sky.skyseg_cpu_memory_lookup(transfer_rgb)
+                            if cached is not None:
+                                future.skyseg_timings = {
+                                    "dispatch_queue_seconds": queue_seconds,
+                                    "parent_preprocess_seconds": time.monotonic() - picked_at,
+                                    "ipc_roundtrip_seconds": 0.0,
+                                    "child_sky_mask_call_seconds": 0.0,
+                                    "parent_ipc_residual_seconds": 0.0,
+                                    "child_call_count": 0, "memory_cache_hit_count": 1,
+                                    "child_sky_mask_once_seconds": 0.0,
+                                    "child_sky_mask_once_count": 0,
+                                    "child_memory_cache_hit_count": 0,
+                                    "child_disk_cache_hit_count": 0,
+                                }
+                                self._last_status = {
+                                    "requested": "CPU", "actual": "CPU", "strategy": "CPU",
+                                    "edge_verified_cpu": False, "adaptive_cpu": False,
+                                    "result_source": "memory_cache", "gpu_executed": False,
+                                    "device_failure": False, "gpu_unavailable": False,
+                                }
+                                self._backend = "CPU"
+                                future.skyseg_status = dict(self._last_status)
+                                self._finish(future, result=cached)
+                                active = None
+                                continue
+                    except Exception:
+                        # Cache reuse is optional; child inference remains authoritative.
+                        transfer_rgb, precomputed_key = rgb, None
+                preprocess_seconds = time.monotonic() - picked_at
+                ipc_started = time.monotonic()
+                parent.send((job_id, transfer_rgb, precomputed_key))
                 if not parent.poll(self._timeout):
                     raise TimeoutError("SkySeg inference timed out")
                 message = parent.recv()
+                ipc_seconds = time.monotonic() - ipc_started
+                child_seconds = (float(message[5]) if message[0] == "result" and len(message) > 5 else 0.0)
+                future.skyseg_timings = {
+                    "dispatch_queue_seconds": queue_seconds,
+                    "parent_preprocess_seconds": preprocess_seconds,
+                    "ipc_roundtrip_seconds": ipc_seconds,
+                    "child_sky_mask_call_seconds": child_seconds,
+                    "parent_ipc_residual_seconds": max(0.0, ipc_seconds - child_seconds),
+                    "child_call_count": int(message[0] == "result"),
+                    "memory_cache_hit_count": 0,
+                    "child_sky_mask_once_seconds": float(message[6]) if len(message) > 6 else 0.0,
+                    "child_sky_mask_once_count": int(message[7]) if len(message) > 7 else 0,
+                    "child_memory_cache_hit_count": int(
+                        message[0] == "result" and isinstance(message[3], dict)
+                        and message[3].get("result_source") == "memory_cache"),
+                    "child_disk_cache_hit_count": int(
+                        message[0] == "result" and isinstance(message[3], dict)
+                        and message[3].get("result_source") == "disk_cache"),
+                }
                 if message[0] == "error":
                     self._finish(future, error=RuntimeError(message[2]))
                 elif message[0] == "result" and message[1] == job_id:
@@ -181,6 +289,14 @@ class SkySegProcessPool:
                     self._last_status = dict(status) if isinstance(status, dict) else {"actual": status}
                     self._backend = self._last_status.get("actual")
                     future.skyseg_status = dict(self._last_status)
+                    if (len(message) > 4 and message[4] is not None
+                            and getattr(message[2], "shape", None) == tuple(rgb.shape[:2])):
+                        try:
+                            import pretrained_detection as sky
+                            sky.skyseg_adopt_child_cpu_mask(message[2], self._last_status,
+                                                            message[4])
+                        except Exception:
+                            pass
                     self._finish(future, result=message[2])
                     self._tasks_completed += 1
                 else:
@@ -237,6 +353,166 @@ class SkySegProcessPool:
             thread.join(timeout=max(5.0, 2 * self._timeout))
             if thread.is_alive():
                 self.abort()
+
+
+class SkySegProcessGroup:
+    """A bounded FIFO shared by children; each child holds one active frame."""
+
+    _finish = staticmethod(SkySegProcessPool._finish)
+
+    def __init__(self, workers: int, max_pending_per_worker: int = 2):
+        count = max(1, min(3, int(workers)))
+        self.pools = [SkySegProcessPool(max_pending=1)
+                      for _ in range(count)]
+        for index, pool in enumerate(self.pools):
+            if isinstance(pool, SkySegProcessPool):
+                pool._worker_index = index
+                pool._worker_count = count
+        self.worker_count = len(self.pools)
+        self._capacity = count * max(1, int(max_pending_per_worker))
+        self._slots = threading.BoundedSemaphore(self._capacity)
+        self._jobs: queue.Queue = queue.Queue(maxsize=self._capacity)
+        self._threads: list[threading.Thread] = []
+        self._started = False
+        self._threads_ready = threading.Event()
+        self._lock = threading.Lock()
+        self._closing = threading.Event()
+        self._aborting = threading.Event()
+
+    @property
+    def tasks_completed(self) -> int:
+        return sum(pool.tasks_completed for pool in self.pools)
+
+    @property
+    def child_pids(self) -> list[int]:
+        return [pool.child_pid for pool in self.pools if pool.child_pid is not None]
+
+    def start(self) -> None:
+        # A stage may be entirely cached; defer even supervisor threads.
+        pass
+
+    def _start_workers(self) -> None:
+        with self._lock:
+            if self._started or self._closing.is_set():
+                return
+            self._started = True
+            self._threads_ready.clear()
+            for index in range(self.worker_count):
+                thread = threading.Thread(target=self._run_worker, args=(index,),
+                                          name=f"skyseg-group-{index}", daemon=True)
+                self._threads.append(thread)
+        try:
+            for thread in self._threads:
+                thread.start()
+        finally:
+            self._threads_ready.set()
+
+    def submit(self, rgb) -> Future:
+        future = Future()
+        if not self._slots.acquire(blocking=False):
+            future.set_exception(RuntimeError("SkySeg process queue full"))
+            return future
+        self._start_workers()
+        closed = False
+        unavailable = False
+        with self._lock:
+            if self._closing.is_set():
+                self._slots.release()
+                closed = True
+            elif all(pool.failed is not None for pool in self.pools):
+                self._slots.release()
+                unavailable = True
+            else:
+                self._jobs.put_nowait((rgb, future, time.monotonic()))
+        if closed:
+            future.set_exception(RuntimeError("SkySeg process group closed"))
+        elif unavailable:
+            future.set_exception(RuntimeError("SkySeg process group unavailable"))
+        return future
+
+    def _run_worker(self, index: int) -> None:
+        pool = self.pools[index]
+        while not self._aborting.is_set():
+            if pool.failed is not None:
+                break
+            try:
+                rgb, future, submitted_at = self._jobs.get(timeout=0.05)
+            except queue.Empty:
+                if self._closing.is_set():
+                    break
+                continue
+            if future.cancelled():
+                self._slots.release()
+                del rgb
+                continue
+            requeued = False
+            try:
+                if not future.running() and not future.set_running_or_notify_cancel():
+                    continue
+                picked_at = time.monotonic()
+                inner = pool.submit(rgb)
+                mask = inner.result()
+                timing = dict(getattr(inner, "skyseg_timings", {}))
+                timing["dispatch_queue_seconds"] = (
+                    timing.get("dispatch_queue_seconds", 0.0)
+                    + max(0.0, picked_at - submitted_at))
+                future.skyseg_timings = timing
+                future.skyseg_status = getattr(inner, "skyseg_status", None)
+                self._finish(future, result=mask)
+            except Exception as exc:
+                with self._lock:
+                    if (pool.failed is not None and not self._closing.is_set()
+                            and any(other.failed is None for j, other in enumerate(self.pools)
+                                    if j != index)):
+                        # A crashed child owns no queued frames. A healthy
+                        # child receives the same Future through the FIFO.
+                        self._jobs.put_nowait((rgb, future, submitted_at))
+                        requeued = True
+                if requeued:
+                    break
+                self._finish(future, error=exc)
+            finally:
+                if not requeued and (future.done() or future.cancelled()):
+                    self._slots.release()
+                del rgb
+        if not any(pool.failed is None for pool in self.pools):
+            self._drain(RuntimeError("SkySeg process group unavailable"))
+
+    def _drain(self, error: Exception) -> None:
+        while True:
+            try:
+                _rgb, future, _submitted = self._jobs.get_nowait()
+            except queue.Empty:
+                break
+            self._slots.release()
+            self._finish(future, error=error)
+
+    def abort(self) -> None:
+        with self._lock:
+            self._closing.set()
+            self._aborting.set()
+        self._drain(RuntimeError("SkySeg process group closed"))
+        if self._started:
+            self._threads_ready.wait()
+        for pool in self.pools:
+            pool.abort()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=3.0)
+
+    def close(self, cancel: bool = False) -> None:
+        if cancel:
+            self.abort()
+            return
+        with self._lock:
+            self._closing.set()
+        if self._started:
+            self._threads_ready.wait()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=30.0)
+        for pool in self.pools:
+            pool.close()
 
 
 def run_packaged_smoke(report_path: str, source_path: str) -> int:

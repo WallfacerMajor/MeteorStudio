@@ -62,10 +62,20 @@ def save_mask(input_digest: str, shape: tuple[int, int], model_fingerprint: str,
     key = _identity(input_digest, shape, model_fingerprint, backend)
     if key is None or mask.shape != tuple(shape) or mask.dtype != np.uint8:
         return False
+    cache = get_cache()
+    # sky_mask calls load_mask first, which refreshes this state. Only retry a
+    # blocked cache here so recovered disk space can resume writes. The final
+    # put still checks the live free-space reserve and ownership before writing.
+    if getattr(cache, "reason", "ready") != "ready":
+        refresh = getattr(cache, "_refresh_space_state", None)
+        if refresh is not None:
+            refresh()
+        if getattr(cache, "reason", "ready") != "ready":
+            return False
     if not np.any(mask) or not np.all((mask == 0) | (mask == 255)):
         return False
-    packed = np.packbits((mask != 0).ravel()).tobytes()
+    packed = np.packbits(mask.ravel()).tobytes()
     blob = _MAGIC + struct.pack(">II", *shape) + zlib.compress(packed, 6)
     if len(blob) > _MAX_BLOB:
         return False
-    return get_cache().put(_NAMESPACE, key, blob)
+    return cache.put(_NAMESPACE, key, blob)

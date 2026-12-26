@@ -1517,7 +1517,8 @@ def detect_trails(
         from pretrained_detection import detection_sky_mask
         valid_region = detection_sky_mask(source)
         if valid_region is None:
-            valid_region = ((source.max(axis=2) > 1) * 255).astype(np.uint8)
+            from valid_pixels import valid_pixel_mask
+            valid_region = valid_pixel_mask(source)
     from pretrained_detection import detect_pretrained
     pretrained = detect_pretrained(source, valid_region)
     if pretrained is not None:
@@ -3416,7 +3417,12 @@ def export_composite_layers(
                                                   (height, width)), unique_sources),
             ))
         aligned16, original16 = decoded[source_path], decoded[original_path]
-        result = base if combined and combined_result is not None else base.copy()
+        # With zero base exposure in separate mode, the exported base is owned
+        # by this item. The compositor reads its clean ROI before the only
+        # write below, so a second full 16-bit frame has no purpose.
+        result = (base if (combined and combined_result is not None)
+                  or (native_reader and not combined and abs(float(base_exposure_ev)) < 1e-6)
+                  else base.copy())
         try:
                 composed_crop, mask_crop = compose_source_roi(
                 aligned16, original16,

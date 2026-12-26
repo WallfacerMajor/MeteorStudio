@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import OrderedDict
 
 _OWNER = "MeteorStudio analysis cache v1\n"
 _DB = "entries.sqlite3"
@@ -22,6 +23,7 @@ _LOCK = threading.RLock()
 _INSTANCE = None
 _SIGNATURE = None
 _MAX_ENTRY = 512 * 1024
+_SCREENING_MEMORY_LIMIT = 12 * 1024 * 1024
 
 
 def _app_home() -> Path:
@@ -148,8 +150,17 @@ def make_file_key(path, *, algorithm: str, parameters=None, companions=(), full_
         with source.open("rb") as stream:
             if full_content:
                 digest = hashlib.sha256()
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
+                if st.st_size <= 1024 * 1024:
+                    # Small JPG/PNG and sidecars retain the original read path.
+                    for block in iter(lambda: stream.read(256 * 1024), b""):
+                        digest.update(block)
+                else:
+                    # Reuse one bounded buffer across a large RAW/TIFF read.
+                    # Short reads are hashed exactly; zero marks EOF.
+                    block = bytearray(1024 * 1024)
+                    view = memoryview(block)
+                    while size := stream.readinto(block):
+                        digest.update(view[:size])
             else:
                 digest = hashlib.sha256()
                 for offset in (0, st.st_size // 4, st.st_size // 2,
@@ -173,6 +184,8 @@ class PersistentCache:
         self.path = Path(settings["directory"])
         self.reason = "disabled" if settings["disabled"] else "ready"
         self.hits = self.misses = self.skips = 0
+        self._screening_memory: OrderedDict[str, bytes] = OrderedDict()
+        self._screening_memory_bytes = 0
         if self.reason == "ready":
             self._prepare()
 
@@ -301,6 +314,60 @@ class PersistentCache:
     def put(self, namespace: str, key: str, data: bytes) -> bool:
         return self.put_many(namespace, {key: data}) == 1
 
+    @staticmethod
+    def _screening_memory_size(key: str, data: bytes) -> int:
+        # Account for keys and a conservative per-entry Python container cost.
+        return len(key.encode("utf-8")) + len(data) + 128
+
+    def screening_memory_get_many(self, keys) -> dict[str, bytes]:
+        """Read only low-space screening results kept by this cache instance."""
+        with _LOCK:
+            self._refresh_space_state()
+            if self.reason not in {"low_space", "low_space_readonly"} or self.settings["disabled"]:
+                self._clear_screening_memory()
+                return {}
+            found = {}
+            for key in dict.fromkeys(keys):
+                if self._valid("screening-raw-v1", key) and key in self._screening_memory:
+                    found[key] = self._screening_memory[key]
+                    self._screening_memory.move_to_end(key)
+            return found
+
+    def screening_memory_put_many(self, entries: dict[str, bytes]) -> int:
+        """Keep small serialized screening results in RAM when disk is read-only."""
+        with _LOCK:
+            self._refresh_space_state()
+            if self.reason not in {"low_space", "low_space_readonly"} or self.settings["disabled"]:
+                self._clear_screening_memory()
+                return 0
+            added = 0
+            for key, data in entries.items():
+                if not (self._valid("screening-raw-v1", key) and isinstance(data, bytes)
+                        and len(data) <= _MAX_ENTRY):
+                    continue
+                size = self._screening_memory_size(key, data)
+                if size > _SCREENING_MEMORY_LIMIT:
+                    continue
+                previous = self._screening_memory.pop(key, None)
+                if previous is not None:
+                    self._screening_memory_bytes -= self._screening_memory_size(key, previous)
+                self._screening_memory[key] = data
+                self._screening_memory_bytes += size
+                added += 1
+                while self._screening_memory_bytes > _SCREENING_MEMORY_LIMIT:
+                    old_key, old_data = self._screening_memory.popitem(last=False)
+                    self._screening_memory_bytes -= self._screening_memory_size(old_key, old_data)
+            return added
+
+    def _clear_screening_memory(self) -> None:
+        self._screening_memory.clear()
+        self._screening_memory_bytes = 0
+
+    def screening_memory_stats(self) -> dict[str, int]:
+        with _LOCK:
+            return {"entries": len(self._screening_memory),
+                    "bytes": self._screening_memory_bytes}
+
     def get_many(self, namespace: str, keys) -> dict[str, bytes]:
         self._refresh_space_state()
         keys = list(dict.fromkeys(keys))
@@ -392,9 +459,12 @@ class PersistentCache:
 
     def clear(self) -> dict:
         """Delete only rows in the verified owned database; reclaim empty pages."""
+        with _LOCK:
+            memory_cleared = bool(self._screening_memory)
+            self._clear_screening_memory()
         self._refresh_space_state()
         if self.reason not in {"ready", "disabled", "over_budget", "low_space_readonly"} or not (self.path / _DB).is_file():
-            return {**self.stats(), "cleared": False}
+            return {**self.stats(), "cleared": memory_cleared}
         cleared = False
         try:
             low_space = shutil.disk_usage(self.path).free < self.settings["min_free_bytes"] + 1024 * 1024

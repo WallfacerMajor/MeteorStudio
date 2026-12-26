@@ -74,7 +74,10 @@ def _ffmpeg_frames(command: list[str], width: int, height: int,
                     break
                 if len(block) != size:
                     raise RuntimeError('视频解码产生了不完整帧')
-                yield np.frombuffer(block, dtype=np.uint8).reshape(height, width).copy()
+                # read() owns a new immutable bytes object for each frame. The
+                # array keeps it alive while scan windows retain earlier frames;
+                # copying it here only adds another full-frame allocation.
+                yield np.frombuffer(block, dtype=np.uint8).reshape(height, width)
             code = process.wait()
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError('扫描已取消')

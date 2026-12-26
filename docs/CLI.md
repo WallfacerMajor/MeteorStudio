@@ -32,7 +32,15 @@ python -m meteor_accel cli run photo.analyze --input analyze.json
 
 默认的加速入口使用 DirectML 运行 MetDetPy 流星检测，SkySeg 天空分割仍使用 CPU。`status --verify-model` 中的 `gpu_active` 说明 MetDetPy 的实际设备。查询状态时没有分析照片，不能据此判断 SkySeg 的实际设备。
 
-对于大批量 JPEG 和 PNG，程序先核对断点和持久缓存。待算帧数达到 24 张、可用内存至少 3 GiB、DirectML 模型确实可用且 CPU 天空分割已就绪时，独立进程可同时准备后续画面的天空蒙版。任务队列最多保留两帧。整批复用或只补算少量照片时无需启动这个子进程。`stats.incremental_cache.sky_process_jobs` 记录交给天空分割子进程完成的任务数。
+程序先核对断点和缓存。待算帧数达到 24 张、可用内存至少 3 GiB、DirectML 模型确实可用且 CPU 天空分割已就绪时，程序可用独立进程准备后续画面的天空蒙版。进程数按待算数量和可用内存调整，每个进程最多排队两帧。大量 RAW 会为精查解码预留更多内存。初筛可直接读取相机内嵌预览，精查仍按原模式读取传感器数据。整批复用或只补算少量照片时无需启动子进程。返回值 `stats.incremental_cache` 中的 `sky_process_workers`、`sky_process_jobs` 分别记录进程数和完成的任务数。
+
+同一个应用进程内，CPU 分割子进程退出后，主进程仍可在已有的 64 MiB 内存预算中保留近期天空蒙版。后续工作流可复用图像像素、模型和后端一致的结果。直接命中主进程内存的任务不计入 `sky_process_jobs`。此项复用无需写入磁盘，独立启动的两次 CLI 命令不能共享这块内存。
+
+在支持的 Windows 混合架构处理器上，SkySeg 子进程会优先使用性能核。程序会尊重现有的处理器限制。若要用系统原有调度进行对照，可在启动前设置环境变量 `METEOR_SKYSEG_CPUSETS_DISABLE=1`。其他平台继续由操作系统调度。
+
+Windows 的 SkySeg 子进程会在首次导入 NumPy 前为自身设置 `OPENBLAS_NUM_THREADS=1`，减少额外线程的内存预留。已经配置过该变量时沿用原值。此设置不影响主程序、其他应用和 ncnn 分割自身的线程数。
+
+标准两阶段初筛在 DirectML 可用且至少有两个 SkySeg 子进程时，会在当前批次提交后提前处理后续最多 6 张已解码的照片。Windows 上还会结合系统剩余可提交内存决定并发数。在没有已启动子进程的情况下，新开 1、2、3 个分割进程分别要求至少剩余 4、7、9 GiB 的可提交内存。可用物理内存、素材规模和 RAW 解码预算仍可能进一步降低进程数。该检查不会改变系统分页文件设置，无法限制其他应用的内存占用。
 
 在支持 Vulkan 的 Windows 设备上，可以显式试用 `python -m meteor_accel --experimental-sky-vulkan gui`。命令行写法是 `python -m meteor_accel --experimental-sky-vulkan cli run photo.analyze --input analyze.json`。该路径关闭 Vulkan 半精度运算。在最终尺寸的天空概率接近判定阈值时，程序让 CPU 复核；相同画幅连续触发复核时会切回 CPU。某些夜景序列会因此比默认路径慢。设备不可用、驱动不兼容或出现异常时，使用默认 CPU 分割路径。
 
@@ -59,9 +67,15 @@ python -m meteor_cli describe cache.configure
 
 当可用空间不足时，已存在的缓存库会显示“空间不足，只读（暂停写入）”。此时 `cache.status` 返回 `reason=low_space_readonly`、`readable=true` 和 `writable=false`。命中时可以继续读取，缺失的结果照常计算，空间恢复后可以继续写入。尚无缓存库时会跳过创建。
 
+空间不足且缓存已启用时，未能写入磁盘的单帧筛片结果可以在同一进程内复用。按序列化数据、键和每条记录的估算开销合计，预算为 12 MiB，优先淘汰最近最少使用的记录。这里不存照片像素，模型、解码缓冲等另计。`stats.incremental_cache.memory_hits` 记录本批从该缓冲命中的次数，`memory_bytes` 为其计量字节数。退出应用后这部分结果随进程释放。两次独立启动 CLI 不能共享它。同一桌面进程或一次 `workflow.run` 中可复用。关闭缓存会禁用这项功能，清理当前缓存也会清除同进程的这些记录。
+
 对于重复执行的 `photo.analyze`，每批先校验输入文件内容及配对关系。单帧结果取决于本帧、前后各最多 3 帧、分析模式和模型环境。插入、删除或更换一张照片时，受影响的邻域会重新分析，整组重复轨迹判断也会更新。完整内容校验仍需要读盘，尤其是大批量 RAW。重算过程不依赖上一次的输出目录。可在返回的 `stats.incremental_cache` 中分别检查初筛与精查的命中、重算和解码计数。断点文件仍用于续跑指定的分析任务。
 
 程序还可复用相同输入、同一模型和后端生成的全尺寸二值天空蒙版。蒙版在最终尺寸完成分类后才无损压缩，不缓存原片。更换模型、设备或输入会使相关条目失效。空间不足、缓存已淘汰或校验失败时会回到正常计算。磁盘缓存与下文的内存像素缓存分别计量。
+
+筛片和合成还可以共享单张照片的模型轨迹、置信度和检测框。程序核对实际 RGB 像素、检测范围、模型、处理版本和推理后端。DirectML 与 CPU 结果各自存储。相邻照片变化时，未改动照片可复用模型结果，再用新邻帧重新计算时序判断。人工标签不会进入模型结果缓存。
+
+在 `stats.incremental_cache` 中查看 `model_hits`、`model_misses`、`model_forwards`，可区分模型复用、查询未命中和实际调用单帧检测的次数。这三个计数取当前进程在任务前后的差值，同一进程并发分析时可能包含其他任务的调用。每次单帧检测仍按原顺序做多尺度分块推理。完整文件校验按顺序汇总结果，较大的本地批次可同时校验多个文件。查看 `identity_bytes` 与 `identity_seconds` 可估算这一步的读盘量和耗时。
 
 默认目录位于当前用户的本机缓存目录。程序不会自动切换到其他盘。命令行也可以直接传入配置，如 `python -m meteor_cli run cache.configure --json '{"max_mb":128,"disabled":false}'`。环境变量 `METEOR_CACHE_DIR`、`METEOR_CACHE_MB`、`METEOR_CACHE_MIN_FREE_GB`、`METEOR_CACHE_DISABLE` 可覆盖保存的配置。`METEOR_CACHE_CONFIG` 可指定独立配置文件，供隔离测试使用。`cache.status` 中的命中、跳过计数只统计当前进程，查看上一批的复用数量请用该次分析的 `stats.incremental_cache`。
 
@@ -150,6 +164,20 @@ python -m meteor_cli describe cache.configure
 ### 从筛选交接到合成
 
 `photo.analyze` 的 `analysis_mode` 默认使用“标准两阶段”，也可使用“快速预筛”或“最高精度”。需要断点续跑时，保留 `result.checkpoint_path`，使用相同的照片序列和分析模式，把上次的路径传给 `checkpoint_path`。程序核对照片序列、模型和算法版本后在新目录使用工作副本。断点记录的是分析进度。复核请使用 `result.result_path` 指向的候选文件。
+
+返回值 `result.stats.timings` 和结果文件中的 `stats.timings` 记录本次分析的耗时，单位为秒。恢复断点时，仅计入本次执行的工作。
+
+| 字段 | 计时范围 |
+|---|---|
+| `elapsed_seconds` | 从筛片核心开始到完成统计的实际用时。CLI 启动、前置检查和最后写出结果另计 |
+| `source_scan_wall_seconds`、`source_identity_wall_seconds` | 发现和排序素材、核对输入与缓存 |
+| `first_pass_wall_seconds`、`refine_wall_seconds` | 初筛、精查各自经过的时间，含阶段内保存断点的时间 |
+| `checkpoint_write_wall_seconds`、`checkpoint_write_count` | 保存断点累计用时和次数 |
+| `decode_worker_total_seconds`、`skyseg_wait_worker_total_seconds`、`meteor_model_call_worker_total_seconds` | 各工作线程累加的解码时间、等待天空分割结果的时间、调用流星模型的时间。并发任务可能重叠，模型调用包含等待时间 |
+
+比较批次速度时看整体用时。各线程的累计值用于定位等待原因，不能相加推算总耗时或作为 GPU 运算时间。恢复整批完成的断点时，初筛和精查的新增用时都可能为零。
+
+批量筛片默认根据可用内存和待处理照片数安排天空分割。Windows 系统盘和系统提交余量同时紧张时，程序会降低分割子进程上限。若希望为其他应用多留内存，可以在启动环境中设置 `METEOR_SKYSEG_MAX_WORKERS=1`。可选上限为 `1`、`2` 或 `3`，桌面程序和 CLI 共用。设置较高的上限仍受实际资源限制，未设置或值无效时使用自动调度。限制并发可能增加处理时间，分割模型、分辨率和检测阈值保持不变。
 
 将 `photo.analyze` 或 `photo.screen` 返回的候选文件路径传给 `photo.select`。使用候选文件中记录的原图完整路径标识照片。下例假定用户已确认这张照片的第 1 条候选是流星，候选序号从 0 开始。
 

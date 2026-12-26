@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import io
+import json
 from pathlib import Path
 import tempfile
 import concurrent.futures
@@ -63,6 +66,87 @@ class PersistentCacheTest(unittest.TestCase):
         foreign.clear()
         self.assertEqual((cache_dir / "user.txt").read_text(encoding="utf-8"), "keep")
 
+    def test_full_content_chunk_change_preserves_existing_key(self):
+        path = Path(self.temp.name) / "large.raw"
+        path.write_bytes(bytes(range(256)) * (1024 * 8 + 1))
+        st = path.stat()
+        # The previous full-content implementation read 1 MiB blocks. Its
+        # digest and cache key must remain valid with smaller bounded reads.
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        record = {"version": 1, "algorithm": "screening-input-v1",
+                  "parameters": None,
+                  "sources": [[str(path.absolute()), st.st_size, st.st_mtime_ns,
+                               st.st_ctime_ns, digest.hexdigest()]]}
+        expected = hashlib.sha256(json.dumps(
+            record, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False).encode("utf-8")).hexdigest()
+        self.assertEqual(make_file_key(path, algorithm="screening-input-v1",
+                                       full_content=True), expected)
+
+    def test_full_content_empty_tail_and_companion_keep_exact_key(self):
+        source = Path(self.temp.name) / "capture.arw"
+        companion = Path(self.temp.name) / "capture.jpg"
+        companion.write_bytes(b"preview-tail")
+        for length in (0, 1, 1024 * 1024 - 1, 1024 * 1024 + 17):
+            source.write_bytes((bytes(range(256)) * ((length + 255) // 256))[:length])
+            before = (source.stat(), companion.stat())
+            records = []
+            for path in (source, companion):
+                st = path.stat()
+                records.append([str(path.absolute()), st.st_size, st.st_mtime_ns,
+                                st.st_ctime_ns, hashlib.sha256(path.read_bytes()).hexdigest()])
+            record = {"version": 1, "algorithm": "screening-input-v1",
+                      "parameters": {"mode": "precise"}, "sources": records}
+            expected = hashlib.sha256(json.dumps(
+                record, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest()
+            self.assertEqual(make_file_key(source, algorithm="screening-input-v1",
+                                           parameters={"mode": "precise"},
+                                           companions=(companion,), full_content=True), expected)
+            self.assertEqual((source.stat(), companion.stat()), before)
+
+    def test_full_content_short_reads_and_read_failure(self):
+        source = Path(self.temp.name) / "short.arw"
+        payload = bytes(range(256)) * 4096 + b"last"
+        source.write_bytes(payload)
+        expected = make_file_key(source, algorithm="short-read", full_content=True)
+        real_open = Path.open
+        reads = []
+        class ShortRead(io.BytesIO):
+            def readinto(self, buffer):
+                size = super().readinto(memoryview(buffer)[:65537])
+                reads.append(size)
+                return size
+        def short_open(path, *args, **kwargs):
+            return ShortRead(payload) if path == source else real_open(path, *args, **kwargs)
+        with patch.object(Path, "open", short_open):
+            self.assertEqual(make_file_key(source, algorithm="short-read", full_content=True), expected)
+        self.assertGreater(len(reads), 2)
+        self.assertEqual(sum(reads), len(payload))
+        def fail_open(path, *args, **kwargs):
+            if path == source:
+                stream = ShortRead(payload)
+                stream.readinto = lambda _buffer: (_ for _ in ()).throw(OSError("read failed"))
+                return stream
+            return real_open(path, *args, **kwargs)
+        with patch.object(Path, "open", fail_open):
+            with self.assertRaises(OSError):
+                make_file_key(source, algorithm="short-read", full_content=True)
+
+        # Small files keep the previous read path and never allocate/use a
+        # readinto buffer.
+        source.write_bytes(b"small-file")
+        expected_small = make_file_key(source, algorithm="short-read", full_content=True)
+        class SmallRead(io.BytesIO):
+            def readinto(self, _buffer):
+                raise AssertionError("small source must use read")
+        with patch.object(Path, "open", lambda path, *args, **kwargs:
+                          SmallRead(b"small-file") if path == source else real_open(path, *args, **kwargs)):
+            self.assertEqual(make_file_key(source, algorithm="short-read", full_content=True), expected_small)
+
     def test_low_space_and_disable(self):
         from persistent_cache import PersistentCache
         settings = dict(get_cache().settings, min_free_bytes=10**18)
@@ -72,6 +156,23 @@ class PersistentCacheTest(unittest.TestCase):
         off = PersistentCache(dict(settings, disabled=True))
         self.assertIsNone(off.get("x", "y"))
         self.assertTrue(off.clear()["cleared"])
+
+    def test_screening_ram_fallback_is_bounded_and_only_for_low_space(self):
+        from persistent_cache import PersistentCache
+        settings = dict(get_cache().settings, min_free_bytes=10**18)
+        low = PersistentCache(settings)
+        self.assertIn(low.reason, {"low_space", "low_space_readonly"})
+        with patch("persistent_cache._SCREENING_MEMORY_LIMIT", 600):
+            self.assertEqual(low.screening_memory_put_many({
+                str(index): bytes([index]) * 100 for index in range(4)
+            }), 4)
+            self.assertLessEqual(low.screening_memory_stats()["bytes"], 600)
+            self.assertNotIn("0", low.screening_memory_get_many([str(i) for i in range(4)]))
+        self.assertTrue(low.clear()["cleared"])
+        self.assertEqual(low.screening_memory_stats()["bytes"], 0)
+        off = PersistentCache(dict(settings, disabled=True))
+        self.assertEqual(off.screening_memory_put_many({"one": b"result"}), 0)
+        self.assertEqual(off.screening_memory_get_many(["one"]), {})
 
     def test_existing_library_low_space_is_readonly_then_recovers(self):
         from persistent_cache import PersistentCache

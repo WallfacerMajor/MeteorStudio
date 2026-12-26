@@ -12,7 +12,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -181,6 +181,191 @@ def screening_worker_counts(
     extra_decode = max(0, (available - reserved) // (512 << 20))
     decode = min(8, analysis, baseline_decode + extra_decode)
     return analysis, decode
+
+
+def screening_raw_refinement_decode_limit(
+    decode_workers: int, raw_frames: int, sky_workers: int,
+    *, available_memory: int | None = None,
+    available_commit: int | None = None,
+    job_memory_limit: int | None = None,
+) -> int:
+    """Reduce native RAW overlap only when effective memory headroom is tight."""
+    if raw_frames < 16 or sky_workers < 2:
+        return decode_workers
+    budgets = [int(value) for value in
+               (available_memory, available_commit, job_memory_limit)
+               if value is not None and value >= 0]
+    if not budgets:
+        return decode_workers
+    tightest = min(budgets)
+    # Large AHD RAWs can temporarily hold sensor, demosaic and RGB arrays
+    # alongside neighborhood snapshots and two SkySeg models. Below 4.5 GiB,
+    # four native decoders leave headroom for those shared buffers. Keep the
+    # original decode pool when all known memory supplies are ample.
+    if tightest < (7 << 29):
+        return min(decode_workers, 3)
+    if tightest < (9 << 29):
+        return min(decode_workers, 4)
+    return decode_workers
+
+
+def windows_job_memory_limit_bytes() -> int | None:
+    """Read the current Windows Job's *whole-job* memory cap, if present."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes as C
+        from ctypes import wintypes as W
+        class IoCounters(C.Structure):
+            _fields_ = [(name, C.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+        class BasicLimit(C.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", C.c_int64),
+                        ("PerJobUserTimeLimit", C.c_int64), ("LimitFlags", W.DWORD),
+                        ("MinimumWorkingSetSize", C.c_size_t),
+                        ("MaximumWorkingSetSize", C.c_size_t),
+                        ("ActiveProcessLimit", W.DWORD), ("Affinity", C.c_size_t),
+                        ("PriorityClass", W.DWORD), ("SchedulingClass", W.DWORD)]
+        class ExtendedLimit(C.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimit),
+                        ("IoInfo", IoCounters), ("ProcessMemoryLimit", C.c_size_t),
+                        ("JobMemoryLimit", C.c_size_t),
+                        ("PeakProcessMemoryUsed", C.c_size_t),
+                        ("PeakJobMemoryUsed", C.c_size_t)]
+        kernel = C.WinDLL("kernel32", use_last_error=True)
+        current = kernel.GetCurrentProcess
+        current.restype = W.HANDLE
+        in_job = kernel.IsProcessInJob
+        in_job.argtypes = [W.HANDLE, W.HANDLE, C.POINTER(W.BOOL)]
+        in_job.restype = W.BOOL
+        member = W.BOOL()
+        if not in_job(current(), None, C.byref(member)) or not member.value:
+            return None
+        query = kernel.QueryInformationJobObject
+        query.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD,
+                          C.POINTER(W.DWORD)]
+        query.restype = W.BOOL
+        info = ExtendedLimit()
+        if not query(None, 9, C.byref(info), C.sizeof(info), None):
+            return None
+        # PROCESS_MEMORY (0x100) limits one process. JOB_MEMORY (0x200)
+        # limits the parent and both SkySeg children together.
+        if info.BasicLimitInformation.LimitFlags & 0x200 and info.JobMemoryLimit:
+            return int(info.JobMemoryLimit)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def screening_sky_process_workers(
+    pending_frames: int, available_memory: int, *,
+    raw_frames: int = 0, decode_workers: int = 0,
+) -> int:
+    """Reserve roughly two GiB after each additional ncnn child model."""
+    if pending_frames < 24 or available_memory < (3 << 30):
+        return 0
+    if raw_frames >= 16:
+        # A RAW refinement wave can keep several LibRaw decodes resident while
+        # SkySeg children hold their own model buffers. Reserve more RAM than
+        # the JPEG policy before adding a second or third child. The first
+        # child remains the safe fallback for smaller or memory-limited runs.
+        extra_decode = max(0, int(decode_workers) - 4) * (512 << 20)
+        if pending_frames >= 512 and available_memory >= (10 << 30) + extra_decode:
+            return 3
+        if pending_frames >= 48 and available_memory >= (17 << 29) + extra_decode:
+            return 2
+        return 1
+    if pending_frames >= 512 and available_memory >= (7 << 30):
+        return 3
+    if pending_frames >= 96 and available_memory >= (4 << 30):
+        return 2
+    return 1
+
+
+def _windows_commit_budget_bytes() -> tuple[int, int] | None:
+    """System commit headroom and limit; do not infer them from pagefile usage."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        size_t = ctypes.c_size_t
+        class PerformanceInformation(ctypes.Structure):
+            _fields_ = [(name, size_t) for name in (
+                "cb", "CommitTotal", "CommitLimit", "CommitPeak", "PhysicalTotal",
+                "PhysicalAvailable", "SystemCache", "KernelTotal", "KernelPaged",
+                "KernelNonpaged", "PageSize")]
+            _fields_ += [(name, ctypes.c_ulong) for name in (
+                "HandleCount", "ProcessCount", "ThreadCount")]
+        info = PerformanceInformation()
+        info.cb = ctypes.sizeof(info)
+        function = ctypes.WinDLL("psapi", use_last_error=True).GetPerformanceInfo
+        function.argtypes = [ctypes.POINTER(PerformanceInformation), ctypes.c_ulong]
+        function.restype = ctypes.c_int
+        if not function(ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        if not info.PageSize or info.CommitLimit < info.CommitTotal:
+            return None
+        return (int((info.CommitLimit - info.CommitTotal) * info.PageSize),
+                int(info.CommitLimit * info.PageSize))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def windows_available_commit_bytes() -> int | None:
+    budget = _windows_commit_budget_bytes()
+    return budget[0] if budget is not None else None
+
+
+def windows_commit_limit_bytes() -> int | None:
+    budget = _windows_commit_budget_bytes()
+    return budget[1] if budget is not None else None
+
+
+def windows_system_drive_space_bytes() -> tuple[int, int] | None:
+    """Return free and total bytes on Windows' system volume, if available."""
+    if os.name != "nt":
+        return None
+    drive = os.environ.get("SystemDrive")
+    if not drive or len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
+        return None
+    try:
+        usage = shutil.disk_usage(drive + "\\")
+        return int(usage.free), int(usage.total)
+    except (OSError, ValueError):
+        return None
+
+
+def screening_sky_commit_worker_cap(
+    available_commit: int | None, *, already_running: int = 0,
+    total_commit: int | None = None,
+    system_drive_space: tuple[int, int] | None = None,
+) -> int:
+    """Conservatively bound new SkySeg children by Windows commit headroom."""
+    if available_commit is None:
+        return 3
+    # Each child observed up to 1.63 GiB private commit. Budget at least 2
+    # GiB per child plus headroom for the parent, decode and other processes.
+    budget = max(0, int(available_commit)) + max(0, int(already_running)) * (2 << 30)
+    cap = (3 if budget >= (9 << 30) else
+           2 if budget >= (7 << 30) else
+           1 if budget >= (4 << 30) else 0)
+    if total_commit is not None and system_drive_space is not None:
+        free, total = system_drive_space
+        low_space = (total > 0 and free >= 0 and
+                     free < min(32 << 30, max(4 << 30, total // 100)))
+        tight_commit = (total_commit > 0 and
+                        budget < (9 << 30) + total_commit // 10)
+        if low_space and tight_commit and cap > 1:
+            cap -= 1
+    return max(cap, min(3, max(0, int(already_running))))
+
+
+def screening_sky_user_worker_cap(*, already_running: int = 0) -> int:
+    """Optional launch-time cap; never retire an already started child."""
+    configured = os.environ.get("METEOR_SKYSEG_MAX_WORKERS", "").strip()
+    cap = int(configured) if configured in {"1", "2", "3"} else 3
+    return max(cap, min(3, max(0, int(already_running))))
 
 
 def trim_array_cache(cache: OrderedDict[str, np.ndarray], budget: int) -> int:
@@ -678,38 +863,68 @@ def screening_preview(path: Path, max_dimension: int = 1400) -> np.ndarray:
 
 def screening_fast_preview(
     path: Path, max_dimension: int = 1400, fallback_path: Path | None = None,
+    *, retain_raw_preview: bool = True,
 ) -> np.ndarray:
     """Decode a screening proxy without demosaicing the complete RAW frame."""
     if path.suffix.lower() not in RAW_SUFFIXES:
         return screening_preview(path, max_dimension)
     try:
-        with rawpy.imread(str(path)) as raw:
+        # An embedded camera preview needs only the RAW header and thumbnail.
+        # imread() also unpacks the full sensor mosaic before extract_thumb().
+        raw = rawpy.RawPy()
+        try:
+            raw.open_file(str(path))
             flip = int(raw.sizes.flip)
             thumbnail = raw.extract_thumb()
+        finally:
+            raw.close()
+        def finish_preview(rgb: np.ndarray, jpeg_bgr: bool) -> np.ndarray:
+            if flip == 3:
+                rgb = cv2.rotate(rgb, cv2.ROTATE_180)
+            elif flip == 5:
+                rgb = cv2.rotate(rgb, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            elif flip == 6:
+                rgb = cv2.rotate(rgb, cv2.ROTATE_90_CLOCKWISE)
+            height, width = rgb.shape[:2]
+            scale = min(1.0, max_dimension / max(1, width, height))
+            if scale < 1.0:
+                rgb = cv2.resize(
+                    rgb, (max(1, round(width * scale)), max(1, round(height * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            if jpeg_bgr:
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+            return np.ascontiguousarray(rgb)
+
         if thumbnail.format == rawpy.ThumbFormat.JPEG:
-            encoded = np.frombuffer(thumbnail.data, dtype=np.uint8)
-            bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-            if bgr is None:
-                raise ValueError("RAW 内嵌 JPEG 预览无法解码")
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        else:
-            rgb = _normalize_image(np.asarray(thumbnail.data))
-            if rgb.dtype != np.uint8:
-                rgb = _normalize_image(rgb).clip(0, 255).astype(np.uint8)
-        if flip == 3:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_180)
-        elif flip == 5:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        elif flip == 6:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_90_CLOCKWISE)
-        height, width = rgb.shape[:2]
-        scale = min(1.0, max_dimension / max(1, width, height))
-        if scale < 1.0:
-            rgb = cv2.resize(
-                rgb, (max(1, round(width * scale)), max(1, round(height * scale))),
-                interpolation=cv2.INTER_AREA,
+            def decode_embedded_jpeg() -> np.ndarray:
+                encoded = np.frombuffer(thumbnail.data, dtype=np.uint8)
+                rgb_flag = getattr(cv2, "IMREAD_COLOR_RGB", None)
+                rgb = None
+                if rgb_flag is not None:
+                    try:
+                        rgb = cv2.imdecode(encoded, rgb_flag)
+                    except (cv2.error, TypeError, ValueError):
+                        pass
+                jpeg_bgr = (rgb is None or rgb.ndim != 3 or rgb.shape[2] != 3
+                            or rgb.dtype != np.uint8 or not rgb.size)
+                if jpeg_bgr:
+                    rgb = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                if rgb is None:
+                    raise ValueError("RAW 内嵌 JPEG 预览无法解码")
+                return finish_preview(rgb, jpeg_bgr)
+
+            if not retain_raw_preview:
+                return decode_embedded_jpeg()
+            from shared_photo_cache import cached_raw_embedded_jpeg
+            return cached_raw_embedded_jpeg(
+                thumbnail.data, flip, max_dimension, decode_embedded_jpeg,
+                retain=retain_raw_preview,
             )
-        return np.ascontiguousarray(rgb)
+        rgb = _normalize_image(np.asarray(thumbnail.data))
+        if rgb.dtype != np.uint8:
+            rgb = _normalize_image(rgb).clip(0, 255).astype(np.uint8)
+        return finish_preview(rgb, False)
     except Exception:
         # Some cameras omit the embedded preview. A camera-generated same-stem
         # JPEG is the next-cheapest faithful proxy; only then demosaic RAW.
@@ -726,6 +941,29 @@ def match_screening_display_tone(rgb: np.ndarray, reference: np.ndarray) -> np.n
     and thin trails that a much smaller fitting sample would average away.
     Image contents and analysis arrays remain untouched.
     """
+    percentiles = np.asarray([0.5, 1, 2, 5, 10, 20, 30, 40, 50, 60, 70,
+                              80, 90, 95, 98, 99, 99.5, 99.8, 99.9,
+                              99.95, 99.99, 99.995], dtype=np.float64)
+
+    def channel_percentiles(channel: np.ndarray) -> np.ndarray:
+        # Counting the bounded integer range avoids sorting millions of sample
+        # pixels. Keep NumPy's linear rank and interpolation operations exactly.
+        if channel.dtype not in (np.dtype('uint8'), np.dtype('uint16')) or not channel.size:
+            return np.percentile(channel, percentiles)
+        counts = np.bincount(channel.ravel(), minlength=np.iinfo(channel.dtype).max + 1)
+        cumulative = np.cumsum(counts)
+        ranks = (channel.size - 1) * (percentiles / 100)
+        lower_rank = np.floor(ranks).astype(np.intp)
+        upper_rank = np.ceil(ranks).astype(np.intp)
+        lower = np.searchsorted(cumulative, lower_rank, side='right').astype(np.float64)
+        upper = np.searchsorted(cumulative, upper_rank, side='right').astype(np.float64)
+        weight = ranks - lower_rank
+        delta = upper - lower
+        result = lower + delta * weight
+        high_weight = weight >= 0.5
+        result[high_weight] = upper[high_weight] - delta[high_weight] * (1 - weight[high_weight])
+        return result
+
     def sample(image: np.ndarray) -> np.ndarray:
         height, width = image.shape[:2]
         scale = min(1.0, 1400 / max(height, width))
@@ -744,12 +982,10 @@ def match_screening_display_tone(rgb: np.ndarray, reference: np.ndarray) -> np.n
     source_sample, target_sample = center_crop(source_sample), center_crop(target_sample)
     maximum = int(np.iinfo(rgb.dtype).max)
     levels = np.arange(maximum + 1, dtype=np.float64)
-    percentiles = [0.5, 1, 2, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 98,
-                   99, 99.5, 99.8, 99.9, 99.95, 99.99, 99.995]
     output = np.empty(rgb.shape, dtype=np.uint8)
     for channel in range(3):
-        source_points = np.percentile(source_sample[..., channel], percentiles)
-        target_points = np.percentile(target_sample[..., channel], percentiles)
+        source_points = channel_percentiles(source_sample[..., channel])
+        target_points = channel_percentiles(target_sample[..., channel])
         # Repeated black levels are common in night images. One anchor per
         # source level avoids ambiguous interpolation and preserves true black.
         valid = (source_points > 0) & (source_points < maximum)
@@ -757,7 +993,11 @@ def match_screening_display_tone(rgb: np.ndarray, reference: np.ndarray) -> np.n
         values = target_points[valid][first]
         lut = np.rint(np.interp(levels, np.r_[0, points, maximum],
                                 np.r_[0, values, 255])).clip(0, 255).astype(np.uint8)
-        output[..., channel] = lut[rgb[..., channel]]
+        # A full-frame advanced-indexing result costs another byte per pixel.
+        # Limit that temporary while retaining the original LUT and rounding.
+        for top in range(0, rgb.shape[0], 256):
+            bottom = min(top + 256, rgb.shape[0])
+            output[top:bottom, :, channel] = lut[rgb[top:bottom, :, channel]]
     return output
 
 
@@ -938,16 +1178,52 @@ def screening_incremental_keys(
 ) -> list[dict[str, str]]:
     """Identify each frame and its exact temporal dependency window in O(N)."""
     from persistent_cache import make_file_key
-    identities = []
-    for number, item in enumerate(sources, 1):
-        if token is not None and token.cancelled:
-            return []
+    def identify(item: ScreeningSource) -> tuple[str, str]:
         source_key = make_file_key(item.path, algorithm="screening-input-v1", full_content=True)
         proxy_key = (source_key if item.proxy_path == item.path else make_file_key(
             item.proxy_path, algorithm="screening-proxy-v1", full_content=True))
-        identities.append((source_key, proxy_key))
-        if progress is not None and (number == 1 or number == len(sources) or number % 25 == 0):
-            progress(number, len(sources), item.path.name)
+        return source_key, proxy_key
+
+    identities = []
+    remote = any(str(item.path).startswith(("\\\\", "//"))
+                 or str(item.proxy_path).startswith(("\\\\", "//")) for item in sources)
+    if len(sources) < 24 or remote:
+        workers = 1
+    else:
+        total_bytes = sum(item.path.stat().st_size
+                          + (item.proxy_path.stat().st_size if item.proxy_path != item.path else 0)
+                          for item in sources)
+        workers = min(os.cpu_count() or 2, 4 if total_bytes >= (512 << 20) else 2)
+    if workers == 1:
+        for number, item in enumerate(sources, 1):
+            if token is not None and token.cancelled:
+                return []
+            identities.append(identify(item))
+            if progress is not None and (number == 1 or number == len(sources) or number % 25 == 0):
+                progress(number, len(sources), item.path.name)
+    else:
+        # At most two waves of complete file hashes are queued. Results and
+        # progress stay in capture order; no neighbor or input is sampled.
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="meteor-identity") as pool:
+            pending = {}
+            next_index = 0
+            def submit_next() -> None:
+                nonlocal next_index
+                if next_index < len(sources):
+                    pending[next_index] = pool.submit(identify, sources[next_index])
+                    next_index += 1
+            for _ in range(min(len(sources), workers * 2)):
+                submit_next()
+            for index, item in enumerate(sources):
+                if token is not None and token.cancelled:
+                    for future in pending.values():
+                        future.cancel()
+                    return []
+                identities.append(pending.pop(index).result())
+                submit_next()
+                number = index + 1
+                if progress is not None and (number == 1 or number == len(sources) or number % 25 == 0):
+                    progress(number, len(sources), item.path.name)
     keys = []
     for index in range(len(sources)):
         neighborhood = identities[max(0, index - 3):min(len(sources), index + 4)]
@@ -978,10 +1254,73 @@ def write_screening_checkpoint(path: Path | None, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".writing.json")
     temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
+                   default=screening_json_default),
         encoding="utf-8",
     )
     os.replace(temporary, path)
+
+
+def screening_json_default(value: object) -> dict:
+    """Expose dataclass fields to JSON without recursively copying result trees."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: getattr(value, item.name) for item in fields(value)}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def inspect_screening_checkpoint(path: Path, source: Path, analysis_mode: str) -> dict | None:
+    """Lightweight UI preflight; the analysis worker still verifies full hashes."""
+    checkpoint = load_screening_checkpoint(path)
+    if not checkpoint or checkpoint.get("stage") not in {"first_pass", "refine", "completed"}:
+        return None
+    if (checkpoint.get("raw_result_revision") != 1
+            or checkpoint.get("algorithm_version") != SCREENING_ALGORITHM_VERSION
+            or checkpoint.get("source_dir") != screening_source_key(source)
+            or checkpoint.get("analysis_mode") != analysis_mode):
+        return None
+    sources = sort_screening_sources(discover_screening_sources(source))
+    files = [str(item.path) for item in sources]
+    if (len(files) < 3 or checkpoint.get("sequence_signature") != screening_sequence_signature(sources)
+            or not isinstance(checkpoint.get("frame_keys"), list)
+            or len(checkpoint["frame_keys"]) != len(files)
+            or any(not isinstance(item, dict) or not item.get("first_pass") or not item.get("refine")
+                   for item in checkpoint["frame_keys"])):
+        return None
+    from meteor_composer_core import load_meteor_ranker
+    if checkpoint.get("model_signature") != screening_model_signature(load_meteor_ranker()):
+        return None
+    results = checkpoint.get("results")
+    file_set = set(files)
+    if not isinstance(results, list) or any(not isinstance(item, dict) or item.get("path") not in file_set
+                                            or not isinstance(item.get("candidates", []), list)
+                                            for item in results):
+        return None
+    result_paths = {item["path"] for item in results}
+    if len(result_paths) != len(results):
+        return None
+    completed = len(result_paths)
+    errors = checkpoint.get("decode_errors", [])
+    if not isinstance(errors, list):
+        return None
+    if any(not isinstance(item, list) or len(item) != 2 or item[0] not in file_set for item in errors):
+        return None
+    completed += len({item[0] for item in errors if item[0] not in result_paths})
+    stage = checkpoint["stage"]
+    if stage == "completed" and completed != len(files):
+        return None
+    if stage == "refine" and analysis_mode == "标准两阶段":
+        eligible = {item["path"] for item in results if item.get("candidates") or item.get("plane_count")}
+        saved_refined = checkpoint.get("refined_paths", [])
+        if not isinstance(saved_refined, list):
+            return None
+        refined = set(saved_refined) & eligible
+        progress = f"精查 {len(refined)}/{len(eligible)}；首轮 {completed}/{len(files)}"
+    elif stage == "completed":
+        progress = f"已完成 {completed}/{len(files)}；待恢复审核结果"
+    else:
+        progress = f"首轮 {completed}/{len(files)}"
+    return {"progress": progress, "paused_by_user": checkpoint.get("paused_by_user") is True,
+            "stage": stage}
 
 
 def save_screening_feedback(records: list[dict]) -> Path | None:
@@ -2156,12 +2495,79 @@ def run_screening_analysis(
     log_warning: Callable[[str, object], None] | None = None,
 ) -> None:
     """Run the same resumable two-stage worker for Tk or headless clients."""
+    analysis_started = time.monotonic()
+    timing_lock = threading.Lock()
+    timings = {
+        "source_scan_wall_seconds": 0.0,
+        "source_identity_wall_seconds": 0.0,
+        "first_pass_wall_seconds": 0.0,
+        "refine_wall_seconds": 0.0,
+        "checkpoint_write_wall_seconds": 0.0,
+        "checkpoint_write_count": 0,
+        "decode_worker_total_seconds": 0.0,
+        "decode_worker_count": 0,
+        "skyseg_wait_worker_total_seconds": 0.0,
+        "skyseg_wait_worker_count": 0,
+        "skyseg_dispatch_queue_worker_total_seconds": 0.0,
+        "skyseg_parent_preprocess_worker_total_seconds": 0.0,
+        "skyseg_ipc_roundtrip_worker_total_seconds": 0.0,
+        "skyseg_parent_ipc_residual_worker_total_seconds": 0.0,
+        "skyseg_child_sky_mask_call_total_seconds": 0.0,
+        "skyseg_child_sky_mask_call_count": 0,
+        "skyseg_child_sky_mask_once_total_seconds": 0.0,
+        "skyseg_child_sky_mask_once_count": 0,
+        "skyseg_parent_memory_cache_hit_count": 0,
+        "skyseg_child_memory_cache_hit_count": 0,
+        "skyseg_child_disk_cache_hit_count": 0,
+        "skyseg_wait_dml_model_call_overlap_wall_seconds": 0.0,
+        "meteor_model_call_worker_total_seconds": 0.0,
+        "meteor_model_call_worker_count": 0,
+    }
+    def record_call(seconds_field: str, count_field: str, started: float) -> None:
+        with timing_lock:
+            timings[seconds_field] += time.monotonic() - started
+            timings[count_field] += 1
+
+    def record_sky_future(future) -> None:
+        sample = getattr(future, "skyseg_timings", None)
+        if not isinstance(sample, dict):
+            return
+        fields = {
+            "dispatch_queue_seconds": "skyseg_dispatch_queue_worker_total_seconds",
+            "parent_preprocess_seconds": "skyseg_parent_preprocess_worker_total_seconds",
+            "ipc_roundtrip_seconds": "skyseg_ipc_roundtrip_worker_total_seconds",
+            "parent_ipc_residual_seconds": "skyseg_parent_ipc_residual_worker_total_seconds",
+            "child_sky_mask_call_seconds": "skyseg_child_sky_mask_call_total_seconds",
+            "child_call_count": "skyseg_child_sky_mask_call_count",
+            "child_sky_mask_once_seconds": "skyseg_child_sky_mask_once_total_seconds",
+            "child_sky_mask_once_count": "skyseg_child_sky_mask_once_count",
+            "memory_cache_hit_count": "skyseg_parent_memory_cache_hit_count",
+            "child_memory_cache_hit_count": "skyseg_child_memory_cache_hit_count",
+            "child_disk_cache_hit_count": "skyseg_child_disk_cache_hit_count",
+        }
+        with timing_lock:
+            for source, target in fields.items():
+                timings[target] += sample.get(source, 0)
+
+    overlap_sky = overlap_meteor = 0
+    overlap_changed_at = time.monotonic()
+    def overlap_transition(*, sky: int = 0, meteor: int = 0) -> None:
+        nonlocal overlap_sky, overlap_meteor, overlap_changed_at
+        now = time.monotonic()
+        with timing_lock:
+            if overlap_sky and overlap_meteor:
+                timings["skyseg_wait_dml_model_call_overlap_wall_seconds"] += now - overlap_changed_at
+            overlap_sky += sky
+            overlap_meteor += meteor
+            overlap_changed_at = now
+
     try:
         from meteor_composer_core import detect_trails, load_meteor_ranker
         emit((
             "analysis_progress", generation, source_signature, 0,
             "正在后台扫描照片文件…",
         ))
+        scan_started = time.monotonic()
         discovered = discover_screening_sources(source)
         if token.cancelled:
             return
@@ -2187,8 +2593,10 @@ def run_screening_analysis(
             path: source_state(path)
             for item in sources for path in (item.path, item.proxy_path)
         }
+        timings["source_scan_wall_seconds"] = time.monotonic() - scan_started
         files = [item.path for item in sources]
         proxy_files = [item.proxy_path for item in sources]
+        raw_frame_count = sum(path.suffix.lower() in RAW_SUFFIXES for path in files)
         sequence_signature = screening_sequence_signature(sources)
         normalized_source = os.path.normcase(os.path.abspath(source))
         model = load_meteor_ranker()
@@ -2207,9 +2615,11 @@ def run_screening_analysis(
             incremental_keys = []
         if token.cancelled:
             return
+        timings["source_identity_wall_seconds"] = time.monotonic() - identity_started
         cache_stats = {"first_pass_hits": 0, "refine_hits": 0,
                        "first_pass_computed": 0, "refine_computed": 0,
                        "first_pass_decoded": 0, "refine_decoded": 0,
+                       "memory_hits": 0, "memory_bytes": 0,
                        "identity_seconds": round(time.monotonic() - identity_started, 3),
                        "identity_bytes": sum(
                            state[0] for state in initial_source_states.values()
@@ -2220,19 +2630,28 @@ def run_screening_analysis(
             2 if analysis_workers >= 2 and psutil.virtual_memory().available >= (2 << 30) else 0,
             log_warning=log_warning,
         )
-        from pretrained_detection import configured, sky_configured
-        from screening_skyseg_process import SkySegProcessPool
+        from pretrained_detection import configured, sky_configured, screening_inference_cache_stats
+        from screening_skyseg_process import SkySegProcessPool, SkySegProcessGroup
+        model_stats_before = screening_inference_cache_stats()
         meteor_expected = configured()
+        sky_model_configured = sky_configured()
         requested_meteor = (screening_requested_provider() if meteor_expected
                             else "CPUExecutionProvider")
         # sky_configured() can turn false after a transient failure in this
         # process. Keep requiring per-call evidence whenever semantic inference
         # was requested, so a failed unbounded-sky fallback is never persisted.
         sky_expected = os.environ.get("METEOR_DISABLE_PRETRAINED", "") != "1"
+        initial_commit = windows_available_commit_bytes()
+        initial_commit_limit = windows_commit_limit_bytes()
+        initial_system_space = windows_system_drive_space_bytes()
         sky_pool = (
             SkySegProcessPool() if (
-                sum(path.suffix.lower() in RAW_SUFFIXES for path in files) >= 16
+                raw_frame_count >= 16
                 and psutil.virtual_memory().available >= (6 << 30)
+                and screening_sky_commit_worker_cap(
+                    initial_commit, total_commit=initial_commit_limit,
+                    system_drive_space=initial_system_space) >= 1
+                and screening_sky_user_worker_cap() >= 1
                 and getattr(inference_pool, "capacity", 0) > 0
                 and configured() and sky_configured()
             ) else None
@@ -2257,13 +2676,18 @@ def run_screening_analysis(
                     if disk_cache is not None and sky_expected and requested_sky == "VulkanFP32":
                         preflight_preview = (screening_preview(files[0]) if analysis_mode == "最高精度"
                                              else screening_fast_preview(files[0], fallback_path=proxy_files[0]))
+                        preflight_sky_started = time.monotonic()
                         if sky_pool is None:
                             detection_sky_mask(preflight_preview)
                             sky_status = skyseg_last_call_status()
                         else:
                             future = sky_pool.submit(preflight_preview)
                             future.result(timeout=25.0)
+                            record_sky_future(future)
                             sky_status = getattr(future, "skyseg_status", None)
+                        if sky_model_configured:
+                            record_call("skyseg_wait_worker_total_seconds", "skyseg_wait_worker_count",
+                                        preflight_sky_started)
                         if not screening_sky_status_cacheable(sky_status):
                             disk_cache = None
                             backend_verified = False
@@ -2292,6 +2716,8 @@ def run_screening_analysis(
         pending_cache_writes: dict[str, bytes] = {}
         last_checkpoint_at = 0.0
         last_checkpoint_stage = ""
+        last_checkpoint_paused = False
+        active_checkpoint_stage = "first_pass"
 
         checkpoint = load_screening_checkpoint(checkpoint_path)
         if checkpoint and (
@@ -2343,6 +2769,8 @@ def run_screening_analysis(
             if isinstance(saved_shape, list) and len(saved_shape) == 2:
                 shape = (max(1, int(saved_shape[0])), max(1, int(saved_shape[1])))
             checkpoint_stage = str(checkpoint.get("stage", "first_pass"))
+            if checkpoint_stage == "refine":
+                active_checkpoint_stage = "refine"
             processed = min(len(files), len(results_by_index) + len(failed_paths))
             if checkpoint_stage == "completed":
                 resume_progress = 99.5
@@ -2363,14 +2791,16 @@ def run_screening_analysis(
             ))
 
         def save_checkpoint(stage: str, *, force: bool = True) -> None:
-            nonlocal last_checkpoint_at, last_checkpoint_stage
+            nonlocal last_checkpoint_at, last_checkpoint_stage, last_checkpoint_paused
             now = time.monotonic()
             # A large RAW shoot otherwise serializes every growing result
             # list after each small analysis wave: quadratic total work.
             # Cancellation, stage changes and completion still persist now.
             if not force and stage == last_checkpoint_stage and now - last_checkpoint_at < 15.0:
                 return
+            write_started = time.monotonic()
             flush_raw_cache()
+            paused = bool(getattr(token, "pause_requested", False) and token.cancelled)
             write_screening_checkpoint(checkpoint_path, {
                 "format": "meteor-screening-checkpoint-v1",
                 "raw_result_revision": 1,
@@ -2383,10 +2813,9 @@ def run_screening_analysis(
                 "analysis_mode": analysis_mode,
                 "sequence_signature": sequence_signature,
                 "stage": stage,
+                "paused_by_user": paused,
                 "image_shape": [int(shape[0]), int(shape[1])],
-                "results": [
-                    asdict(results_by_index[index]) for index in sorted(results_by_index)
-                ],
+                "results": [results_by_index[index] for index in sorted(results_by_index)],
                 "decode_errors": decode_errors,
                 "analysis_errors": list(analysis_errors.items()),
                 "refine_errors": list(refine_errors.items()),
@@ -2394,8 +2823,13 @@ def run_screening_analysis(
                 "first_pass_inputs": first_pass_inputs,
                 "original_inputs": sorted(original_inputs),
             })
+            if checkpoint_path is not None:
+                record_call("checkpoint_write_wall_seconds", "checkpoint_write_count", write_started)
             last_checkpoint_at = now
             last_checkpoint_stage = stage
+            last_checkpoint_paused = paused
+            if paused and checkpoint_path is not None:
+                token.pause_checkpoint_saved = True
 
         if disk_cache is not None and incremental_keys and checkpoint_stage != "completed":
             # Persistent entries never contain human decisions or sequence-level
@@ -2415,6 +2849,16 @@ def run_screening_analysis(
                                    if incremental_keys[index][preferred] not in fetched]
                         fetched.update(disk_cache.get_many("screening-raw-v1", [
                             incremental_keys[index]["first_pass"] for index in missing]))
+                    # The disk cache remains authoritative. A bounded RAM
+                    # fallback is consulted only for exact keys absent while
+                    # the owned cache volume is below its free-space reserve.
+                    needed = [incremental_keys[index][stage]
+                              for index in batch for stage in (
+                                  ("refine", "first_pass") if preferred == "refine"
+                                  else ("first_pass",))
+                              if incremental_keys[index][stage] not in fetched]
+                    memory_found = disk_cache.screening_memory_get_many(needed)
+                    fetched.update(memory_found)
                 except (OSError, ValueError, TypeError, AttributeError):
                     continue
                 for index in batch:
@@ -2438,6 +2882,7 @@ def run_screening_analysis(
                         result.sequence_index = index
                         results_by_index[index] = result
                         cache_stats[f"{stage}_hits"] += 1
+                        cache_stats["memory_hits"] += keys[stage] in memory_found
                         if stage == "refine":
                             refined_paths.add(str(files[index]))
                         elif analysis_mode == "标准两阶段" and (result.candidates or result.plane_count) and all(
@@ -2464,16 +2909,39 @@ def run_screening_analysis(
         if sky_pool is not None and pending_work < 16:
             sky_pool.close()
             sky_pool = None
-        jpeg_process_candidate = (sky_pool is None and pending_work >= 24
+        sky_workers = screening_sky_process_workers(
+            pending_work, psutil.virtual_memory().available,
+            raw_frames=raw_frame_count,
+            decode_workers=decode_workers,
+        )
+        running_sky_workers = (int(getattr(sky_pool, "worker_count", 1))
+                               if sky_pool is not None and getattr(sky_pool, "started", False)
+                               else 0)
+        commit_cap = screening_sky_commit_worker_cap(
+            windows_available_commit_bytes(), already_running=running_sky_workers,
+            total_commit=windows_commit_limit_bytes(),
+            system_drive_space=windows_system_drive_space_bytes(),
+        )
+        sky_workers = min(sky_workers, commit_cap,
+                          screening_sky_user_worker_cap(
+                              already_running=running_sky_workers))
+        if commit_cap == 0 and sky_pool is not None and not running_sky_workers:
+            sky_pool.close()
+            sky_pool = None
+        process_candidate = (pending_work >= 24 and sky_workers > 0
                 and meteor_expected and requested_meteor == "DmlExecutionProvider"
                 and sky_configured()
                 and getattr(inference_pool, "capacity", 0) > 0
-                and psutil.virtual_memory().available >= (3 << 30)
                 and os.environ.get("METEOR_SKYSEG_VULKAN_FP32") != "1")
-        if jpeg_process_candidate:
+        if process_candidate:
             inference_pool.prepare()
             if inference_pool.backend == "DmlExecutionProvider":
-                sky_pool = SkySegProcessPool(max_pending=2)
+                if sky_workers > 1:
+                    if sky_pool is not None:
+                        sky_pool.close()
+                    sky_pool = SkySegProcessGroup(sky_workers, max_pending_per_worker=2)
+                elif sky_pool is None:
+                    sky_pool = SkySegProcessPool(max_pending=2)
 
         def flush_raw_cache() -> None:
             if not pending_cache_writes or disk_cache is None:
@@ -2481,9 +2949,16 @@ def run_screening_analysis(
             batch = dict(pending_cache_writes)
             pending_cache_writes.clear()
             try:
-                disk_cache.put_many("screening-raw-v1", batch)
+                written = disk_cache.put_many("screening-raw-v1", batch)
+                if written == 0:
+                    disk_cache.screening_memory_put_many(batch)
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
+
+        if checkpoint_stage and checkpoint and checkpoint.get("paused_by_user") is True:
+            # Once a verified run takes ownership, a later crash is an
+            # interruption again rather than a second voluntary pause.
+            save_checkpoint(checkpoint_stage)
 
         def store_raw(index: int, stage: str, result: ScreeningResult) -> None:
             if disk_cache is None or not incremental_keys or token.cancelled:
@@ -2503,8 +2978,8 @@ def run_screening_analysis(
                     return
             try:
                 packed = json.dumps({"stage": stage, "key": incremental_keys[index][stage],
-                                     "result": asdict(result)}, ensure_ascii=False,
-                                    separators=(",", ":")).encode("utf-8")
+                                     "result": result}, ensure_ascii=False,
+                                    separators=(",", ":"), default=screening_json_default).encode("utf-8")
                 if len(packed) <= 512 * 1024:
                     pending_cache_writes[incremental_keys[index][stage]] = packed
                     if len(pending_cache_writes) >= 128:
@@ -2518,34 +2993,90 @@ def run_screening_analysis(
             if files[index].suffix.lower() in RAW_SUFFIXES:
                 return screening_fast_preview(
                     files[index], fallback_path=proxy_files[index],
+                    retain_raw_preview=index < 5,
                 )
             return screening_fast_preview(proxy_files[index])
 
-        def infer_frame(current: np.ndarray):
-            from pretrained_detection import detection_sky_mask, skyseg_last_call_status
-            if sky_pool is None:
-                semantic_sky = detection_sky_mask(current)
-                sky_status = skyseg_last_call_status()
-            else:
+        def timed_decode(loader, index: int, raw_gate=None) -> np.ndarray:
+            started = time.monotonic()
+            try:
+                if raw_gate is None:
+                    return _screening_decode_pipeline_task(loader, index)
+                # Limit simultaneous LibRaw sensor buffers, including the
+                # transient AHD/postprocess arrays. The decoded RGB still
+                # enters the normal neighborhood cache and model pipeline.
+                while not raw_gate.acquire(timeout=0.05):
+                    if token.cancelled:
+                        raise RuntimeError("analysis cancelled")
                 try:
-                    future = sky_pool.submit(current)
-                    raw_sky = future.result(timeout=25.0)
-                    if raw_sky.shape != current.shape[:2] or raw_sky.dtype != np.uint8:
-                        raise ValueError("SkySeg 子进程输出尺寸或类型无效")
-                    semantic_sky = raw_sky if np.any(raw_sky) else None
-                    sky_status = getattr(future, "skyseg_status", None)
-                except Exception as exc:
-                    if not sky_fallback_logged.is_set():
-                        sky_fallback_logged.set()
-                        if log_warning is not None:
-                            log_warning("SkySeg 子进程不可用，已在主进程继续分析", exc)
+                    if token.cancelled:
+                        raise RuntimeError("analysis cancelled")
+                    return _screening_decode_pipeline_task(loader, index)
+                finally:
+                    raw_gate.release()
+            finally:
+                record_call("decode_worker_total_seconds", "decode_worker_count", started)
+
+        def infer_frame(current: np.ndarray):
+            if token.cancelled:
+                raise RuntimeError("analysis cancelled")
+            from pretrained_detection import detection_sky_mask, skyseg_last_call_status
+            sky_started = time.monotonic()
+            sky_pixels = None
+            if sky_model_configured:
+                overlap_transition(sky=1)
+            try:
+                if sky_pool is None:
                     semantic_sky = detection_sky_mask(current)
                     sky_status = skyseg_last_call_status()
+                else:
+                    try:
+                        future = sky_pool.submit(current)
+                        raw_sky = future.result(timeout=25.0)
+                        record_sky_future(future)
+                        if raw_sky.shape != current.shape[:2] or raw_sky.dtype != np.uint8:
+                            raise ValueError("SkySeg 子进程输出尺寸或类型无效")
+                        # Count once for both the empty-sky fallback and the status note.
+                        sky_pixels = cv2.countNonZero(raw_sky)
+                        semantic_sky = raw_sky if sky_pixels else None
+                        sky_status = getattr(future, "skyseg_status", None)
+                    except Exception as exc:
+                        if token.cancelled:
+                            raise
+                        if not sky_fallback_logged.is_set():
+                            sky_fallback_logged.set()
+                            if log_warning is not None:
+                                log_warning("SkySeg 子进程不可用，已在主进程继续分析", exc)
+                        semantic_sky = detection_sky_mask(current)
+                        sky_status = skyseg_last_call_status()
+            finally:
+                if sky_model_configured:
+                    overlap_transition(sky=-1)
+                    record_call("skyseg_wait_worker_total_seconds", "skyseg_wait_worker_count", sky_started)
+            from valid_pixels import valid_pixel_mask
             detection_region = (semantic_sky if semantic_sky is not None else
-                                ((current.max(axis=2) > 1) * 255).astype(np.uint8))
-            region_note = (f"星空区域 {float(np.mean(semantic_sky > 0)):.0%}"
-                           if semantic_sky is not None else "检测范围：有效整图（未限定天空）")
-            return detection_region, region_note, inference_pool.detect(current, detection_region), sky_status
+                                valid_pixel_mask(current))
+            if semantic_sky is not None:
+                if sky_pixels is None:
+                    sky_pixels = (cv2.countNonZero(semantic_sky)
+                                  if semantic_sky.dtype == np.uint8 and semantic_sky.ndim == 2
+                                  else np.count_nonzero(semantic_sky > 0))
+                region_note = f"星空区域 {sky_pixels / semantic_sky.size:.0%}"
+            else:
+                region_note = "检测范围：有效整图（未限定天空）"
+            model_started = time.monotonic()
+            dml_call = (meteor_expected and
+                        getattr(inference_pool, "backend", None) == "DmlExecutionProvider")
+            if dml_call:
+                overlap_transition(meteor=1)
+            try:
+                detected = inference_pool.detect(current, detection_region)
+            finally:
+                if dml_call:
+                    overlap_transition(meteor=-1)
+                if meteor_expected:
+                    record_call("meteor_model_call_worker_total_seconds", "meteor_model_call_worker_count", model_started)
+            return detection_region, region_note, detected, sky_status
 
         def analyze_frame(
             index: int, frame_cache: OrderedDict[str, np.ndarray],
@@ -2665,7 +3196,9 @@ def run_screening_analysis(
                 # Per-task scopes still cover thread-local OpenMP builds.
                 threadpool_limits(limits=1, user_api="openmp"),
                 ThreadPoolExecutor(max_workers=decode_workers, thread_name_prefix="meteor-decode") as decoder,
-                ThreadPoolExecutor(max_workers=min(2, analysis_workers), thread_name_prefix="meteor-infer") as preflight_executor,
+                ThreadPoolExecutor(max_workers=min(
+                    analysis_workers, max(2, getattr(sky_pool, "worker_count", 1) + 1)),
+                    thread_name_prefix="meteor-infer") as preflight_executor,
                 ThreadPoolExecutor(max_workers=analysis_workers, thread_name_prefix="meteor-analyze") as analyzer,
             ):
                 def neighborhood(index: int) -> list[int]:
@@ -2681,6 +3214,31 @@ def run_screening_analysis(
                     nonlocal first_preview, first_preview_index, shape, warmup_submitted
                     stage = "refine" if precise else "first_pass"
                     decode_pending = {}
+                    # Several completed full-size RGB neighbors are resident
+                    # during refinement. On a large RAW batch, extra native
+                    # decoders add their temporary sensor/postprocess buffers
+                    # on top of those snapshots and the SkySeg child models.
+                    # Bound only that native overlap; proxy/JPEG work and all
+                    # frame/model analysis retain their existing concurrency.
+                    sky_children = getattr(sky_pool, "worker_count", 0) if precise else 0
+                    raw_frames = raw_frame_count if sky_children >= 2 else 0
+                    raw_decode_limit = screening_raw_refinement_decode_limit(
+                        decode_workers,
+                        raw_frames, sky_children,
+                        available_memory=psutil.virtual_memory().available if raw_frames >= 16 else None,
+                        available_commit=windows_available_commit_bytes() if raw_frames >= 16 else None,
+                        job_memory_limit=windows_job_memory_limit_bytes() if raw_frames >= 16 else None,
+                    )
+                    if raw_frames >= 16:
+                        cache_stats["raw_refine_decode_limit"] = raw_decode_limit
+                    raw_decode_gate = (threading.BoundedSemaphore(raw_decode_limit)
+                                       if raw_decode_limit < decode_workers else None)
+                    # Carry only the next wave's model work across the wave
+                    # boundary. Arrays remain owned by the existing stage LRU.
+                    preflight_pending = {}
+                    cross_wave = (not precise and sky_pool is not None
+                                  and getattr(inference_pool, "backend", None)
+                                  == "DmlExecutionProvider")
                     unavailable = set(failed_paths)
                     completed = 0
                     total = len(indices)
@@ -2695,6 +3253,11 @@ def run_screening_analysis(
                         core = indices[group_start:group_start + analysis_workers]
                         lookahead = indices[group_start + analysis_workers:
                                             group_start + analysis_workers + decode_workers]
+                        # Keep at most two pending frames per SkySeg child;
+                        # one child still benefits from filling the wave gap.
+                        runway = 2 if getattr(sky_pool, "worker_count", 1) == 1 else 6
+                        prefetch = lookahead[:runway] if cross_wave else []
+                        preflight_targets = set(core + prefetch)
                         required = sorted({other for index in core + lookahead
                                            for other in neighborhood(index)})
                         pinned = {str(files[other]) for other in required}
@@ -2707,28 +3270,35 @@ def run_screening_analysis(
                             path_text = str(files[other])
                             if (path_text not in stage_cache and path_text not in unavailable
                                     and other not in decode_pending):
-                                decode_pending[other] = decoder.submit(
-                                    _screening_decode_pipeline_task, loader, other,
-                                )
+                                gate = (raw_decode_gate if files[other].suffix.lower() in RAW_SUFFIXES
+                                        else None)
+                                decode_pending[other] = decoder.submit(timed_decode, loader, other, gate)
                         prepare_model = getattr(inference_pool, "prepare", None)
                         if not warmup_submitted and prepare_model is not None:
                             analyzer.submit(prepare_model)
                             warmup_submitted = True
                         remaining = set(core)
+                        core_set = set(core)
+                        core_submitted = set()
                         running = {}
                         failures = []
-                        preflight_pending = {}
-
                         def start_preflight(index: int) -> None:
                             # Inference needs only the current frame. Start
                             # it while later RAW neighbors are still decoding.
-                            if index not in remaining or index in preflight_pending:
+                            if (token.cancelled or index not in preflight_targets
+                                    or (index in prefetch and len(core_submitted) != len(core))):
+                                return
+                            if index in preflight_pending:
+                                if index in core_set:
+                                    core_submitted.add(index)
                                 return
                             current = stage_cache.get(str(files[index]))
                             if current is not None:
                                 preflight_pending[index] = preflight_executor.submit(infer_frame, current)
+                                if index in core_set:
+                                    core_submitted.add(index)
 
-                        for index in core:
+                        for index in core + prefetch:
                             start_preflight(index)
 
                         def inputs_for(index: int) -> dict[str, str]:
@@ -2877,7 +3447,7 @@ def run_screening_analysis(
                                 cache_stats[f"{stage}_decoded"] += 1
                                 stage_cache[path_text] = analysis_image
                                 frame_signatures[path_text] = screening_frame_signature(analysis_image)
-                                if other in remaining:
+                                if other in preflight_targets:
                                     start_preflight(other)
                                 if precise:
                                     refine_errors.pop(path_text, None)
@@ -2887,6 +3457,9 @@ def run_screening_analysis(
                                      and proxy_files[other] == files[other])
                                 ):
                                     original_inputs.add(path_text)
+                            if len(core_submitted) == len(core):
+                                for index in prefetch:
+                                    start_preflight(index)
                             for future in list(running):
                                 if future not in done:
                                     continue
@@ -2898,24 +3471,40 @@ def run_screening_analysis(
                                     continue
                                 commit(index, result, evidence)
                         save_checkpoint(stage, force=(group_start == 0 or group_start + analysis_workers >= total))
-                        for future in preflight_pending.values():
-                            future.cancel()
+                        # A precise shortcut or a failed neighborhood may
+                        # never consume its current-frame future. Do not keep
+                        # such masks/trails past this wave; only the next
+                        # first-pass runway may survive.
+                        for index, future in list(preflight_pending.items()):
+                            if index not in prefetch:
+                                future.cancel()
+                                del preflight_pending[index]
                         if token.cancelled:
                             for future in decode_pending.values():
                                 future.cancel()
+                            for future in preflight_pending.values():
+                                future.cancel()
+                            if sky_pool is not None:
+                                sky_pool.abort()
                             return
                     # Only the limited runway can still be pending here.
                     for future in decode_pending.values():
                         future.cancel()
+                    for future in preflight_pending.values():
+                        future.cancel()
 
                 if checkpoint_stage not in {"refine", "completed"}:
+                    active_checkpoint_stage = "first_pass"
+                    stage_started = time.monotonic()
                     run_stage([
                         index for index in range(len(files))
                         if index not in results_by_index and str(files[index]) not in failed_paths
                     ], cache, load_first_pass, False)
+                    timings["first_pass_wall_seconds"] = time.monotonic() - stage_started
                 if token.cancelled:
                     return
                 if analysis_mode == "标准两阶段" and checkpoint_stage != "completed":
+                    active_checkpoint_stage = "refine"
                     candidate_indices = [
                         index for index, result in sorted(results_by_index.items())
                         if (result.candidates or result.plane_count)
@@ -2953,10 +3542,22 @@ def run_screening_analysis(
                                                 if path in original_inputs)
                     def load_precise(index: int) -> np.ndarray:
                         return screening_preview(files[index])
+                    stage_started = time.monotonic()
                     run_stage(candidate_indices, precise_cache, load_precise, True)
+                    timings["refine_wall_seconds"] = time.monotonic() - stage_started
                     if token.cancelled:
                         return
         finally:
+            if (token.cancelled and getattr(token, "pause_requested", False)
+                    and not last_checkpoint_paused):
+                # This worker has passed full input identity verification. Its
+                # own final snapshot records an explicit user pause; an older
+                # checkpoint is never relabeled during discovery or hashing.
+                try:
+                    save_checkpoint(active_checkpoint_stage)
+                except Exception as exc:
+                    if log_warning is not None:
+                        log_warning("暂停筛选分析时保存断点失败", exc)
             if sky_pool is not None:
                 sky_pool.close(cancel=token.cancelled)
             release_model = getattr(inference_pool, "release", None)
@@ -3011,7 +3612,14 @@ def run_screening_analysis(
             cache.move_to_end(first_path)
             trim_array_cache(cache, cache_budget)
         if not token.cancelled:
+            if disk_cache is not None:
+                cache_stats["memory_bytes"] = disk_cache.screening_memory_stats()["bytes"]
             cache_stats["sky_process_jobs"] = sky_pool.tasks_completed if sky_pool is not None else 0
+            cache_stats["sky_process_workers"] = getattr(sky_pool, "worker_count", 1) if sky_pool is not None else 0
+            model_stats_after = screening_inference_cache_stats()
+            for name in ("hits", "misses", "forwards"):
+                cache_stats[f"model_{name}"] = max(
+                    0, model_stats_after.get(name, 0) - model_stats_before.get(name, 0))
             emit((
                 "analysis_finished", generation, source_signature,
                 results, cache, decode_errors, {
@@ -3023,6 +3631,13 @@ def run_screening_analysis(
                     "analysis_errors": list(analysis_errors.items()),
                     "refine_errors": list(refine_errors.items()),
                     "incremental_cache": cache_stats,
+                    "timings": {
+                        **{name: round(value, 6) if isinstance(value, float) else value
+                           for name, value in timings.items()},
+                        "elapsed_seconds": round(time.monotonic() - analysis_started, 6),
+                        "parallel_worker_totals_overlap": True,
+                        "stage_wall_includes_checkpoint": True,
+                    },
                 },
             ))
     except Exception as exc:

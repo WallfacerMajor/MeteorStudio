@@ -18,10 +18,31 @@ from meteor_screening import (
     MeteorScreeningWindow, load_screening_checkpoint, screening_decode_task,
     screening_model_signature, write_screening_checkpoint,
 )
-from meteor_screening_core import _screening_decode_pipeline_task
+from meteor_screening_core import (
+    _screening_decode_pipeline_task, screening_raw_refinement_decode_limit,
+)
 
 
 class RefinementPipelineTests(unittest.TestCase):
+    def test_raw_decode_policy_leaves_single_sky_and_small_batches_unchanged(self):
+        self.assertEqual(screening_raw_refinement_decode_limit(8, 48, 1), 8)
+        self.assertEqual(screening_raw_refinement_decode_limit(8, 15, 2), 8)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            8, 48, 2, available_memory=12 << 30, available_commit=16 << 30), 8)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            8, 48, 2, available_memory=12 << 30, available_commit=16 << 30,
+            job_memory_limit=int(3.7 * (1 << 30))), 4)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            8, 48, 2, available_memory=4 << 30, available_commit=None), 4)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            8, 48, 2, available_memory=3 << 30, available_commit=None), 3)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            2, 48, 2, available_memory=3 << 30), 2)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            4, 48, 2, available_memory=3 << 30), 3)
+        self.assertEqual(screening_raw_refinement_decode_limit(
+            8, 48, 2, available_memory=0, available_commit=16 << 30), 3)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="refinement-pipeline-")
         self.addCleanup(self.temp.cleanup)
@@ -34,7 +55,8 @@ class RefinementPipelineTests(unittest.TestCase):
             (self.source / f"frame_{index:02}{suffix}").touch()
 
     def run_batch(self, *, same=False, decode_hook=None, analysis_hook=None,
-                  save_hook=None, token=None, model=None, tracks=False):
+                  save_hook=None, token=None, model=None, tracks=False,
+                  worker_counts=(2, 1), raw_decode_limit=None):
         token = token or CancellationToken("analysis", 1)
         output = queue.Queue()
         def image(path, precise=False):
@@ -67,7 +89,10 @@ class RefinementPipelineTests(unittest.TestCase):
                 save_hook(payload, token)
         with ExitStack() as stack:
             stack.enter_context(patch("meteor_screening_core.capture_sort_key", side_effect=lambda p: ("", p.name)))
-            stack.enter_context(patch("meteor_screening_core.screening_worker_counts", return_value=(2, 1)))
+            stack.enter_context(patch("meteor_screening_core.screening_worker_counts", return_value=worker_counts))
+            if raw_decode_limit is not None:
+                stack.enter_context(patch("meteor_screening_core.screening_raw_refinement_decode_limit",
+                                          return_value=raw_decode_limit))
             stack.enter_context(patch("meteor_screening_core.ScreeningInferencePool",
                                       return_value=SimpleNamespace(detect=lambda *_: None)))
             stack.enter_context(patch("meteor_screening_core.screening_fast_preview", side_effect=lambda p, **kw: image(p)))
@@ -120,7 +145,7 @@ class RefinementPipelineTests(unittest.TestCase):
         lock = threading.Lock()
         class MeasuredExecutor(ThreadPoolExecutor):
             def submit(self, function, *args, **kwargs):
-                if function.__name__ != "_screening_decode_pipeline_task":
+                if function.__name__ not in {"_screening_decode_pipeline_task", "timed_decode"}:
                     return super().submit(function, *args, **kwargs)
                 with lock:
                     counts["pending"] += 1
@@ -137,6 +162,65 @@ class RefinementPipelineTests(unittest.TestCase):
         self.assertLessEqual(counts["peak"], 7 * (2 + 1))
         self.assertEqual(counts["pending"], 0)
         self.assertEqual(len(saved["refined_paths"]), 60)
+
+    def test_large_raw_refinement_bounds_native_buffers_without_stalling_analysis(self):
+        self.inputs([".arw"] * 24)
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0, "analysis_while_decoding": False}
+        def decode(_index):
+            # Stand in for a large LibRaw sensor/postprocess allocation.
+            temporary = bytearray(16 << 20)
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                time.sleep(0.025)
+                self.assertEqual(len(temporary), 16 << 20)
+            finally:
+                with lock:
+                    state["active"] -= 1
+        def analyze(marker):
+            if marker >= 100:
+                with lock:
+                    state["analysis_while_decoding"] |= state["active"] > 0
+        _, saved = self.run_batch(
+            decode_hook=decode, analysis_hook=analyze, worker_counts=(6, 6),
+            raw_decode_limit=3,
+        )
+        self.assertEqual(state["peak"], 3)
+        self.assertEqual(state["active"], 0)
+        self.assertTrue(state["analysis_while_decoding"])
+        self.assertEqual(sorted(self.calls["precise"]), list(range(24)))
+        self.assertEqual(len(saved["refined_paths"]), 24)
+
+    def test_large_raw_decode_failure_releases_slot_and_resumes(self):
+        self.inputs([".arw"] * 24)
+        def fail(index):
+            if index == 4:
+                raise OSError("synthetic native read failure")
+        _, saved = self.run_batch(decode_hook=fail, worker_counts=(6, 6), raw_decode_limit=3)
+        self.assertEqual(saved["stage"], "refine")
+        self.assertEqual(sorted(self.calls["precise"]), list(range(24)))
+        self.assertLess(len(saved["refined_paths"]), 24)
+        _, saved = self.run_batch(worker_counts=(6, 6), raw_decode_limit=3)
+        self.assertEqual(saved["stage"], "completed")
+        self.assertEqual(len(saved["refined_paths"]), 24)
+
+    def test_large_raw_cancellation_does_not_drain_waiting_decodes(self):
+        self.inputs([".arw"] * 24)
+        token = CancellationToken("analysis", 1)
+        def decode(_index):
+            time.sleep(0.03)
+        def analyze(marker):
+            if marker >= 100:
+                token.cancel()
+        messages, saved = self.run_batch(
+            decode_hook=decode, analysis_hook=analyze,
+            token=token, worker_counts=(6, 6), raw_decode_limit=3,
+        )
+        self.assertFalse(any(message[0] == "analysis_finished" for message in messages))
+        self.assertLess(len(self.calls["precise"]), 24)
+        self.assertNotEqual(saved["stage"], "completed")
 
     def test_original_jpg_and_tiff_skip_duplicate_decode_and_analysis(self):
         self.inputs([".jpg", ".tif", ".jpg", ".tif", ".jpg", ".tif", ".jpg"])
@@ -216,34 +300,54 @@ class RefinementPipelineTests(unittest.TestCase):
         saved.pop("model_signature")
         write_screening_checkpoint(self.checkpoint, saved)
         before = self.checkpoint.read_bytes()
-        window = SimpleNamespace(analysis_running=False, source_dir=SimpleNamespace(get=lambda: str(self.source)),
-                                 analysis_mode=SimpleNamespace(get=lambda: "标准两阶段"), status=SimpleNamespace(set=MagicMock()), analyze=MagicMock())
+        status_value = {"text": "保留断点，等待人工检查"}
+        def set_status(text):
+            status_value["text"] = text
+        window = SimpleNamespace(
+            analysis_running=False, analysis_cancel_pending=False, export_running=False,
+            source_dir=SimpleNamespace(get=lambda: str(self.source)),
+            analysis_mode=SimpleNamespace(get=lambda: "标准两阶段"),
+            status=SimpleNamespace(get=lambda: status_value["text"],
+                                   set=MagicMock(side_effect=set_status)),
+            analyze=MagicMock(), work_queue=queue.Queue(),
+            _checkpoint_probe_generation=0, winfo_exists=lambda: False,
+        )
+        window.background_tasks = SimpleNamespace(
+            submit=MagicMock(side_effect=lambda _name, task, **_kwargs:
+                             task(SimpleNamespace(cancelled=False))),
+            active_count=lambda _name: 0,
+        )
+        window._inspect_checkpoint_worker = lambda *args: MeteorScreeningWindow._inspect_checkpoint_worker(window, *args)
         with patch("meteor_screening.screening_analysis_checkpoint_file_path", return_value=self.checkpoint), patch("meteor_composer.load_meteor_ranker", return_value=None):
             MeteorScreeningWindow._resume_analysis_checkpoint(window)
+            MeteorScreeningWindow._poll_queue(window)
         window.analyze.assert_not_called()
         self.assertEqual(self.checkpoint.read_bytes(), before)
         self.assertIn("保留断点", window.status.set.call_args.args[0])
 
     def test_failure_resume_preserves_temporal_aircraft_evidence(self):
         self.inputs([".arw"] * 3)
-        messages, baseline = self.run_batch(tracks=True)
-        expected = [result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]]
-        self.assertEqual(expected, [[], [], []])
-        self.checkpoint.unlink()
-        def fail(marker):
-            if marker == 101:
-                raise RuntimeError("one precise frame needs retry")
-        messages, saved = self.run_batch(tracks=True, analysis_hook=fail)
-        self.assertEqual(saved["stage"], "refine")
-        self.assertEqual([len(result["candidates"]) for result in saved["results"]], [1, 1, 1])
-        self.assertEqual([result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]], expected)
-        messages, saved = self.run_batch(tracks=True)
-        actual = [result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]]
-        self.assertEqual(actual, expected)
-        self.assertEqual(saved["stage"], "completed")
-        # The checkpoint intentionally retains unsuppressed frame proposals so
-        # a changed sequence can recompute temporal rejection from raw evidence.
-        self.assertEqual([len(result["candidates"]) for result in saved["results"]], [1, 1, 1])
+        # Keep all three passes on the checkpoint path; a warm raw-result cache
+        # would skip the injected precise failure entirely.
+        with patch("persistent_cache.get_cache", return_value=None):
+            messages, baseline = self.run_batch(tracks=True)
+            expected = [result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]]
+            self.assertEqual(expected, [[], [], []])
+            self.checkpoint.unlink()
+            def fail(marker):
+                if marker == 101:
+                    raise RuntimeError("one precise frame needs retry")
+            messages, saved = self.run_batch(tracks=True, analysis_hook=fail)
+            self.assertEqual(saved["stage"], "refine")
+            self.assertEqual([len(result["candidates"]) for result in saved["results"]], [1, 1, 1])
+            self.assertEqual([result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]], expected)
+            messages, saved = self.run_batch(tracks=True)
+            actual = [result.candidates for result in next(m for m in messages if m[0] == "analysis_finished")[3]]
+            self.assertEqual(actual, expected)
+            self.assertEqual(saved["stage"], "completed")
+            # The checkpoint intentionally retains unsuppressed frame proposals so
+            # a changed sequence can recompute temporal rejection from raw evidence.
+            self.assertEqual([len(result["candidates"]) for result in saved["results"]], [1, 1, 1])
 
     def test_ui_consumption_preserves_failed_checkpoint_and_cleans_success(self):
         self.inputs([".arw"] * 7)
@@ -255,17 +359,26 @@ class RefinementPipelineTests(unittest.TestCase):
             output = queue.Queue()
             output.put(next(message for message in messages if message[0] == "analysis_finished"))
             window = SimpleNamespace(
-                work_queue=output, analysis_generation=1,
+                work_queue=output, analysis_generation=1, analysis_running=True,
+                analysis_cancel_pending=False, export_cancel_pending=False,
                 source_dir=SimpleNamespace(get=lambda: str(self.source)),
                 analyze_button=MagicMock(), status=SimpleNamespace(set=MagicMock()),
                 export_button=MagicMock(),
                 preview_cache_budget=1024, progress={}, _refresh_tree=MagicMock(),
                 _show_selected=MagicMock(), _effective_decision=lambda result: True,
                 _save_autosave=MagicMock(return_value=True), winfo_exists=lambda: False,
+                _hide_progress_ui=MagicMock(),
+                _set_completed_progress_ui=MagicMock(),
+                background_tasks=SimpleNamespace(active_count=lambda _name: 0),
             )
             with patch("meteor_screening.screening_analysis_checkpoint_file_path", return_value=self.checkpoint), patch("meteor_screening.append_runtime_log"):
                 MeteorScreeningWindow._poll_queue(window)
             window._save_autosave.assert_called_once()
+            window._hide_progress_ui.assert_called_once()
+            window._set_completed_progress_ui.assert_called_once()
+            self.assertFalse(window.analysis_running)
+            self.assertEqual(window.progress["value"], 100)
+            self.assertIn("分析完成", window.status.set.call_args.args[0])
         consume(messages)
         self.assertTrue(self.checkpoint.exists())
         self.assertEqual(load_screening_checkpoint(self.checkpoint)["stage"], "refine")

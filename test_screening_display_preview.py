@@ -78,9 +78,12 @@ class ScreeningDisplayToneTests(unittest.TestCase):
         window = SimpleNamespace(work_queue=messages, analysis_generation=2,
                                  source_dir=SimpleNamespace(get=lambda: 'source'), files=[Path('frame.arw')],
                                  full_preview_loading={'frame.arw'}, full_preview_active_path='frame.arw',
+                                 _full_preview_failed=set(),
                                  preview_path='frame.arw', use_original_preview=SimpleNamespace(get=lambda: True),
                                  preview_zoom=2.3, preview_pan_x=31.0, preview_pan_y=-25.0,
                                  _store_full_preview=MagicMock(), _rebuild_preview_overlay=MagicMock(),
+                                 _ensure_original_preview=MagicMock(),
+                                 _update_preview_retry=MagicMock(),
                                  status=SimpleNamespace(set=MagicMock()), winfo_exists=lambda: False)
         MeteorScreeningWindow._poll_queue(window)
         self.assertEqual((window.preview_zoom, window.preview_pan_x, window.preview_pan_y), (2.3, 31.0, -25.0))
@@ -97,6 +100,8 @@ class ScreeningDisplayToneTests(unittest.TestCase):
                                  use_original_preview=SimpleNamespace(get=lambda: value['enabled'], set=lambda enabled: value.update(enabled=enabled)),
                                  preview_cache=OrderedDict([('frame.arw', np.full_like(camera, 120))]),
                                  display_preview_cache=OrderedDict([('frame.arw', camera)]),
+                                 full_preview_cache=OrderedDict(), _ensure_original_preview=MagicMock(),
+                                 _update_preview_retry=MagicMock(),
                                  preview_zoom=2.3, preview_pan_x=31.0, preview_pan_y=-25.0,
                                  _rebuild_preview_overlay=MagicMock(), status=SimpleNamespace(set=MagicMock()), winfo_exists=lambda: False)
         MeteorScreeningWindow._poll_queue(window)

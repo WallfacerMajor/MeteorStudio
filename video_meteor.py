@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from platform_utils import open_folder
 from error_dialog import append_runtime_log, show_copyable_error, show_runtime_log
 from background_tasks import (
@@ -34,6 +34,7 @@ from video_retime_prefetch import RetimePrefetchCapture, worth_prefetching
 from video_playback_plan import (
     build_playback_plan, same_clip_bounds, same_screen_duration, same_screen_schedule,
 )
+from video_same_screen_preview import SameScreenPreview
 
 from video_meteor_core import *
 from video_meteor_core import _CachedFrameReader
@@ -124,6 +125,8 @@ class VideoMeteorWindow(tk.Toplevel):
         self.playback_mode.trace_add("write", lambda *_: self._sync_playback_options())
         self.use_base_clip.trace_add("write", lambda *_: self._sync_playback_options())
         self.video_path.trace_add("write", lambda *_: self._video_path_changed())
+        self.clean_video_path.trace_add("write", lambda *_: self._close_same_screen_preview())
+        self.input_mode_label.trace_add("write", lambda *_: self._close_same_screen_preview())
         self._sync_playback_options()
         self.after_idle(self._sync_empty_video)
         from action_icons import iconize_actions
@@ -156,6 +159,7 @@ class VideoMeteorWindow(tk.Toplevel):
         self._source_frame_identity = None
 
     def _video_path_changed(self) -> None:
+        self._close_same_screen_preview()
         self._close_source_frame_reader()
         self.preview_frame = None
         self.preview_photo = None
@@ -171,6 +175,11 @@ class VideoMeteorWindow(tk.Toplevel):
         if hasattr(self, "_preview_background_cache"):
             self._preview_background_cache = {}
         self._sync_empty_video()
+
+    def _close_same_screen_preview(self) -> None:
+        previous = getattr(self, "_same_screen_preview_close", None)
+        if previous is not None:
+            previous()
 
     def _build_ui(self) -> None:
         root = ttk.Frame(self, padding=10)
@@ -544,7 +553,7 @@ class VideoMeteorWindow(tk.Toplevel):
         if path:
             self.output_dir.set(path)
 
-    def _validate_paths(self) -> tuple[Path, Path | None, Path]:
+    def _validate_input_paths(self) -> tuple[Path, Path | None]:
         video = Path(self.video_path.get()).expanduser()
         if not video.is_file() or video.suffix.lower() not in VIDEO_SUFFIXES:
             raise ValueError("请选择有效的流星视频")
@@ -555,6 +564,10 @@ class VideoMeteorWindow(tk.Toplevel):
                 raise ValueError("当前模式需要选择干净参考视频")
             if clean.resolve() == video.resolve():
                 raise ValueError("流星视频和干净参考视频不能是同一个文件")
+        return video, clean
+
+    def _validate_paths(self) -> tuple[Path, Path | None, Path]:
+        video, clean = self._validate_input_paths()
         output_text = self.output_dir.get().strip()
         if not output_text:
             output = video.parent / "MeteorStudio_Output"
@@ -565,6 +578,24 @@ class VideoMeteorWindow(tk.Toplevel):
             raise ValueError("输出文件夹需与源视频素材文件夹分开")
         output.mkdir(parents=True, exist_ok=True)
         return video, clean, output
+
+    def _playable_events(self) -> list[VideoEvent]:
+        defaults = self._current_settings()
+        return [event for event in self.events if event.accepted and
+                any(not stroke.erase for stroke in event_strokes_for_view(event, defaults))]
+
+    def _resolve_base_event_frame(self, playable: list[VideoEvent], requested: bool) -> int | None:
+        if not requested:
+            return None
+        if self.base_event_frame is not None:
+            if any(event.frame == self.base_event_frame for event in playable):
+                self.base_clip_label.set(f"底片段：第 {self.base_event_frame} 帧")
+                return self.base_event_frame
+            self.base_clip_label.set(f"底片段：第 {self.base_event_frame} 帧不可用")
+            raise ValueError("选定的底片段已排除或没有有效蒙版；请重新选择一颗已确认流星，或恢复该候选")
+        if self.current_event is not None and any(event.frame == self.current_event.frame for event in playable):
+            return self.current_event.frame
+        return playable[0].frame
 
     def _start_worker(self, worker: Callable[[CancellationToken], tuple], label: str) -> None:
         if self.busy:
@@ -1456,17 +1487,17 @@ class VideoMeteorWindow(tk.Toplevel):
     def preview_same_screen(self) -> None:
         if self.busy:
             return
+        self._close_same_screen_preview()
         try:
-            video, clean, _ = self._validate_paths()
+            video, clean = self._validate_input_paths()
             defaults = self._current_settings()
             events = copy.deepcopy(self.events)
             retain_finished = bool(self.retain_finished.get())
-            if not any(event.accepted for event in events):
+            playable = self._playable_events()
+            if not playable:
                 raise ValueError("请先确认至少一颗流星")
             base_requested = bool(self.use_base_clip.get())
-            base_frame = (self.base_event_frame if self.base_event_frame is not None else
-                          self.current_event.frame if self.current_event is not None and self.current_event.accepted else
-                          next(event.frame for event in events if event.accepted)) if base_requested else None
+            base_frame = self._resolve_base_event_frame(playable, base_requested)
         except Exception as exc:
             show_copyable_error(self.title(), str(exc), parent=self)
             return
@@ -1495,101 +1526,212 @@ class VideoMeteorWindow(tk.Toplevel):
                                   suppressed_clips: list[EventClip] | None = None) -> None:
         if not clips:
             raise ValueError("确认的候选中没有可播放的真实流星亮度层")
-        height, width = info.height, info.width
-        fps = info.fps
-        scale = min(1.0, 920 / width, 600 / height)
-        size = (max(1, round(width * scale)), max(1, round(height * scale)))
-        small_background = (cv2.resize(background, size, interpolation=cv2.INTER_AREA)
-                            if background is not None else None)
-        small_clips = []
-        for clip in clips:
-            layers = []
-            for layer in clip.layers:
-                x0, x1 = round(layer.x0 * size[0] / width), round(layer.x1 * size[0] / width)
-                y0, y1 = round(layer.y0 * size[1] / height), round(layer.y1 * size[1] / height)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                residual = cv2.resize(layer.residual, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA)
-                layers.append(ResidualLayer(layer.frame, x0, y0, x1, y1, residual,
-                                            layer.settings, layer.source_offset))
-            if layers:
-                small_clips.append(EventClip(clip.start_frame, layers, clip.settings))
-        small_suppressed = []
-        for clip in suppressed_clips or ():
-            layers = []
-            for layer in clip.layers:
-                x0, x1 = round(layer.x0 * size[0] / width), round(layer.x1 * size[0] / width)
-                y0, y1 = round(layer.y0 * size[1] / height), round(layer.y1 * size[1] / height)
-                if x1 > x0 and y1 > y0:
-                    residual = cv2.resize(layer.residual, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA)
-                    layers.append(ResidualLayer(layer.frame, x0, y0, x1, y1, residual,
-                                                layer.settings, layer.source_offset))
-            if layers:
-                small_suppressed.append(EventClip(clip.start_frame, layers, clip.settings))
-        plan = build_playback_plan(info, small_clips, base_frame,
-                                   small_suppressed, retain_finished)
+        previous = getattr(self, "_same_screen_preview_close", None)
+        if previous is not None:
+            previous()
+        producer = SameScreenPreview(background, clips, info, retain_finished,
+                                     video, base_frame, suppressed_clips)
+        width, height = producer.size
         viewer = tk.Toplevel(self)
-        viewer.title("流星同屏播放预览")
-        viewer.geometry(f"{size[0]}x{size[1] + 48}")
-        label = ttk.Label(viewer, text="同一张背景 · 已确认流星同时起播")
-        label.pack(fill="x", padx=8, pady=5)
-        canvas = tk.Canvas(viewer, width=size[0], height=size[1], highlightthickness=0)
+        viewer.title("\u6d41\u661f\u540c\u5c4f\u64ad\u653e\u9884\u89c8")
+        viewer.geometry(f"{max(width, 440)}x{max(height + 86, 330)}")
+        viewer.minsize(360, 280)
+        mode = "原片段" if producer.dynamic else "固定底图"
+        info_text = tk.StringVar(value=f"{mode} 准备画面…")
+        toolbar = ttk.Frame(viewer)
+        toolbar.pack(fill="x", padx=6, pady=(3, 0))
+        canvas = tk.Canvas(viewer, width=width, height=height,
+                           highlightthickness=0, background="#242424")
         canvas.pack(fill="both", expand=True)
-        total = plan.output_frames
-        persistent_layers = ([persistent_clip_layer(clip) for clip in
-                              plan.persistent_order]
-                             if retain_finished else None)
-        base_clip = plan.base_clip
-        capture = None
-        if base_clip is not None:
-            capture = cv2.VideoCapture(str(video))
-            capture.set(cv2.CAP_PROP_POS_FRAMES, plan.base_start)
-            label.configure(text="所选流星原片段 · 其他已确认流星同时起播")
+        timeline = ttk.Frame(viewer)
+        timeline.pack(fill="x", padx=6, pady=(0, 4))
+        playing = True
         frame_index = 0
+        displayed = -1
+        deadline = time.monotonic()
         photo = None
         image_item = None
+        timer = None
+        closed = False
+        failed = False
+        scrubbing = False
+        position = tk.DoubleVar(value=0)
+        last_frame = None
+
+        def button_icon(kind: str) -> ImageTk.PhotoImage:
+            art = Image.new("RGBA", (64, 64))
+            draw = ImageDraw.Draw(art)
+            white = "#dce2e6"
+            if kind == "play":
+                draw.polygon([(21, 12), (51, 32), (21, 52)], fill=white)
+            elif kind == "pause":
+                draw.rectangle((15, 13, 25, 51), fill=white)
+                draw.rectangle((39, 13, 49, 51), fill=white)
+            else:
+                draw.rectangle((12, 13, 19, 51), fill=white)
+                draw.polygon([(20, 32), (49, 12), (49, 52)], fill=white)
+            return ImageTk.PhotoImage(art.resize((20, 20), Image.Resampling.LANCZOS), master=viewer)
+
+        icons = {name: button_icon(name) for name in ("play", "pause", "start")}
+
+        def show_frame(index: int, frame: np.ndarray) -> None:
+            nonlocal photo, image_item, last_frame
+            last_frame = frame
+            display = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            area_w = max(1, canvas.winfo_width())
+            area_h = max(1, canvas.winfo_height())
+            factor = min(area_w / width, area_h / height)
+            drawn = (max(1, round(width * factor)), max(1, round(height * factor)))
+            if drawn != (width, height):
+                display = display.resize(drawn, Image.Resampling.BILINEAR)
+            photo = ImageTk.PhotoImage(display, master=canvas)
+            x, y = area_w // 2, area_h // 2
+            if image_item is None:
+                image_item = canvas.create_image(x, y, anchor="center", image=photo)
+            else:
+                canvas.coords(image_item, x, y)
+                canvas.itemconfigure(image_item, image=photo)
+            info_text.set(f"{mode} {index / producer.fps:.2f}/{producer.total / producer.fps:.2f}s"
+                          + (" 暂停" if not playing else ""))
+
+        def close() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            if getattr(self, "_same_screen_preview_close", None) is close:
+                self._same_screen_preview_close = None
+            if timer is not None:
+                try:
+                    viewer.after_cancel(timer)
+                except tk.TclError:
+                    pass
+            producer.close()
+            if viewer.winfo_exists():
+                viewer.destroy()
+
+        def jump(index: int) -> None:
+            nonlocal frame_index, deadline, displayed
+            if failed:
+                return
+            frame_index = max(0, min(producer.total - 1, index))
+            displayed = -1
+            deadline = time.monotonic()
+            producer.request(frame_index)
+
+        def toggle() -> None:
+            nonlocal playing, deadline, frame_index
+            if failed:
+                return
+            playing = not playing
+            if displayed >= 0:
+                frame_index = ((displayed + 1) % producer.total if playing else displayed)
+            deadline = time.monotonic() + (1.0 / producer.fps if playing else 0)
+            play_button.configure(image=icons["pause" if playing else "play"])
+            if displayed >= 0 and last_frame is not None:
+                show_frame(displayed, last_frame)
+            producer.request(frame_index)
+
+        start_button = ttk.Button(toolbar, image=icons["start"], width=3, command=lambda: jump(0))
+        start_button.pack(side="right")
+        start_button.configure(takefocus=True)
+        play_button = ttk.Button(toolbar, image=icons["pause"], width=3, command=toggle)
+        play_button.pack(side="right", padx=(0, 3))
+        play_button.configure(takefocus=True)
+        ttk.Label(toolbar, textvariable=info_text).pack(side="left", fill="x", expand=True)
+        seek = ttk.Scale(timeline, from_=0, to=max(0, producer.total - 1),
+                         orient="horizontal", variable=position,
+                         command=lambda value: scrub_to(value) if scrubbing else None)
+        seek.pack(side="left", fill="x", expand=True)
+        seek.bind("<ButtonPress-1>", lambda _event: set_scrubbing(True))
+        seek.bind("<ButtonRelease-1>", lambda _event: set_scrubbing(False))
+
+        def scrub_to(value: str) -> None:
+            jump(round(float(value)))
+
+        def set_scrubbing(active: bool) -> None:
+            nonlocal scrubbing
+            scrubbing = active
+            if active and playing:
+                toggle()
+            if not active:
+                jump(round(float(position.get())))
+
+        def key_control(event: tk.Event) -> str | None:
+            if event.keysym == "Escape":
+                close()
+            elif failed:
+                return "break"
+            elif event.keysym == "space":
+                toggle()
+            elif event.keysym in ("Left", "Right"):
+                if playing:
+                    toggle()
+                jump((displayed if displayed >= 0 else frame_index) +
+                     (-1 if event.keysym == "Left" else 1))
+            else:
+                return None
+            return "break"
+
+        viewer.bind("<KeyPress>", key_control)
+        for control in (seek, play_button, start_button):
+            control.bind("<KeyPress>", key_control)
+        canvas.bind("<Configure>", lambda _event: show_frame(displayed, last_frame)
+                    if last_frame is not None and displayed >= 0 else None)
 
         def tick() -> None:
-            nonlocal frame_index, photo, image_item
-            if not viewer.winfo_exists():
+            nonlocal timer, frame_index, displayed, deadline, photo, image_item, failed
+            if closed:
                 return
-            if capture is not None:
-                ok, source = capture.read()
-                if not ok:
-                    frame_index = 0
-                    capture.set(cv2.CAP_PROP_POS_FRAMES, plan.base_start)
-                    ok, source = capture.read()
-                    if not ok:
-                        viewer.destroy()
-                        return
-                source = cv2.resize(source, size, interpolation=cv2.INTER_AREA)
-                frame = same_clip_frame(source, plan.base_start + frame_index, frame_index,
-                                        plan.onset, base_clip, small_clips, plan.overlay_schedule,
-                                        plan.natural_removal, retain_finished, persistent_layers)
-            else:
-                frame = same_screen_frame(small_background, small_clips, frame_index, fps,
-                                          retain_finished, persistent_layers, plan.static_schedule)
-            photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), master=canvas)
-            if image_item is None:
-                image_item = canvas.create_image(0, 0, anchor="nw", image=photo)
-            else:
-                canvas.itemconfigure(image_item, image=photo)
-            frame_index = (frame_index + 1) % total
-            viewer.after(max(10, round(1000 / fps)), tick)
+            if producer.error is not None:
+                failed = True
+                message = f"{mode}预览失败：{producer.error}"
+                info_text.set("预览失败 · 请查看运行日志")
+                play_button.configure(state="disabled")
+                start_button.configure(state="disabled")
+                seek.configure(state="disabled")
+                producer.close()
+                show_copyable_error(viewer.title(), message, parent=viewer)
+                return
+            now = time.monotonic()
+            if scrubbing:
+                producer.request(frame_index)
+            if (not scrubbing or displayed < 0) and (displayed < 0 or (playing and now >= deadline)):
+                producer.request(frame_index)
+                frame = producer.get(frame_index)
+                if frame is not None:
+                    displayed = frame_index
+                    if not scrubbing:
+                        position.set(frame_index)
+                    show_frame(frame_index, frame)
+                    if playing:
+                        frame_index = (frame_index + 1) % producer.total
+                        # Accumulate ideal presentation times; resync after a
+                        # genuinely late decode instead of rushing catch-up frames.
+                        interval = 1.0 / producer.fps
+                        next_deadline = deadline + interval
+                        presented_at = time.monotonic()
+                        deadline = (presented_at + interval if
+                                    presented_at > next_deadline + interval * .25
+                                    else next_deadline)
+                        producer.request(frame_index)
+            now = time.monotonic()
+            delay = (10 if displayed < 0 or scrubbing or (playing and now >= deadline)
+                     else max(1, round((deadline - now) * 1000)) if playing else 80)
+            timer = viewer.after(delay, tick)
 
+        viewer.protocol("WM_DELETE_WINDOW", close)
+        viewer.bind("<Destroy>", lambda event: close() if event.widget is viewer else None)
+        self._same_screen_preview_close = close
+        producer.request(0)
         tick()
-        if capture is not None:
-            viewer.protocol("WM_DELETE_WINDOW", lambda: (capture.release(), viewer.destroy()))
 
     def export(self) -> None:
         if self.busy:
             return
         try:
             video, clean, output_dir = self._validate_paths()
-            accepted = [
-                event for event in self.events
-                if event.accepted and any(not stroke.erase for stroke in ensure_event_strokes(event, self._current_settings()))
-            ]
+            accepted = self._playable_events()
             if not accepted:
                 raise ValueError("没有已确认的流星候选")
             defaults = self._current_settings()
@@ -1601,9 +1743,7 @@ class VideoMeteorWindow(tk.Toplevel):
             same_screen = self.playback_mode.get() == PLAYBACK_MODES[1]
             retain_finished = bool(self.retain_finished.get())
             base_requested = same_screen and bool(self.use_base_clip.get())
-            base_frame = (self.base_event_frame if self.base_event_frame is not None else
-                          self.current_event.frame if self.current_event is not None and self.current_event.accepted else
-                          accepted[0].frame) if base_requested else None
+            base_frame = self._resolve_base_event_frame(accepted, base_requested)
             if same_screen:
                 keep_audio = False
             events_snapshot = [VideoEvent(**json.loads(json.dumps(asdict(event)))) for event in self.events]

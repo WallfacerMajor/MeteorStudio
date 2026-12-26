@@ -12,8 +12,9 @@ import numpy as np
 from PIL import Image
 
 from background_tasks import CancellationToken
-from meteor_screening_core import run_screening_analysis
+from meteor_screening_core import run_screening_analysis, screening_sky_process_workers
 from pretrained_detection import PretrainedTrails
+from screening_skyseg_process import SkySegProcessGroup
 
 
 class _FakeSkyPool:
@@ -24,6 +25,7 @@ class _FakeSkyPool:
         self.max_pending = max_pending
         self.started = self.closed = self.aborted = False
         self.tasks_completed = 0
+        self.failed = None
         self.__class__.created.append(self)
 
     def start(self):
@@ -51,6 +53,38 @@ class _FakeSkyPool:
 
 
 class ScreeningSkyProcessSelectionTests(unittest.TestCase):
+    def test_worker_budget_and_independent_future_status(self):
+        self.assertEqual(screening_sky_process_workers(23, 9 << 30), 0)
+        self.assertEqual(screening_sky_process_workers(24, 3 << 30), 1)
+        self.assertEqual(screening_sky_process_workers(96, 4 << 30), 2)
+        self.assertEqual(screening_sky_process_workers(512, 6 << 30), 2)
+        self.assertEqual(screening_sky_process_workers(512, 7 << 30), 3)
+        self.assertEqual(screening_sky_process_workers(
+            48, 11 << 30, raw_frames=48, decode_workers=8), 2)
+        self.assertEqual(screening_sky_process_workers(
+            48, 10 << 30, raw_frames=48, decode_workers=8), 1)
+        self.assertEqual(screening_sky_process_workers(
+            48, 43 << 28, raw_frames=48, decode_workers=8), 2)
+        self.assertEqual(screening_sky_process_workers(
+            48, 12 << 30, raw_frames=16, decode_workers=8), 2)
+        self.assertEqual(screening_sky_process_workers(
+            512, 11 << 30, raw_frames=512, decode_workers=8), 2)
+        self.assertEqual(screening_sky_process_workers(
+            512, 12 << 30, raw_frames=512, decode_workers=8), 3)
+        _FakeSkyPool.created.clear()
+        with patch("screening_skyseg_process.SkySegProcessPool", _FakeSkyPool):
+            group = SkySegProcessGroup(2, max_pending_per_worker=4)
+            futures = [group.submit(np.full((8, 8, 3), index, np.uint8))
+                       for index in range(1, 9)]
+            self.assertEqual(group.worker_count, 2)
+            self.assertEqual(len(_FakeSkyPool.created), 2)
+            self.assertEqual([int(future.result()[0, 0]) for future in futures], [0] * 8)
+            self.assertTrue(all(future.skyseg_status["actual"] == "CPU" for future in futures))
+            self.assertEqual(group.tasks_completed, 8)
+            self.assertEqual(sum(pool.tasks_completed for pool in _FakeSkyPool.created), 8)
+            group.close()
+            self.assertTrue(all(pool.closed for pool in _FakeSkyPool.created))
+
     def test_large_jpeg_remainder_uses_bounded_child_and_recovers_one_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -88,6 +122,7 @@ class ScreeningSkyProcessSelectionTests(unittest.TestCase):
                            autospec=True, side_effect=lambda pool: setattr(
                                pool, "backend", "DmlExecutionProvider")), \
                      patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)), \
+                     patch("meteor_screening_core.windows_available_commit_bytes", return_value=None), \
                      patch("meteor_screening_core.psutil.virtual_memory") as memory, \
                      patch("screening_skyseg_process.SkySegProcessPool", _FakeSkyPool), \
                      patch("meteor_screening_core.ScreeningInferencePool.detect",
