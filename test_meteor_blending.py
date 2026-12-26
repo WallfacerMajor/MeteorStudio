@@ -4,7 +4,7 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from meteor_blending import blend_signal, remove_mask_stars
+from meteor_blending import blend_kind, blend_signal, remove_mask_stars
 from meteor_composer import Stroke, compose_meteor_objects, compose_meteor_sources, transformed_object_crop, stroke_for_image_crop
 
 
@@ -17,6 +17,15 @@ class BlendingTests(unittest.TestCase):
             np.testing.assert_allclose(blend_signal(d,s,a,maximum,'滤色'), maximum*.64, rtol=1e-6)
             np.testing.assert_allclose(blend_signal(d,s,a,maximum,'线性减淡（添加）'), maximum*.7, rtol=1e-6)
             np.testing.assert_allclose(blend_signal(d,s,a*0,maximum,'滤色'),d,rtol=1e-6)
+
+    def test_natural_mode_uses_isolated_screen_not_legacy_maximum(self):
+        self.assertEqual(blend_kind('自然融合'), 'screen')
+        destination = np.full((1, 1, 3), 100.0)
+        signal = np.full((1, 1, 3), 80.0)
+        alpha = np.ones((1, 1), np.float32)
+        natural = blend_signal(destination, signal, alpha, 255.0, '自然融合')
+        screen = blend_signal(destination, signal, alpha, 255.0, '滤色')
+        np.testing.assert_allclose(natural, screen)
 
     def test_overlap_and_source_groups(self):
         for dtype, maximum in ((np.uint8,255),(np.uint16,65535)):

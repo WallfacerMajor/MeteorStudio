@@ -1,4 +1,5 @@
 numpy>=2.0
+numexpr>=2.10
 opencv-python>=4.10
 Pillow>=10.0
 psutil>=6.0

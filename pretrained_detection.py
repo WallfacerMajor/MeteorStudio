@@ -6,11 +6,14 @@ Model loading only happens on demand in the existing analysis workers.
 from __future__ import annotations
 
 import hashlib
+import atexit
 import importlib.util
+from importlib import metadata
 import json
 import os
 import sys
 import threading
+from contextlib import nullcontext
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,15 +21,31 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-VERSION = "2026-09-29-skyseg-metdetpy-v1"
+VERSION = "2026-09-29-skyseg-metdetpy-v3-full-valid"
 _ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 _ASSETS = _ROOT / "model_assets"
 _sky_lock = threading.RLock()
+_sky_thread_status = threading.local()
 _meteor_lock = threading.RLock()
 _sky_net = None
+_sky_nets: dict[str, object] = {}
+_sky_net_backend = None
+_sky_last_backend = None
+_sky_edge_verified_cpu = False
+_sky_device_failure = False
+_sky_adaptive_cpu_shapes: set[tuple[int, int]] = set()
+_sky_edge_streaks: dict[tuple[int, int], int] = {}
+_sky_adaptive_cpu = False
+_sky_result_source = None
+_sky_gpu_executed = False
+_sky_disk_fingerprints: dict[str, str] = {}
+_sky_gpu_unavailable = False
+_sky_gpu_initialized = False
 _meteor_net = None
-_sky_cache: OrderedDict[str, np.ndarray] = OrderedDict()
-_meteor_cache: OrderedDict[str, tuple] = OrderedDict()
+_sky_net_version = None
+_meteor_net_version = None
+_sky_cache: OrderedDict[str, tuple[tuple[int, int], str, bytes]] = OrderedDict()
+_meteor_cache: OrderedDict[tuple, tuple] = OrderedDict()
 _reported: set[str] = set()
 
 
@@ -48,8 +67,14 @@ def _log_once(key: str, text: str) -> None:
     if key in _reported:
         return
     _reported.add(key)
-    from runtime_log import append_runtime_log
-    append_runtime_log(text)
+    # The desktop keeps its selectable in-app log. Headless analyses must not
+    # load Tk just to report a model fallback.
+    if "tkinter" in sys.modules:
+        from runtime_log import append_runtime_log
+        append_runtime_log(text)
+    else:
+        import logging
+        logging.getLogger(__name__).warning("%s", text)
 
 
 def _enabled() -> bool:
@@ -57,18 +82,35 @@ def _enabled() -> bool:
 
 
 def configured() -> bool:
-    """UI availability hint only; loading/checksums remain worker responsibilities."""
+    """MetDetPy UI hint; a SkySeg failure does not disable meteor detection."""
     return (_enabled()
-            and not {"sky-fallback", "meteor-fallback"} & _reported
+            and "meteor-fallback" not in _reported
+            and all((_ASSETS / name).is_file() for name in ("manifest.json", "yolov5s_v2.onnx"))
+            and importlib.util.find_spec("onnxruntime") is not None)
+
+
+def sky_configured() -> bool:
+    """UI hint for an available sky segmenter, independent of MetDetPy."""
+    return (_enabled() and "sky-fallback" not in _reported
             and all((_ASSETS / name).is_file() for name in (
-                "manifest.json", "skysegsmall_sim-opt-fp16.param",
-                "skysegsmall_sim-opt-fp16.bin", "yolov5s_v2.onnx"))
-            and all(importlib.util.find_spec(name) is not None for name in ("ncnn", "onnxruntime")))
+                "manifest.json", "skysegsmall_sim-opt-fp16.param", "skysegsmall_sim-opt-fp16.bin"))
+            and importlib.util.find_spec("ncnn") is not None)
 
 
 def backend_signature() -> str:
     """Cheap checkpoint identity; does not import runtimes or load weights."""
-    parts = [VERSION, str(_enabled())]
+    parts = [VERSION, str(_enabled()),
+             f"sky_vulkan_fp32:{_sky_gpu_requested()}"]
+    try:
+        from screening_inference_backend import requested_provider
+        parts.append(f"meteor_provider:{requested_provider()}")
+    except Exception:
+        parts.append("meteor_provider:unavailable")
+    try:
+        manifest = json.loads((_ASSETS / "manifest.json").read_text(encoding="utf-8"))
+        parts.append(json.dumps(manifest.get("models", {}), sort_keys=True))
+    except (OSError, ValueError):
+        parts.append("manifest:unavailable")
     for name in ("manifest.json", "skysegsmall_sim-opt-fp16.param",
                  "skysegsmall_sim-opt-fp16.bin", "yolov5s_v2.onnx"):
         try:
@@ -77,8 +119,108 @@ def backend_signature() -> str:
         except OSError:
             parts.append(f"{name}:missing")
     for module in ("ncnn", "onnxruntime"):
-        parts.append(f"{module}:{importlib.util.find_spec(module) is not None}")
+        parts.append(_runtime_fingerprint(module))
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
+def _runtime_fingerprint(module: str) -> str:
+    """Identify a local inference runtime without importing it or probing GPU."""
+    try:
+        spec = importlib.util.find_spec(module)
+        if spec is None or spec.origin is None:
+            return f"{module}:missing"
+        origin = Path(spec.origin).resolve()
+        files = [origin]
+        if module == "onnxruntime":
+            files += list((origin.parent / "capi").glob("*.pyd"))
+            files += list((origin.parent / "capi").glob("*.dll"))
+        else:
+            files += list(origin.parent.glob("*.pyd"))
+        records = [(str(path), path.stat().st_size, path.stat().st_mtime_ns)
+                   for path in sorted(files)]
+        try:
+            version = metadata.version(module)
+        except metadata.PackageNotFoundError:
+            version = "unknown"
+        return json.dumps((module, version, records), separators=(",", ":"))
+    except (OSError, ValueError):
+        return f"{module}:unavailable"
+
+
+def _sky_disk_fingerprint(backend: str, ncnn) -> str:
+    """Verify the weights once per process before trusting persistent masks."""
+    existing = _sky_disk_fingerprints.get(backend)
+    if existing is not None:
+        return existing
+    names = ("skysegsmall_sim-opt-fp16.param", "skysegsmall_sim-opt-fp16.bin")
+    for name in names:
+        _verified(name)
+    manifest = json.loads((_ASSETS / "manifest.json").read_text(encoding="utf-8"))
+    device = "CPU"
+    if backend == "VulkanFP32":
+        info = ncnn.get_gpu_info(0)
+        device = (info.device_name(), str(info.device_id()),
+                  str(info.driver_version()), str(info.pipeline_cache_uuid()))
+    payload = ("SkySeg-final-linear-resize-threshold-0.5-edge-0.0001-v1",
+               [(name, manifest["models"][name]["sha256"]) for name in names],
+               _runtime_fingerprint("ncnn"), backend, device)
+    fingerprint = hashlib.sha256(repr(payload).encode()).hexdigest()
+    _sky_disk_fingerprints[backend] = fingerprint
+    return fingerprint
+
+
+def _sky_gpu_requested() -> bool:
+    """Vulkan is opt-in through the isolated accelerator launcher only."""
+    return (sys.platform == "win32" and
+            os.environ.get("METEOR_SKYSEG_VULKAN_FP32") == "1")
+
+
+def skyseg_runtime_status() -> dict[str, str | bool | None]:
+    """Process-wide diagnostics for the most recently completed SkySeg call."""
+    return {"requested": "VulkanFP32" if _sky_gpu_requested() else "CPU",
+            "actual": _sky_last_backend,
+            "strategy": "VulkanFP32+CPU_edge_verify" if _sky_gpu_requested() else "CPU",
+            "edge_verified_cpu": _sky_edge_verified_cpu,
+            "adaptive_cpu": _sky_adaptive_cpu,
+            "result_source": _sky_result_source,
+            "gpu_executed": _sky_gpu_executed,
+            "device_failure": _sky_device_failure,
+            "gpu_unavailable": _sky_gpu_unavailable}
+
+
+def skyseg_last_call_status() -> dict[str, str | bool | None] | None:
+    """Current thread's completed SkySeg result, safe for per-image caching."""
+    value = getattr(_sky_thread_status, "last", None)
+    return None if value is None else dict(value)
+
+
+def _record_sky_call_status() -> None:
+    _sky_thread_status.last = skyseg_runtime_status()
+
+
+def _close_sky_net(backend: str | None = None) -> None:
+    global _sky_net, _sky_net_backend
+    with _sky_lock:
+        selected = list(_sky_nets) if backend is None else [backend]
+        for name in selected:
+            net = _sky_nets.pop(name, None)
+            if net is not None:
+                net.clear()
+        if backend is None or _sky_net_backend == backend:
+            _sky_net = None
+            _sky_net_backend = None
+
+
+def _close_sky_gpu() -> None:
+    global _sky_gpu_initialized
+    _close_sky_net()
+    if _sky_gpu_initialized:
+        import ncnn
+        ncnn.destroy_gpu_instance()
+        _sky_gpu_initialized = False
+
+
+atexit.register(_close_sky_gpu)
 
 
 def _verified(name: str) -> Path:
@@ -106,57 +248,244 @@ def _put(cache: OrderedDict, key: str, value, capacity: int) -> None:
         cache.popitem(last=False)
 
 
+def _asset_version(*names: str) -> tuple:
+    """Invalidate process-local inference when model files change."""
+    values = []
+    for name in names:
+        try:
+            stat = (_ASSETS / name).stat()
+            values.append((name, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            values.append((name, None, None))
+    return tuple(values)
+
+
+def _put_sky_mask(key: str, mask: np.ndarray) -> None:
+    # SkySeg produces 0/255. Pack it losslessly so a normal photo series can
+    # be revisited without a full model run. Preserve nonbinary masks exactly.
+    budget = 64 << 20
+    minimum, maximum, _, _ = cv2.minMaxLoc(mask)
+    if maximum == 0:
+        kind, payload = "zero", b""
+    elif minimum == 255:
+        kind, payload = "full", b""
+    elif np.all((mask == 0) | (mask == 255)):
+        kind, payload = "bits", np.packbits((mask != 0).ravel()).tobytes()
+    else:
+        kind, payload = "raw", mask.tobytes(order="C")
+    if len(payload) > budget:
+        return
+    _put(_sky_cache, key, (tuple(mask.shape), kind, payload), 512)
+    total = sum(len(value[2]) for value in _sky_cache.values())
+    while total > budget and _sky_cache:
+        _key_old, removed = _sky_cache.popitem(last=False)
+        total -= len(removed[2])
+
+
+def _restore_sky_mask(entry: tuple[tuple[int, int], str, bytes]) -> np.ndarray:
+    shape, kind, payload = entry
+    if kind == "zero":
+        return np.zeros(shape, np.uint8)
+    if kind == "full":
+        return np.full(shape, 255, np.uint8)
+    if kind == "bits":
+        bits = np.unpackbits(np.frombuffer(payload, np.uint8), count=shape[0] * shape[1])
+        return (bits.reshape(shape) * 255).astype(np.uint8)
+    return np.frombuffer(payload, np.uint8).reshape(shape).copy()
+
+
+def _meteor_cache_identity(model, version: tuple) -> tuple:
+    backend = getattr(model, "backend", None)
+    provider = getattr(backend, "device", "CPUExecutionProvider")
+    return (
+        version, str(provider),
+        str(np.dtype(getattr(model, "dtype", np.float32))),
+        bool(getattr(model, "nms", True)),
+        int(getattr(model, "multiscale_pred", 2)),
+        int(getattr(model, "multiscale_partition", 2)),
+        float(getattr(model, "pos_thre", .10)),
+        float(getattr(model, "nms_thre", .45)),
+        float(getattr(model, "hw_tolerance", .2)),
+        str(getattr(model, "input_color_order", "rgb")),
+    )
+
+
+def _sky_mask_once(rgb: np.ndarray, ncnn, *, gpu: bool) -> np.ndarray:
+    global _sky_net, _sky_net_backend
+    backend = "VulkanFP32" if gpu else "CPU"
+    net = _sky_nets.get(backend)
+    if net is None:
+        net = ncnn.Net()
+        net.opt.use_vulkan_compute = gpu
+        net.opt.num_threads = 2
+        if gpu:
+            # Default Vulkan FP16 changed threshold-edge pixels in the
+            # reference photographs. Keep the model in FP32 throughout.
+            net.opt.use_fp16_packed = False
+            net.opt.use_fp16_storage = False
+            net.opt.use_fp16_arithmetic = False
+        if net.load_param(str(_verified("skysegsmall_sim-opt-fp16.param"))) != 0:
+            raise ValueError("SkySeg 参数加载失败")
+        if net.load_model(str(_verified("skysegsmall_sim-opt-fp16.bin"))) != 0:
+            raise ValueError("SkySeg 权重加载失败")
+        _sky_nets[backend] = net
+        _log_once(f"sky-ready-{backend}", f"天空分割：SkySeg，{backend} 离线推理")
+    _sky_net = net
+    _sky_net_backend = backend
+    h, w = rgb.shape[:2]
+    image = np.ascontiguousarray(rgb, dtype=np.uint8)
+    model_image = image
+    while model_image.shape[0] > 768 and model_image.shape[1] > 768:
+        model_image = cv2.pyrDown(model_image, dstsize=(
+            model_image.shape[1] // 2, model_image.shape[0] // 2))
+    model_h, model_w = model_image.shape[:2]
+    mat = ncnn.Mat.from_pixels_resize(
+        model_image, ncnn.Mat.PixelType.PIXEL_RGB,
+        model_w, model_h, 384, 384)
+    mat.substract_mean_normalize(
+        [.485 * 255, .456 * 255, .406 * 255],
+        [1 / .229 / 255, 1 / .224 / 255, 1 / .225 / 255])
+    with _sky_net.create_extractor() as extractor:
+        extractor.set_light_mode(True)
+        if extractor.input("input.1", mat) != 0:
+            raise ValueError("SkySeg 输入失败")
+        code, output = extractor.extract("1959")
+        if code != 0:
+            raise ValueError("SkySeg 推理失败")
+        probability = np.asarray(output).squeeze().copy()
+    if probability.ndim != 2 or not np.isfinite(probability).all():
+        raise ValueError("SkySeg 输出无效")
+    probability = cv2.resize(probability, (w, h), interpolation=cv2.INTER_LINEAR)
+    # A GPU/CPU difference around the exact decision threshold can flip a
+    # single sky pixel even with FP32 Vulkan. An uncertain image is recomputed
+    # by the CPU model rather than accepting a changed detection boundary.
+    uncertain = gpu and bool(np.any(np.abs(probability - .5) <= .0001))
+    return (probability >= .5).astype(np.uint8) * 255, uncertain
+
+
 def sky_mask(rgb: np.ndarray) -> np.ndarray | None:
-    """Return a uint8 0/255 mask; None means use the established fallback."""
-    global _sky_net
+    """Return raw SkySeg 0/255 output; CPU fallback preserves image coverage."""
+    global _sky_net_version, _sky_gpu_unavailable, _sky_gpu_initialized, _sky_last_backend
+    global _sky_edge_verified_cpu, _sky_device_failure, _sky_adaptive_cpu
+    global _sky_result_source, _sky_gpu_executed
     if not _enabled():
+        _sky_thread_status.last = {"requested": "CPU", "actual": None,
+                                   "result_source": None, "device_failure": False,
+                                   "edge_verified_cpu": False, "adaptive_cpu": False}
         return None
     key = _key(rgb)
     with _sky_lock:
-        if key in _sky_cache:
-            _sky_cache.move_to_end(key)
-            return _sky_cache[key].copy()
+        _sky_edge_verified_cpu = False
+        _sky_device_failure = False
+        _sky_result_source = None
+        _sky_gpu_executed = False
+        shape = tuple(rgb.shape[:2])
+        version = _asset_version("manifest.json", "skysegsmall_sim-opt-fp16.param",
+                                 "skysegsmall_sim-opt-fp16.bin")
+        if version != _sky_net_version:
+            _close_sky_net()
+            _sky_cache.clear()
+            _sky_net_version = version
+            _sky_last_backend = None
+            _sky_adaptive_cpu_shapes.clear()
+            _sky_edge_streaks.clear()
+            _sky_disk_fingerprints.clear()
+        _sky_adaptive_cpu = _sky_gpu_requested() and shape in _sky_adaptive_cpu_shapes
         try:
             import ncnn
-            if _sky_net is None:
-                net = ncnn.Net()
-                net.opt.use_vulkan_compute = False
-                net.opt.num_threads = 2
-                if net.load_param(str(_verified("skysegsmall_sim-opt-fp16.param"))) != 0:
-                    raise ValueError("SkySeg 参数加载失败")
-                if net.load_model(str(_verified("skysegsmall_sim-opt-fp16.bin"))) != 0:
-                    raise ValueError("SkySeg 权重加载失败")
-                _sky_net = net
-                _log_once("sky-ready", "天空分割：SkySeg，CPU 离线推理")
-            h, w = rgb.shape[:2]
-            image = np.ascontiguousarray(rgb, dtype=np.uint8)
-            mat = ncnn.Mat.from_pixels_resize(
-                image, ncnn.Mat.PixelType.PIXEL_RGB, w, h, 384, 384)
-            mat.substract_mean_normalize(
-                [.485 * 255, .456 * 255, .406 * 255],
-                [1 / .229 / 255, 1 / .224 / 255, 1 / .225 / 255])
-            with _sky_net.create_extractor() as extractor:
-                extractor.set_light_mode(True)
-                if extractor.input("input.1", mat) != 0:
-                    raise ValueError("SkySeg 输入失败")
-                code, output = extractor.extract("1959")
-                if code != 0:
-                    raise ValueError("SkySeg 推理失败")
-                probability = np.asarray(output).squeeze().copy()
-            if probability.ndim != 2 or not np.isfinite(probability).all():
-                raise ValueError("SkySeg 输出无效")
-            probability = cv2.resize(probability, (w, h), interpolation=cv2.INTER_LINEAR)
-            mask = (probability >= .5).astype(np.uint8) * 255
-            _put(_sky_cache, key, mask, 5)
-            return mask.copy()
         except Exception as error:
-            _log_once("sky-fallback", f"SkySeg 不可用，使用原天空算法：{error}")
+            _sky_last_backend = None
+            _log_once("sky-fallback", f"SkySeg 不可用，检测将不限定天空：{error}")
+            _record_sky_call_status()
             return None
+        gpu_wanted = _sky_gpu_requested() and not _sky_gpu_unavailable and not _sky_adaptive_cpu
+        if gpu_wanted:
+            try:
+                _sky_gpu_initialized = True
+                gpu_wanted = ncnn.get_gpu_count() > 0
+                if not gpu_wanted:
+                    _sky_gpu_unavailable = True
+                    _sky_device_failure = True
+            except Exception as error:
+                _sky_gpu_unavailable = True
+                _sky_device_failure = True
+                gpu_wanted = False
+                _log_once("sky-gpu-fallback", f"SkySeg Vulkan 不可用，改用 CPU：{error}")
+        for gpu in ([True, False] if gpu_wanted else [False]):
+            cache_key = f"{'VulkanFP32' if gpu else 'CPU'}:{key}"
+            if cache_key in _sky_cache:
+                _sky_cache.move_to_end(cache_key)
+                _sky_last_backend = "VulkanFP32" if gpu else "CPU"
+                _sky_result_source = "memory_cache"
+                _record_sky_call_status()
+                return _restore_sky_mask(_sky_cache[cache_key])
+            fingerprint = None
+            try:
+                from semantic_mask_cache import load_mask
+                fingerprint = _sky_disk_fingerprint("VulkanFP32" if gpu else "CPU", ncnn)
+                stored = load_mask(key, shape, fingerprint,
+                                   "VulkanFP32" if gpu else "CPU")
+                if stored is not None:
+                    _sky_last_backend = "VulkanFP32" if gpu else "CPU"
+                    _sky_result_source = "disk_cache"
+                    _put_sky_mask(cache_key, stored)
+                    _record_sky_call_status()
+                    return stored.copy()
+            except Exception:
+                # Disk cache failure never changes the model result.
+                pass
+            try:
+                mask, uncertain = _sky_mask_once(rgb, ncnn, gpu=gpu)
+                _sky_gpu_executed |= gpu
+                if uncertain:
+                    _log_once("sky-edge-fallback", "SkySeg Vulkan 结果接近天空边界阈值，使用 CPU 精确复核")
+                    _sky_edge_verified_cpu = True
+                    _sky_edge_streaks[shape] = _sky_edge_streaks.get(shape, 0) + 1
+                    if _sky_edge_streaks[shape] >= 3:
+                        _sky_adaptive_cpu_shapes.add(shape)
+                        _log_once("sky-adaptive-cpu", "天空边界连续临界，本画幅后续图像直接使用 CPU SkySeg")
+                    continue
+                if gpu:
+                    _sky_edge_streaks[shape] = 0
+                _sky_last_backend = "VulkanFP32" if gpu else "CPU"
+                _sky_result_source = "inference"
+                _put_sky_mask(cache_key, mask)
+                if fingerprint is not None:
+                    try:
+                        from semantic_mask_cache import save_mask
+                        save_mask(key, shape, fingerprint,
+                                  "VulkanFP32" if gpu else "CPU", mask)
+                    except Exception:
+                        pass
+                _record_sky_call_status()
+                return mask.copy()
+            except Exception as error:
+                _close_sky_net("VulkanFP32" if gpu else "CPU")
+                _sky_last_backend = None
+                if gpu:
+                    _sky_gpu_unavailable = True
+                    _sky_device_failure = True
+                    _log_once("sky-gpu-fallback", f"SkySeg Vulkan 失败，改用 CPU：{error}")
+                    continue
+                _log_once("sky-fallback", f"SkySeg 不可用，检测将不限定天空：{error}")
+                _record_sky_call_status()
+                return None
+        _record_sky_call_status()
+        return None
+
+
+def detection_sky_mask(rgb: np.ndarray) -> np.ndarray | None:
+    """Semantic restriction for detection; None means scan valid image pixels."""
+    mask = sky_mask(rgb)
+    if mask is None or not np.any(mask):
+        _log_once("sky-unrestricted", "SkySeg 未给出天空范围，流星检测和星点对齐不限定天空，使用有效整图")
+        return None
+    return mask
 
 
 def alignment_sky_mask(rgb: np.ndarray) -> np.ndarray | None:
-    """Semantic sky for star workflows, excluding invalid PTGui projection pixels."""
-    mask = sky_mask(rgb)
+    """Restrict stars only for nonempty SkySeg output; invalid pixels stay excluded."""
+    mask = detection_sky_mask(rgb)
     if mask is None:
         return None
     return cv2.bitwise_and(mask, ((rgb.max(axis=2) > 1) * 255).astype(np.uint8))
@@ -165,19 +494,24 @@ def alignment_sky_mask(rgb: np.ndarray) -> np.ndarray | None:
 def write_alignment_sky_sidecar(rgb: np.ndarray, proxy: Path) -> None:
     """Store one worker-computed sky region beside the temporary Siril proxy."""
     mask = alignment_sky_mask(rgb)
-    if mask is not None:
-        sidecar = proxy.with_name(proxy.stem + "_semantic_sky.png")
-        ok, encoded = cv2.imencode(".png", mask)
-        if not ok:
-            raise IOError(f"无法保存天空区域：{sidecar}")
-        encoded.tofile(sidecar)
+    sidecar = proxy.with_name(proxy.stem + "_semantic_sky.png")
+    if mask is None:
+        sidecar.unlink(missing_ok=True)
+        return
+    ok, encoded = cv2.imencode(".png", mask)
+    if not ok:
+        raise IOError(f"无法保存天空区域：{sidecar}")
+    encoded.tofile(sidecar)
 
 
 def alignment_sky_sidecar(proxy: Path) -> np.ndarray | None:
     sidecar = proxy.with_name(proxy.stem + "_semantic_sky.png")
     if not sidecar.is_file():
         return None
-    return cv2.imdecode(np.fromfile(sidecar, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    mask = cv2.imdecode(np.fromfile(sidecar, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if mask is not None and not np.any(mask):
+        return None
+    return mask
 
 
 def filter_alignment_stars(stars: np.ndarray, proxy: Path) -> np.ndarray:
@@ -212,7 +546,7 @@ def smoke_report() -> dict:
     proposals = detect_pretrained(image, np.ones(image.shape[:2], dtype=np.uint8) * 255)
     if proposals is None or _meteor_net is None:
         raise RuntimeError("MetDetPy 实际推理未完成")
-    return {
+    report = {
         "backend": VERSION,
         "skyseg": {"runtime": "ncnn", "mask_shape": list(segmented.shape),
                    "sky_pixels": int(np.count_nonzero(segmented))},
@@ -221,6 +555,51 @@ def smoke_report() -> dict:
                             for name in ("skysegsmall_sim-opt-fp16.param",
                                          "skysegsmall_sim-opt-fp16.bin", "yolov5s_v2.onnx")},
     }
+    real_image_path = os.environ.get("METEOR_PRETRAINED_SMOKE_IMAGE")
+    if real_image_path:
+        path = Path(real_image_path)
+        bgr = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f"无法读取模型烟测照片：{path}")
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        from meteor_composer_core import detect_trails
+        real_candidates, _ = detect_trails(rgb, rgb, ranked=True)
+        if not isinstance(real_candidates, PretrainedTrails):
+            raise RuntimeError("真实照片 MetDetPy 推理未完成")
+        semantic = detection_sky_mask(rgb)
+        valid = rgb.max(axis=2) > 1
+        report["real_image"] = {
+            "path": str(path), "shape": list(rgb.shape),
+            "sky_restriction": "skyseg" if semantic is not None else "unrestricted_valid_image",
+            "semantic_sky_pixels": int(np.count_nonzero(semantic)) if semantic is not None else 0,
+            "valid_pixels": int(np.count_nonzero(valid)),
+            "candidates": [{"start": list(start), "end": list(end), "score": score}
+                           for start, end, score in real_candidates],
+        }
+    if os.environ.get("METEOR_SCREENING_SMOKE") == "1":
+        # Explicit packaged-screening probe. The preceding composition probe
+        # uses a shared CPU model; clear its result cache so this verifies an
+        # actual private screening session and its selected provider.
+        from meteor_screening_core import ScreeningInferencePool
+        screening_image = rgb if real_image_path else image.copy()
+        with _meteor_lock:
+            _meteor_cache.clear()
+        pool = ScreeningInferencePool(2)
+        screening_candidates = pool.detect(
+            screening_image, np.ones(screening_image.shape[:2], np.uint8) * 255,
+        )
+        if screening_candidates is None or pool.available.empty():
+            raise RuntimeError("筛选模型实际推理未完成")
+        model, provider = pool.available.get_nowait()
+        pool.available.put((model, provider))
+        report["screening"] = {
+            "provider": provider,
+            "session_providers": model.backend.model_session.get_providers(),
+            "candidate_count": len(screening_candidates),
+            "candidates": [{"start": list(start), "end": list(end), "score": score}
+                           for start, end, score in screening_candidates],
+        }
+    return report
 
 
 def _line_from_box(rgb: np.ndarray, box: tuple[int, int, int, int]):
@@ -322,37 +701,49 @@ def _same_track(first, second) -> bool:
     return max(0., min(length, hi) - max(0., lo)) >= .5 * min(length, other)
 
 
-def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None) -> PretrainedTrails | None:
+def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None, *,
+                      screening_model=None) -> PretrainedTrails | None:
     """Return candidates, including ambiguous plane/satellite tracks for review.
 
     Empty results are successful inference, not a reason to rerun the old detector.
     The model class is evidence only and never a user feedback/training label.
     """
-    global _meteor_net
+    global _meteor_net, _meteor_net_version
     if not _enabled():
         return None
     if valid_region is None:
-        valid_region = sky_mask(rgb)
+        valid_region = detection_sky_mask(rgb)
     h, w = rgb.shape[:2]
     valid = rgb.max(axis=2) > 1
     if valid_region is not None:
         sky = cv2.resize(valid_region.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
     else:
         sky = valid
-    key = _key(rgb) + _key(sky)
-    with _meteor_lock:
-        if key in _meteor_cache:
-            _meteor_cache.move_to_end(key)
-            values, evidence = _meteor_cache[key]
-            return PretrainedTrails(values, evidence)
+    version = _asset_version("manifest.json", "yolov5s_v2.onnx")
+    model = screening_model if screening_model is not None else _meteor_net
+    key = (_meteor_cache_identity(model, version), _key(rgb), _key(sky))
+    # Normal composition callers retain the original whole-inference lock.
+    # Screening can supply one private model per worker; its backend lock is
+    # instance-local while the shared result cache remains protected here.
+    with _meteor_lock if screening_model is None else nullcontext():
+        with _meteor_lock:
+            if version != _meteor_net_version:
+                _meteor_net = None
+                _meteor_cache.clear()
+                _meteor_net_version = version
+            if key in _meteor_cache:
+                _meteor_cache.move_to_end(key)
+                values, evidence = _meteor_cache[key]
+                return PretrainedTrails(values, evidence)
         try:
-            if _meteor_net is None:
+            if screening_model is None and _meteor_net is None:
                 from metdetpy_inference import YOLOModel
                 _meteor_net = YOLOModel(str(_verified("yolov5s_v2.onnx")), dtype="float32",
                                        nms=True, warmup=True, multiscale_pred=2,
                                        multiscale_partition=2, providers_key="cpu")
                 _log_once("meteor-ready", "流星候选：MetDetPy，CPU 离线推理；分类结果需复核")
-            boxes, predictions = _meteor_net.forward(np.ascontiguousarray(rgb[..., ::-1]))
+            model = screening_model if screening_model is not None else _meteor_net
+            boxes, predictions = model.forward(np.ascontiguousarray(rgb[..., ::-1]))
             values, evidence = [], {}
             proposals = sorted(zip(boxes, predictions), key=lambda item: float(np.max(item[1])), reverse=True)
             for raw_box, scores in proposals:
@@ -392,7 +783,8 @@ def detect_pretrained(rgb: np.ndarray, valid_region: np.ndarray | None = None) -
             values.sort(key=lambda item: item[2], reverse=True)
             values = values[:72]
             evidence = {(a, b): evidence[(a, b)] for a, b, _ in values}
-            _put(_meteor_cache, key, (tuple(values), evidence), 12)
+            with _meteor_lock:
+                _put(_meteor_cache, key, (tuple(values), evidence), 128)
             return PretrainedTrails(values, evidence)
         except Exception as error:
             _log_once("meteor-fallback", f"MetDetPy 不可用，使用原候选算法：{error}")

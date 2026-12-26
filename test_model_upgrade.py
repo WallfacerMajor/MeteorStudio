@@ -40,11 +40,11 @@ class ModelUpgradeTests(unittest.TestCase):
             work_queue = queue.Queue()
             window = SimpleNamespace(work_queue=work_queue, preview_cache_budget=32 << 20)
             proposals = [((10, i + 20), (70, i + 20), i + 1) for i in range(13)]
-            with (patch('meteor_screening.capture_sort_key', side_effect=lambda p: ('', p.name)),
-                  patch('meteor_screening.screening_preview', return_value=image),
-                  patch('meteor_composer.load_meteor_ranker', return_value=None),
-                  patch('meteor_composer.detect_trails', return_value=(proposals, 0)),
-                  patch('meteor_screening.candidate_feature_vector', side_effect=features)):
+            with (patch('meteor_screening_core.capture_sort_key', side_effect=lambda p: ('', p.name)),
+                  patch('meteor_screening_core.screening_preview', return_value=image),
+                  patch('meteor_composer_core.load_meteor_ranker', return_value=None),
+                  patch('meteor_composer_core.detect_trails', return_value=(proposals, 0)),
+                  patch('meteor_screening_core.candidate_feature_vector', side_effect=features)):
                 MeteorScreeningWindow._analyze_worker(window, source, 1, str(source),
                                                       CancellationToken('test', 1), '最高精度')
             messages = list(work_queue.queue)

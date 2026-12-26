@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import time
+from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 import cv2
@@ -49,6 +50,31 @@ def validate_settings(settings):
                 raw_baseline=baseline, equipment={k: equipment.get(k, "") for k in ("camera", "modification", "filter", "reference")})
 
 
+def calibration_for_reference(settings, gains):
+    """Apply a measured neutral point while retaining the selected RAW baseline."""
+    return validate_settings(dict(validate_settings(settings), neutral=list(gains),
+                                  warmth=0, tint=0, neutral_strength=100))
+
+
+def reset_calibration(settings):
+    """Reset color controls while keeping equipment and decode preferences."""
+    return calibration_for_reference(settings, [1, 1, 1])
+
+
+def load_calibration_preset(path):
+    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return validate_settings(payload.get("settings", payload) if isinstance(payload, dict) else payload)
+
+
+def save_calibration_preset(path, settings, source=None):
+    target = Path(path)
+    if target.suffix.lower() != ".json" or (source is not None and
+            target.resolve() == Path(source).resolve()):
+        raise ValueError("请将设置保存为独立的 JSON 文件")
+    target.write_text(json.dumps(validate_settings(settings), ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+
+
 def gains_for(settings):
     settings = validate_settings(settings)
     w, t = settings["warmth"] / 100, settings["tint"] / 100
@@ -58,9 +84,26 @@ def gains_for(settings):
 
 
 def make_lut(settings):
+    # Pan/zoom renders reuse the same calibration many times.  Key the bounded
+    # cache by effective gains, so irrelevant metadata does not evict it.
+    return _lut_for_gains(tuple(float(value) for value in gains_for(settings)))
+
+
+@lru_cache(maxsize=32)
+def _lut_for_gains(gains):
+    linear = _linear_srgb_levels()
+    adjusted = np.minimum(linear[:, None] * np.asarray(gains), 1)
+    lut = np.rint(encode_srgb(adjusted) * 65535).clip(0, 65535).astype(np.uint16)
+    lut.flags.writeable = False
+    return lut
+
+
+@lru_cache(maxsize=1)
+def _linear_srgb_levels():
+    """Fixed 16-bit sRGB input curve, shared by all calibration settings."""
     linear = decode_srgb(np.arange(65536, dtype=np.float64) / 65535)
-    adjusted = np.minimum(linear[:, None] * gains_for(settings), 1)
-    return np.rint(encode_srgb(adjusted) * 65535).clip(0, 65535).astype(np.uint16)
+    linear.flags.writeable = False
+    return linear
 
 
 def apply_lut(image, lut):
@@ -84,7 +127,7 @@ def sample_neutral(image, x, y, radius=7):
     return gains.tolist()
 
 
-def read_source(path, raw_baseline="camera"):
+def read_source(path, raw_baseline="camera", *, reuse_decode=False):
     if raw_baseline not in ("camera", "daylight"):
         raise ValueError("未知 RAW 解码基准")
     path = Path(path)
@@ -114,7 +157,7 @@ def read_source(path, raw_baseline="camera"):
         description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(profile))).lower()
         if "srgb" not in description:
             raise ValueError("当前白平衡使用 sRGB 工作空间，请先将素材转换为 sRGB；不会静默改变其他 ICC 色彩空间")
-    pixels = read_pixels(path)
+    pixels = read_pixels(path, reuse_decode=reuse_decode)
     transforms = {2: lambda a: a[:, ::-1], 3: lambda a: a[::-1, ::-1], 4: lambda a: a[::-1],
                   5: lambda a: a.transpose(1, 0, 2), 6: lambda a: np.rot90(a, -1),
                   7: lambda a: a.transpose(1, 0, 2)[::-1, ::-1], 8: lambda a: np.rot90(a)}
@@ -151,7 +194,11 @@ def render_view(levels, settings, zoom, center, size, original=False, processor=
     view = cv2.warpAffine(image, matrix, (out_w, out_h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
     if not original:
         view = processor(view, x0, y0, zoom) if processor else apply_lut(view, make_lut(settings))
-    clipped = float(np.count_nonzero(np.max(view, axis=2) == 65535) / (out_w * out_h))
+    # For an RGB pixel, max == 65535 iff at least one channel reaches 65535.
+    # Strided channel comparisons avoid np.max's costly per-pixel axis reduce.
+    clipped = float(np.count_nonzero(
+        (view[..., 0] == 65535) | (view[..., 1] == 65535) |
+        (view[..., 2] == 65535)) / (out_w * out_h))
     return ((view.astype(np.uint32) + 128) // 257).astype(np.uint8), ((x0-left)*zoom, (y0-top)*zoom), clipped
 
 
@@ -183,8 +230,8 @@ def export_image(source, destination, settings, token, progress=lambda *_: None)
     if not str(destination).strip():
         raise ValueError("请选择输出目录")
     source, destination = Path(source).resolve(), Path(destination).expanduser().resolve()
-    if destination == source.parent or source.parent in destination.parents:
-        raise ValueError("请选择原片文件夹之外的输出目录")
+    if destination == source.parent:
+        raise ValueError("请选择不同于原片文件夹的输出目录")
     token.raise_if_cancelled()
     progress(0, "重新读取原片…")
     pixels = read_source(source, settings["raw_baseline"])
@@ -231,8 +278,8 @@ def export_batch(sources, destination, settings, token, progress=lambda *_: None
         raise ValueError("请选择批量素材和输出目录")
     destination = Path(destination).expanduser().resolve()
     for source in sources:
-        if destination == source.parent or source.parent in destination.parents:
-            raise ValueError("批量输出目录必须位于所有素材目录之外")
+        if destination == source.parent:
+            raise ValueError("批量输出目录必须不同于所有素材目录")
         if not source.is_file():
             raise ValueError(f"素材不存在：{source}")
     token.raise_if_cancelled()

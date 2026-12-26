@@ -85,6 +85,13 @@ class LaboratoryTests(unittest.TestCase):
         image[:10] = 65535
         self.assertEqual(quality_metrics(image)["clipped_fraction"], 0.5)
 
+    def test_metrics_rgb_clipping_matches_channel_reduction(self):
+        rng = np.random.default_rng(44)
+        for shape in ((1, 1, 3), (127, 131, 3), (257, 269, 3)):
+            image = rng.integers(0, 65536, shape, dtype=np.uint16)
+            expected = np.count_nonzero(np.max(image, axis=2) >= 65500) / (shape[0] * shape[1])
+            self.assertEqual(quality_metrics(image)['clipped_fraction'], expected)
+
     def test_real_tk_lab(self):
         import tkinter as tk
         from unittest.mock import patch

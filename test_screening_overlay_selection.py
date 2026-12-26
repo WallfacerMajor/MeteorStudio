@@ -26,9 +26,9 @@ class ScreeningOverlaySelectionTests(unittest.TestCase):
                 self.assertEqual(call.kwargs['width'], 1.5)
                 self.assertEqual(abs(call.args[1] - 60), 8)
             text = canvas.create_text.call_args
-            self.assertEqual(text.args[1], 82)
+            self.assertEqual(text.args[1], 98)
             self.assertEqual(text.kwargs['font'], ('TkDefaultFont', -11))
-            self.assertEqual(text.kwargs['text'], '88%')
+            self.assertEqual(text.kwargs['text'], '待判断 · 88')
 
     def test_real_tk_overlay_hit_review_filter_and_delayed_full_frame(self):
         def digest(path):
@@ -115,9 +115,9 @@ class ScreeningOverlaySelectionTests(unittest.TestCase):
                 source_sha = hashlib.sha256(pixels.tobytes()).hexdigest()
                 controls = list(descendants(window))
                 meteor_button = next(w for w in controls if w.winfo_class() == 'TButton'
-                                     and w.cget('text') == '✓ 选中是流星')
+                                     and w.cget('text') == '是流星 1')
                 reject_button = next(w for w in controls if w.winfo_class() == 'TButton'
-                                     and w.cget('text') == '✕ 选中不是流星')
+                                     and w.cget('text') == '不是流星 2')
                 multi_button = next(w for w in controls if w.winfo_class() == 'TCheckbutton'
                                     and w.cget('text') == '多选')
                 # The visible score remains clickable even outside the image.
@@ -184,7 +184,7 @@ class ScreeningOverlaySelectionTests(unittest.TestCase):
                     self.assertEqual(len(lines), 6)
                     self.assertEqual(len(texts), 1)
                     self.assertEqual(window.canvas.itemcget(texts[0], 'font'), 'TkDefaultFont -11')
-                    self.assertTrue(all(float(window.canvas.itemcget(i, 'width')) in (1, 1.5)
+                    self.assertTrue(all(float(window.canvas.itemcget(i, 'width')) in (1, 1.5, 2.2)
                                         for i in lines))
                     a, _b = window._candidate_canvas_points(window.results[2].candidates[0],
                                                             window.results[2], window._view_geometry())
@@ -253,16 +253,36 @@ class ScreeningOverlaySelectionTests(unittest.TestCase):
                 select_row(4)
                 candidate_click(0)
                 click(meteor_button)
-                self.assertEqual(window.tree.selection(), ('3',))
-                self.assertEqual(window.preview_path, window.results[3].path)
+                self.assertEqual(window.tree.selection(), ('4',))
+                self.assertEqual(window.preview_path, window.results[4].path)
                 select_row(1)
                 candidate_click(0)
                 click(meteor_button)
-                self.assertEqual(window.tree.selection(), ('3',))
-                self.assertEqual(window.preview_path, window.results[3].path)
+                self.assertEqual(window.tree.selection(), ('1',))
+                self.assertEqual(window.preview_path, window.results[1].path)
+                prior_rows = window.tree.get_children()
+                prior_photo = window.preview_photo
+                click(reject_button)
+                self.assertEqual(window.results[1].candidates[0].label, 'not_meteor')
+                self.assertEqual(window.tree.get_children(), prior_rows)
+                self.assertEqual(window.tree.selection(), ('1',))
+                self.assertIs(window.preview_photo, prior_photo)
+                self.assertIs(window.focus_get(), window.tree)
+                window.tree.event_generate('<KeyPress-Up>')
+                pump()
+                self.assertEqual(window.tree.selection(), ('0',))
+                select_row(1)
+                self.assertIn('已保留原行', window.filter_snapshot_hint.get())
+                window.tree.focus_force()
+                window.tree.event_generate('<KeyPress-x>')
+                window.tree.event_generate('<KeyRelease-x>')
+                pump()
+                self.assertEqual(window.tree.selection(), ('1',))
+                self.assertEqual(window._decision_label(window.results[1]), '人工排除')
+                self.assertEqual(window.tree.get_children(), prior_rows)
                 pump(1.35)
-                self.assertEqual(window.tree.selection(), ('3',))
-                self.assertEqual(window.preview_path, window.results[3].path)
+                self.assertEqual(window.tree.selection(), ('1',))
+                self.assertEqual(window.preview_path, window.results[1].path)
                 after = {str(p): digest(p) for p in protected}
                 self.assertEqual(before, after)
                 artifact = Path(__file__).parent / 'review-artifacts/screening-overlay-selection-20260928'

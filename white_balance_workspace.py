@@ -10,7 +10,7 @@ from error_dialog import show_copyable_error, show_runtime_log, append_runtime_l
 from platform_utils import open_folder
 from ui_navigation import cancel_widget_timers
 from neutral_candidates import suggest_neutral_points
-from white_balance import read_source, make_pyramid, render_view, sample_neutral, export_image, export_batch, validate_settings, RAW_SUFFIXES
+from white_balance import read_source, make_pyramid, render_view, sample_neutral, export_image, export_batch, validate_settings, RAW_SUFFIXES, calibration_for_reference, reset_calibration, load_calibration_preset, save_calibration_preset
 
 
 class WhiteBalanceWindow(tk.Toplevel):
@@ -24,6 +24,7 @@ class WhiteBalanceWindow(tk.Toplevel):
         self.source = None
         self.levels = None
         self.result = None
+        self.batch_paths: list[Path] = []
         self.busy = False
         self.load_id = self.render_id = self.export_id = 0
         self.preview_after = None
@@ -48,13 +49,19 @@ class WhiteBalanceWindow(tk.Toplevel):
         self.status = tk.StringVar(value="")
         self.info = tk.StringVar(value="")
         self.gain_info = tk.StringVar(value="中性点：未取样")
-        body = ttk.Frame(self, padding=(16, 12))
+        body = ttk.Frame(self, padding=(16, 6))
         body.pack(fill="both", expand=True)
         header = ttk.Frame(body)
-        header.pack(fill="x", pady=(0, 10))
+        header.pack(fill="x", pady=(0, 6))
         ttk.Label(header, text="白平衡", style="Title.TLabel").pack(side="left")
         self.open_button = ttk.Button(header, text="打开照片…", command=self.open_image)
         self.open_button.pack(side="right")
+        self.folder_button = ttk.Button(header, text="打开结果", state="disabled", command=self.open_result)
+        self.folder_button.pack(side="right", padx=(0, 6))
+        self.export_button = ttk.Button(header, text="导出 16 位 TIFF", style="Primary.TButton", command=self.export)
+        self.export_button.pack(side="right", padx=(0, 6))
+        self.batch_button = ttk.Button(header, text="添加整组素材…", command=self.batch_export)
+        self.batch_button.pack(side="right", padx=(0, 6))
         panel = ttk.Frame(body)
         panel.pack(fill="both", expand=True)
         sidebar = ttk.Frame(panel, width=300)
@@ -84,16 +91,8 @@ class WhiteBalanceWindow(tk.Toplevel):
             return canvas, content
         self.control_canvas, controls = scroll_panel(adjustment_tab)
         self.calibration_canvas, calibration_controls = scroll_panel(calibration_tab)
-        footer = ttk.Frame(sidebar)
-        footer.pack(side="bottom", fill="x", pady=(10, 0))
-        self.export_button = ttk.Button(footer, text="导出 16 位 TIFF", style="Primary.TButton", command=self.export)
-        self.export_button.pack(side="left")
-        self.cancel_button = ttk.Button(footer, text="取消导出", state="disabled", command=self.cancel_export)
-        self.cancel_button.pack(side="left", padx=6)
-        self.batch_button = ttk.Button(footer, text="批量应用当前设置…", command=self.batch_export)
-        self.batch_button.pack(side="left")
-        self.folder_button = ttk.Button(footer, text="打开结果", state="disabled", command=self.open_result)
-        self.folder_button.pack(side="right")
+        self.cancel_button = ttk.Button(body, text="取消导出", state="disabled", command=self.cancel_export)
+        self.cancel_button.pack(side="bottom", anchor="e")
         self.progress = ttk.Progressbar(body, maximum=100)
         self.progress.pack(side="bottom", fill="x", pady=(6, 0), before=panel)
         self.status_label = ttk.Label(body, textvariable=self.status, wraplength=850)
@@ -106,6 +105,27 @@ class WhiteBalanceWindow(tk.Toplevel):
         self.output_entry.pack(side="left", fill="x", expand=True, padx=8)
         self.output_button = ttk.Button(output, text="选择…", command=self.choose_output)
         self.output_button.pack(side="right")
+        batch_panel = ttk.LabelFrame(sidebar, text="本次整组导出", padding=6)
+        batch_panel.pack(side="bottom", fill="x", before=self.inspector_tabs, pady=(4, 0))
+        self.batch_summary = tk.StringVar(value="未选择整组素材")
+        ttk.Label(batch_panel, textvariable=self.batch_summary, wraplength=270).pack(fill="x")
+        batch_list = ttk.Frame(batch_panel)
+        self.batch_list_panel = batch_list
+        batch_list.pack(fill="x", pady=(3, 0))
+        self.batch_tree = ttk.Treeview(batch_list, columns=("name",), show="headings", selectmode="extended", height=3)
+        self.batch_tree.heading("name", text="待导出照片")
+        self.batch_tree.column("name", width=200, stretch=True)
+        self.batch_tree.pack(side="left", fill="x", expand=True)
+        batch_scroll = ttk.Scrollbar(batch_list, orient="vertical", command=self.batch_tree.yview)
+        batch_scroll.pack(side="right", fill="y")
+        self.batch_tree.configure(yscrollcommand=batch_scroll.set)
+        batch_actions = ttk.Frame(batch_panel)
+        self.batch_actions_panel = batch_actions
+        batch_actions.pack(fill="x", pady=(4, 0))
+        self.batch_remove_button = ttk.Button(batch_actions, text="移除选中", command=self.remove_batch_selection)
+        self.batch_remove_button.pack(side="left")
+        self.batch_export_button = ttk.Button(batch_actions, text="导出整组 TIFF", command=self.export_batch_selection)
+        self.batch_export_button.pack(side="right")
         ttk.Label(controls, text="相对调整", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
         self.sliders = []
         for title, var, lower, colors in (("色温", self.warmth, -100, ("#4c88e8", "#c6c6c6", "#edb94f")), ("色调", self.tint, -100, ("#59ba82", "#c6c6c6", "#cc78c9")), ("校准强度", self.strength, 0, ("#555555", "#dddddd"))):
@@ -155,21 +175,6 @@ class WhiteBalanceWindow(tk.Toplevel):
         self.save_button.pack(fill="x", pady=5)
         self.load_button = ttk.Button(controls, text="载入校准预设…", command=self.load_settings)
         self.load_button.pack(fill="x", pady=5)
-        # Keep export and destination alongside adjustments, away from the canvas footer.
-        footer.pack_forget()
-        output.pack_forget()
-        footer.pack(in_=sidebar, side="bottom", fill="x", before=self.inspector_tabs, pady=5)
-        output.pack(in_=sidebar, side="bottom", fill="x", before=self.inspector_tabs, pady=5)
-        footer.lift()
-        output.lift()
-        for child in footer.winfo_children():
-            child.pack_forget()
-        self.export_button.configure(text="导出 TIFF")
-        for child, row, column, span in (
-            (self.export_button, 0, 0, 1), (self.cancel_button, 0, 1, 1),
-            (self.batch_button, 0, 2, 1), (self.folder_button, 0, 3, 1),
-        ):
-            child.grid(row=row, column=column, columnspan=span, sticky="ew", pady=2)
         ttk.Separator(sidebar).pack(side="bottom", fill="x", before=self.inspector_tabs)
         output.pack_configure(pady=8)
         self.output_entry.pack_configure(padx=5)
@@ -204,8 +209,11 @@ class WhiteBalanceWindow(tk.Toplevel):
         self.canvas.bind("<Button-4>", lambda e: self.wheel(e, 1))
         self.canvas.bind("<Button-5>", lambda e: self.wheel(e, -1))
         self.destination.trace_add("write", lambda *_: self.controls())
+        self.destination.trace_add("write", lambda *_: self._update_batch_summary())
+        self.raw_baseline.trace_add("write", lambda *_: self._update_batch_summary())
         self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.controls()
+        self._update_batch_summary()
         self.bind('<Escape>', self.cancel_reference)
         from action_icons import iconize_actions
         iconize_actions(self)
@@ -230,8 +238,11 @@ class WhiteBalanceWindow(tk.Toplevel):
             widget.configure(state="disabled" if self.busy else "normal")
         self.export_button.configure(state="normal" if editable and not pending else "disabled")
         self.batch_button.configure(state="normal" if editable and not pending else "disabled")
+        self.batch_remove_button.configure(state="normal" if self.batch_paths and not self.busy else "disabled")
+        self.batch_export_button.configure(state="normal" if editable and not pending and self.batch_paths else "disabled")
         reason="请先打开照片" if self.levels is None else "正在处理" if self.busy else "请应用或取消参考点预览" if pending else ""
         self.export_button._disabled_reason=self.batch_button._disabled_reason=reason
+        self.batch_export_button._disabled_reason = reason or ("请先添加整组素材" if not self.batch_paths else "")
         self.suggest_button.configure(state="normal" if editable and not self.finding_candidates else "disabled")
         for widget in (self.confirm_point_button, self.cancel_point_button):
             widget.configure(state="normal" if editable and pending else "disabled")
@@ -257,7 +268,7 @@ class WhiteBalanceWindow(tk.Toplevel):
             return
         data = self.settings()
         if not self.keep_settings.get():
-            data.update(warmth=0, tint=0, neutral=[1, 1, 1], neutral_strength=100)
+            data = reset_calibration(data)
         self.load_photo(Path(path), data)
 
     def load_photo(self, path, data, preserve_view=False):
@@ -275,7 +286,7 @@ class WhiteBalanceWindow(tk.Toplevel):
         identity, events = self.load_id, self.events
         path = Path(path)
         def work(token):
-            pixels = read_source(path, data["raw_baseline"])
+            pixels = read_source(path, data["raw_baseline"], reuse_decode=True)
             token.raise_if_cancelled()
             return path, make_pyramid(pixels, token), data, preserve_view
         self.scheduler.submit("load", work,
@@ -287,7 +298,7 @@ class WhiteBalanceWindow(tk.Toplevel):
             return
         data = self.settings()
         # An old gray-card gain is not valid on a different decode baseline.
-        data.update(neutral=[1, 1, 1], neutral_strength=100, warmth=0, tint=0)
+        data = reset_calibration(data)
         if self.source and self.source.suffix.lower() in RAW_SUFFIXES:
             self.load_photo(self.source, data, preserve_view=True)
         else:
@@ -393,13 +404,13 @@ class WhiteBalanceWindow(tk.Toplevel):
             return
         point = self.pending_point
         self.original.set(False)
-        self.apply_settings(dict(self.settings(), neutral=point['gains'], warmth=0, tint=0, neutral_strength=100))
+        self.apply_settings(calibration_for_reference(self.settings(), point['gains']))
         self.applied_point = point
         self.draw_candidates()
         self.status.set("已应用参考点")
 
     def reset(self):
-        self.apply_settings(dict(self.settings(), warmth=0, tint=0, neutral=[1, 1, 1], neutral_strength=100))
+        self.apply_settings(reset_calibration(self.settings()))
         self.picker.set(False)
         self.pick_mode()
 
@@ -407,9 +418,7 @@ class WhiteBalanceWindow(tk.Toplevel):
         path = filedialog.asksaveasfilename(parent=self, defaultextension=".json", filetypes=[("白平衡设置", "*.json")])
         if path:
             try:
-                if Path(path).suffix.lower() != ".json" or (self.source and Path(path).resolve() == self.source.resolve()):
-                    raise ValueError("请将设置保存为独立的 JSON 文件")
-                Path(path).write_text(json.dumps(self.settings(), ensure_ascii=False, indent=2), encoding="utf-8")
+                save_calibration_preset(path, self.settings(), self.source)
             except (OSError, ValueError) as exc:
                 show_copyable_error("保存设置", str(exc), parent=self)
 
@@ -417,8 +426,7 @@ class WhiteBalanceWindow(tk.Toplevel):
         path = filedialog.askopenfilename(parent=self, filetypes=[("白平衡设置", "*.json")])
         if path:
             try:
-                data = json.loads(Path(path).read_text(encoding="utf-8"))
-                data = validate_settings(data.get("settings", data) if isinstance(data, dict) else data)
+                data = load_calibration_preset(path)
                 if self.source and self.source.suffix.lower() in RAW_SUFFIXES and data["raw_baseline"] != self.loaded_baseline:
                     self.load_photo(self.source, data, preserve_view=True)
                 else:
@@ -514,7 +522,7 @@ class WhiteBalanceWindow(tk.Toplevel):
             return
         levels, settings, zoom, center = self.levels, self.settings(), self.zoom, self.center
         if self.candidate_preview is not None:
-            settings = dict(settings, neutral=self.pending_point['gains'], warmth=0, tint=0, neutral_strength=100)
+            settings = calibration_for_reference(settings, self.pending_point['gains'])
         size = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
         original, identity, events = self.original.get(), self.render_id, self.events
         from live_preview import submit
@@ -534,7 +542,43 @@ class WhiteBalanceWindow(tk.Toplevel):
         paths = filedialog.askopenfilenames(parent=self, title="选择整组素材 · 使用当前校准，不逐张自动白平衡",
             filetypes=[("照片", "*.tif *.tiff *.png *.jpg *.jpeg *.arw *.nef *.nrw *.cr2 *.cr3 *.crw *.dng *.raf *.orf *.rw2")])
         if paths:
-            self.export(paths)
+            known = set(self.batch_paths)
+            for value in paths:
+                path = Path(value)
+                if path not in known:
+                    self.batch_paths.append(path)
+                    known.add(path)
+            self._refresh_batch_selection()
+
+    def _refresh_batch_selection(self):
+        self.batch_tree.delete(*self.batch_tree.get_children())
+        for index, path in enumerate(self.batch_paths):
+            self.batch_tree.insert("", "end", iid=str(index), values=(path.name,))
+        self._update_batch_summary()
+        self.controls()
+
+    def _update_batch_summary(self):
+        if not self.batch_paths:
+            self.batch_summary.set("未选择整组素材")
+            self.batch_list_panel.pack_forget()
+            self.batch_actions_panel.pack_forget()
+            return
+        if not self.batch_list_panel.winfo_manager():
+            self.batch_list_panel.pack(fill="x", pady=(3, 0))
+            self.batch_actions_panel.pack(fill="x", pady=(4, 0))
+        output = self.destination.get().strip() or "导出时选择"
+        self.batch_summary.set(f"{len(self.batch_paths)} 张 · {self.raw_baseline.get()} · 输出：{output}")
+
+    def remove_batch_selection(self):
+        if self.busy:
+            return
+        selected = set(self.batch_tree.selection())
+        self.batch_paths = [path for index, path in enumerate(self.batch_paths) if str(index) not in selected]
+        self._refresh_batch_selection()
+
+    def export_batch_selection(self):
+        if self.batch_paths:
+            self.export(tuple(self.batch_paths))
 
     def export(self, batch_paths=None):
         if self.busy or self.candidate_preview is not None or self.source is None:

@@ -100,9 +100,13 @@ def exercise_empty_open(root, window, dialog_target, path):
 
 def capture(window, name):
     # Check the visible UI's persistent copy even when screenshots are disabled.
+    from action_icons import is_icon_action
     for widget in widgets(window):
         if isinstance(widget, (ttk.Button, ttk.Menubutton)):
-            assert widget.cget('image') and str(widget.cget('compound')) == 'none', (name, widget, 'Action must be icon-only')
+            if is_icon_action(widget):
+                assert widget.cget('image') and str(widget.cget('compound')) == 'none', (name, widget, 'Mapped action must be icon-only')
+            elif str(widget.cget('text')).strip():
+                assert not widget.cget('image'), (name, widget, 'Semantic action should keep text without a duplicate icon')
         if isinstance(widget, (ttk.Label, ttk.LabelFrame, ttk.Button)):
             text = str(widget.cget('text'))
             assert not any(phrase in text for phrase in ('源素材只读', '原图只读', '本地处理', '独立输出', '共用同一本地模型', '16 位合成链路', '滚轮缩放', '打开照片开始', '选择任意版本即可', 'Alt临时切换', '所有输出写入新文件', '绿色虚线=候选')), text

@@ -7,11 +7,28 @@ from meteor_detection import (
     ML_FEATURE_NAMES,
     calibrate_secondary_candidate_scores,
     candidate_feature_vector,
+    fixed_position_repeat_ids,
     prepare_ml_maps,
 )
 
 
 class MeteorDetectionModuleTests(unittest.TestCase):
+    def test_fixed_repeat_sequence_index_handles_unordered_distant_tracks(self):
+        tracks = [
+            {"id": f"near-{sequence}", "sequence": sequence,
+             "start": (.20, .30), "end": (.40, .30)}
+            for sequence in (9, 7, 8)
+        ]
+        tracks.extend(
+            {"id": f"far-{sequence}", "sequence": sequence,
+             "start": (.20, .30), "end": (.40, .30)}
+            for sequence in (30, 80)
+        )
+        self.assertEqual(
+            fixed_position_repeat_ids(tracks),
+            {"near-7", "near-8", "near-9"},
+        )
+
     def test_composer_reexports_shared_scoring_functions(self):
         self.assertIs(meteor_composer.prepare_ml_maps, prepare_ml_maps)
         self.assertIs(meteor_composer.candidate_feature_vector, candidate_feature_vector)

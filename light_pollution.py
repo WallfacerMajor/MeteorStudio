@@ -125,8 +125,8 @@ def export_image(source, destination, settings, model, token, progress):
     if not str(destination).strip():
         raise ValueError('请选择输出目录')
     destination = Path(destination).expanduser().resolve()
-    if destination == source.parent or source.parent in destination.parents:
-        raise ValueError('输出目录必须位于原片文件夹之外')
+    if destination == source.parent:
+        raise ValueError('输出目录必须不同于原片文件夹')
     token.raise_if_cancelled()
     pixels = read_source(source)
     token.raise_if_cancelled()

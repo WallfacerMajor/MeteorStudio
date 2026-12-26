@@ -1,0 +1,1312 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import copy
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+from background_tasks import (
+    BackgroundTaskScheduler, CancellationToken, TaskCancelledError,
+)
+from video_intervals import (
+    VideoInterval, source_positions,
+    validate_intervals,
+)
+from video_retime_prefetch import RetimePrefetchCapture, worth_prefetching
+from video_playback_plan import (
+    build_playback_plan, same_clip_bounds, same_screen_duration, same_screen_schedule,
+)
+
+
+VIDEO_PROJECT_VERSION = 3
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
+INPUT_MODES = {
+    "仅视频（前后帧估算背景）": "single",
+    "流星视频＋干净参考视频": "clean_video",
+}
+EFFECT_MODES = ("延长并淡出", "仅流星慢放", "慢放并淡出")
+CURVE_MODES = ("匀速", "渐慢", "渐快", "S曲线", "自定义")
+ENCODING_QUALITIES = ("匹配源视频（推荐）", "极高质量 CRF 12", "平衡文件 CRF 18")
+PLAYBACK_MODES = ("原视频动态", "流星同屏播放")
+
+
+@dataclass
+class VideoStroke:
+    points: list[list[float]]
+    width: int
+    feather: int
+    erase: bool = False
+    locked: bool = False
+    auto_score: int | None = None
+    frame_offset: int = 0
+
+
+@dataclass
+class VideoEvent:
+    frame: int
+    score: int
+    lines: list[list[float]] = field(default_factory=list)
+    strokes: list[VideoStroke] = field(default_factory=list)
+    accepted: bool = False
+    locked: bool = False
+    decision: str = "auto"
+    use_custom: bool = False
+    effect_mode: str | None = None
+    local_speed: float | None = None
+    hold_seconds: float | None = None
+    fade_seconds: float | None = None
+    brightness: float | None = None
+    mask_width: int | None = None
+    mask_feather: int | None = None
+    curve: str | None = None
+    curve_start: float | None = None
+    curve_mid: float | None = None
+    curve_end: float | None = None
+
+
+@dataclass
+class EventSettings:
+    effect_mode: str
+    local_speed: float
+    hold_seconds: float
+    fade_seconds: float
+    brightness: float
+    mask_width: int
+    mask_feather: int
+    curve: str
+    curve_start: float
+    curve_mid: float
+    curve_end: float
+
+
+@dataclass
+class VideoInfo:
+    width: int
+    height: int
+    fps: float
+    frames: int
+    duration: float
+    bitrate: int = 0
+
+
+@dataclass
+class ResidualLayer:
+    frame: int
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    residual: np.ndarray
+    settings: EventSettings
+    source_offset: int = 0
+
+
+@dataclass
+class EventClip:
+    start_frame: int
+    layers: list[ResidualLayer]
+    settings: EventSettings
+
+
+def unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for index in range(2, 10000):
+        candidate = path.with_name(f"{path.stem}_v{index}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"无法创建不重名的输出文件：{path}")
+
+
+def probe_video(path: Path) -> VideoInfo:
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        raise ValueError(f"无法打开视频：{path}")
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    bitrate = max(0, round(float(capture.get(cv2.CAP_PROP_BITRATE)) * 1000.0))
+    capture.release()
+    if width <= 0 or height <= 0 or fps <= 0 or frames <= 0:
+        raise ValueError("无法读取视频尺寸、帧率或帧数")
+    return VideoInfo(width, height, fps, frames, frames / fps, bitrate)
+
+
+def read_video_frame(path: Path, frame_index: int) -> np.ndarray:
+    capture = cv2.VideoCapture(str(path))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(frame_index)))
+    ok, frame = capture.read()
+    capture.release()
+    if not ok:
+        raise ValueError(f"无法读取第 {frame_index} 帧")
+    return frame
+
+
+class _CachedFrameReader:
+    """Read nearby source frames through one decoder with a small pixel cache."""
+
+    def __init__(self, path: Path, capacity: int = 6):
+        self.capture = cv2.VideoCapture(str(path))
+        if not self.capture.isOpened():
+            self.capture.release()
+            raise ValueError(f"无法打开视频：{path}")
+        self.next_index = 0
+        self.capacity = capacity
+        self.cache: OrderedDict[int, np.ndarray] = OrderedDict()
+
+    def read(self, frame_index: int) -> np.ndarray:
+        frame_index = max(0, int(frame_index))
+        cached = self.cache.get(frame_index)
+        if cached is not None:
+            self.cache.move_to_end(frame_index)
+            return cached
+        if frame_index != self.next_index:
+            gap = frame_index - self.next_index
+            if 0 < gap <= 4:
+                for _ in range(gap):
+                    if not self.capture.grab():
+                        raise ValueError(f"无法读取第 {frame_index} 帧")
+            else:
+                self.capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+        ok, frame = self.capture.read()
+        if not ok:
+            raise ValueError(f"无法读取第 {frame_index} 帧")
+        self.next_index = frame_index + 1
+        self.cache[frame_index] = frame
+        if len(self.cache) > self.capacity:
+            self.cache.popitem(last=False)
+        return frame
+
+    def close(self) -> None:
+        self.capture.release()
+
+
+def line_metrics(
+    temporal: np.ndarray,
+    spatial: np.ndarray,
+    allowed: np.ndarray,
+    raw: np.ndarray,
+) -> tuple[float, float]:
+    x1, y1, x2, y2 = (float(value) for value in raw)
+    length = math.hypot(x2 - x1, y2 - y1)
+    if length < 8.0:
+        return -1.0, length
+    core = np.zeros_like(temporal, dtype=np.uint8)
+    wide = np.zeros_like(temporal, dtype=np.uint8)
+    p1, p2 = (round(x1), round(y1)), (round(x2), round(y2))
+    cv2.line(core, p1, p2, 255, 3, cv2.LINE_AA)
+    cv2.line(wide, p1, p2, 255, 11, cv2.LINE_AA)
+    core_pixels = core > 32
+    if not np.any(core_pixels) or float(np.mean(allowed[core_pixels])) < 0.92:
+        return -1.0, length
+    side_pixels = (wide > 32) & ~core_pixels & (allowed > 0)
+    temporal_core = float(np.mean(temporal[core_pixels]))
+    temporal_side = float(np.mean(temporal[side_pixels])) if np.any(side_pixels) else 0.0
+    spatial_core = float(np.mean(spatial[core_pixels]))
+    spatial_side = float(np.mean(spatial[side_pixels])) if np.any(side_pixels) else 0.0
+    temporal_contrast = max(0.0, temporal_core - 0.40 * temporal_side)
+    spatial_contrast = max(0.0, spatial_core - 0.55 * spatial_side)
+    # A fixed bright edge can have a strong spatial response even when frame
+    # differencing shows only codec noise. Require actual transient light.
+    if temporal_core < 4.0 or temporal_contrast < spatial_contrast * 0.25:
+        return -1.0, length
+    score = (temporal_contrast + spatial_contrast * 0.30) * math.sqrt(length)
+    return score, length
+
+
+def normalize_lsd_lines(lines: np.ndarray | None) -> np.ndarray:
+    """Return OpenCV LSD output as N x 4 on every supported OpenCV build."""
+    if lines is None:
+        return np.empty((0, 4), dtype=np.float32)
+    array = np.asarray(lines, dtype=np.float32)
+    if array.size == 0 or array.size % 4:
+        return np.empty((0, 4), dtype=np.float32)
+    # OpenCV wheels have returned both (N, 1, 4) and (N, 4), depending on
+    # platform/version.  A single segment may also arrive as a flat (4,) row.
+    return array.reshape(-1, 4)
+
+
+def frame_candidates(
+    target: np.ndarray,
+    background: np.ndarray,
+    preview_scale: float,
+    ignore_bottom_percent: float,
+) -> list[tuple[float, list[float]]]:
+    width = target.shape[1]
+    height = target.shape[0]
+    preview_width = max(320, round(width * preview_scale))
+    preview_height = max(240, round(height * preview_scale))
+    target_small = cv2.resize(target, (preview_width, preview_height), interpolation=cv2.INTER_AREA)
+    background_small = cv2.resize(background, (preview_width, preview_height), interpolation=cv2.INTER_AREA)
+    delta = target_small.astype(np.float32) - background_small.astype(np.float32)
+    temporal = np.maximum(
+        0.0,
+        delta[..., 0] * 0.114 + delta[..., 1] * 0.587 + delta[..., 2] * 0.299,
+    )
+    temporal = cv2.GaussianBlur(temporal, (0, 0), 0.7)
+    gray = cv2.cvtColor(target_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    spatial = np.maximum(0.0, gray - cv2.GaussianBlur(gray, (0, 0), 3.0))
+    allowed = np.ones_like(gray, dtype=np.uint8)
+    ignored_rows = round(preview_height * np.clip(ignore_bottom_percent, 0.0, 80.0) / 100.0)
+    if ignored_rows:
+        allowed[preview_height - ignored_rows :, :] = 0
+        temporal[allowed == 0] = 0.0
+        spatial[allowed == 0] = 0.0
+
+    detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    detected = detector.detect(np.uint8(np.clip(spatial * 5.0, 0, 255)))[0]
+    detected_lines = normalize_lsd_lines(detected)
+    if detected_lines.size == 0:
+        return []
+    ranked: list[tuple[float, np.ndarray, float]] = []
+    for raw in detected_lines:
+        score, length = line_metrics(temporal, spatial, allowed, raw)
+        if score >= 25.0:
+            ranked.append((score, raw.astype(np.float32), length))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+
+    selected: list[tuple[float, np.ndarray, float]] = []
+    for score, line, length in ranked:
+        x1, y1, x2, y2 = line
+        midpoint = np.array([(x1 + x2) * 0.5, (y1 + y2) * 0.5])
+        angle = math.atan2(y2 - y1, x2 - x1)
+        duplicate = False
+        for _, existing, _ in selected:
+            ex1, ey1, ex2, ey2 = existing
+            existing_midpoint = np.array([(ex1 + ex2) * 0.5, (ey1 + ey2) * 0.5])
+            existing_angle = math.atan2(ey2 - ey1, ex2 - ex1)
+            angle_delta = abs(math.atan2(math.sin(angle - existing_angle), math.cos(angle - existing_angle)))
+            angle_delta = min(angle_delta, abs(math.pi - angle_delta))
+            if np.linalg.norm(midpoint - existing_midpoint) < 28 and angle_delta < math.radians(20):
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        if selected and score < selected[0][0] * 0.12:
+            continue
+        selected.append((score, line, length))
+        if len(selected) == 8:
+            break
+
+    result: list[tuple[float, list[float]]] = []
+    for score, line, length in selected:
+        x1, y1, x2, y2 = line
+        dx, dy = x2 - x1, y2 - y1
+        norm = max(1.0, math.hypot(dx, dy))
+        extension = max(5.0, length * 0.25)
+        ux, uy = dx / norm, dy / norm
+        x1 -= ux * extension
+        y1 -= uy * extension
+        x2 += ux * extension
+        y2 += uy * extension
+        normalized = [
+            float(np.clip(x1 / max(1, preview_width - 1), 0.0, 1.0)),
+            float(np.clip(y1 / max(1, preview_height - 1), 0.0, 1.0)),
+            float(np.clip(x2 / max(1, preview_width - 1), 0.0, 1.0)),
+            float(np.clip(y2 / max(1, preview_height - 1), 0.0, 1.0)),
+        ]
+        result.append((score, normalized))
+    return result
+
+
+def refine_event_frames_with_pretrained(
+    video_path: Path, clean_video_path: Path | None,
+    raw_candidates: list[tuple[int, float, list[float]]],
+    ignore_bottom_percent: float,
+) -> list[tuple[int, float, list[float]]]:
+    """Use the photo model on a bounded set of temporal event frames only."""
+    from pretrained_detection import detect_pretrained, detection_sky_mask
+    if not raw_candidates:
+        return raw_candidates
+    strongest: dict[int, float] = {}
+    for frame, score, _ in raw_candidates:
+        strongest[frame] = max(score, strongest.get(frame, 0.0))
+    selected = sorted(strongest, key=strongest.get, reverse=True)[:16]
+    source = cv2.VideoCapture(str(video_path))
+    clean = cv2.VideoCapture(str(clean_video_path)) if clean_video_path else None
+
+    def read_at(capture, frame):
+        capture.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ok, image = capture.read()
+        return image if ok else None
+
+    try:
+        for frame in selected:
+            target = read_at(source, frame)
+            if target is None:
+                continue
+            if clean is not None:
+                background = read_at(clean, frame)
+            else:
+                before, after = read_at(source, max(0, frame - 1)), read_at(source, frame + 1)
+                background = ((before.astype(np.uint16) + after.astype(np.uint16)) // 2).astype(np.uint8) if before is not None and after is not None else None
+            if background is None:
+                continue
+            scale = min(1., 960. / max(target.shape[:2]))
+            size = (max(320, round(target.shape[1] * scale)), max(240, round(target.shape[0] * scale)))
+            current = cv2.resize(target, size, interpolation=cv2.INTER_AREA)
+            reference = cv2.resize(background, size, interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(current, cv2.COLOR_BGR2RGB)
+            allowed = ((rgb.max(axis=2) > 1) * 255).astype(np.uint8)
+            ignored = round(allowed.shape[0] * np.clip(ignore_bottom_percent, 0., 80.) / 100.)
+            if ignored:
+                allowed[-ignored:] = 0
+            semantic = detection_sky_mask(rgb)
+            if semantic is not None:
+                allowed = cv2.bitwise_and(allowed, semantic)
+            trails = detect_pretrained(rgb, allowed)
+            if trails is None or not trails:
+                continue
+            delta = current.astype(np.float32) - reference.astype(np.float32)
+            temporal = np.maximum(0., delta[..., 0] * .114 + delta[..., 1] * .587 + delta[..., 2] * .299)
+            temporal = cv2.GaussianBlur(temporal, (0, 0), .7)
+            gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            spatial = np.maximum(0., gray - cv2.GaussianBlur(gray, (0, 0), 3.))
+            for start, end, model_score in trails:
+                line = np.asarray((*start, *end), dtype=np.float32)
+                evidence, _ = line_metrics(temporal, spatial, allowed, line)
+                if evidence < 25.0:
+                    continue
+                normalized = [float(line[0] / max(1, size[0] - 1)), float(line[1] / max(1, size[1] - 1)),
+                              float(line[2] / max(1, size[0] - 1)), float(line[3] / max(1, size[1] - 1))]
+                center = np.mean(np.asarray(normalized).reshape(2, 2), axis=0)
+                same = next((index for index, (candidate_frame, _score, existing) in enumerate(raw_candidates)
+                             if candidate_frame == frame and np.linalg.norm(center - np.mean(np.asarray(existing).reshape(2, 2), axis=0)) < .04), None)
+                if same is None:
+                    raw_candidates.append((frame, evidence * (1 + .25 * model_score / 100.), normalized))
+                else:
+                    old_frame, old_score, old_line = raw_candidates[same]
+                    raw_candidates[same] = (old_frame, max(old_score, evidence) * (1 + .25 * model_score / 100.), old_line)
+    finally:
+        source.release()
+        if clean is not None:
+            clean.release()
+    return raw_candidates
+
+
+def analyze_video(
+    video_path: Path,
+    clean_video_path: Path | None,
+    ignore_bottom_percent: float,
+    progress: Callable[[float, str], None],
+) -> tuple[VideoInfo, list[VideoEvent]]:
+    info = probe_video(video_path)
+    clean_info = probe_video(clean_video_path) if clean_video_path else None
+    if clean_info and (
+        clean_info.width != info.width
+        or clean_info.height != info.height
+        or clean_info.frames != info.frames
+        or abs(clean_info.fps - info.fps) > 0.01
+    ):
+        raise ValueError("干净参考视频必须与流星视频具有相同尺寸、帧率和帧数")
+
+    scale = min(1.0, 960.0 / max(info.width, info.height))
+    capture = cv2.VideoCapture(str(video_path))
+    clean_capture = cv2.VideoCapture(str(clean_video_path)) if clean_video_path else None
+    previous: np.ndarray | None = None
+    current: np.ndarray | None = None
+    clean_current: np.ndarray | None = None
+    raw_candidates: list[tuple[int, float, list[float]]] = []
+    index = 0
+    while True:
+        ok, following = capture.read()
+        if not ok:
+            break
+        clean_following = None
+        if clean_capture is not None:
+            clean_ok, clean_following = clean_capture.read()
+            if not clean_ok:
+                raise ValueError("干净参考视频提前结束")
+        if current is not None:
+            if clean_current is not None:
+                background = clean_current
+            elif previous is not None:
+                background = ((previous.astype(np.uint16) + following.astype(np.uint16)) // 2).astype(np.uint8)
+            else:
+                background = following
+            candidates = frame_candidates(current, background, scale, ignore_bottom_percent)
+            for score, line in candidates:
+                raw_candidates.append((index - 1, score, line))
+        previous, current = current, following
+        clean_current = clean_following
+        index += 1
+        if index % 20 == 0:
+            progress(index / info.frames * 92.0, f"分析视频 {index}/{info.frames}")
+    capture.release()
+    if clean_capture is not None:
+        clean_capture.release()
+
+    if not raw_candidates:
+        return info, []
+    raw_candidates = refine_event_frames_with_pretrained(
+        video_path, clean_video_path, raw_candidates, ignore_bottom_percent)
+
+    # Static foreground edges recur at nearly the same position and angle in many
+    # frames. Penalize that recurrence; a meteor is normally a one-off transient.
+    recurrence: dict[tuple[int, int, int], int] = {}
+    for _frame, _score, line in raw_candidates:
+        x1, y1, x2, y2 = line
+        midpoint_x = (x1 + x2) * 0.5
+        midpoint_y = (y1 + y2) * 0.5
+        angle = math.atan2(y2 - y1, x2 - x1) % math.pi
+        signature = (round(midpoint_x * 24), round(midpoint_y * 18), round(angle / math.radians(15)))
+        recurrence[signature] = recurrence.get(signature, 0) + 1
+
+    by_frame: dict[int, list[tuple[float, list[float]]]] = {}
+    for frame, score, line in raw_candidates:
+        x1, y1, x2, y2 = line
+        midpoint_x = (x1 + x2) * 0.5
+        midpoint_y = (y1 + y2) * 0.5
+        angle = math.atan2(y2 - y1, x2 - x1) % math.pi
+        signature = (round(midpoint_x * 24), round(midpoint_y * 18), round(angle / math.radians(15)))
+        count = recurrence[signature]
+        adjusted = score / (1.0 + 0.55 * math.sqrt(max(0, count - 1)))
+        by_frame.setdefault(frame, []).append((adjusted, line))
+
+    raw_events: list[tuple[int, float, list[list[float]]]] = []
+    for frame, candidates in by_frame.items():
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best = candidates[0][0]
+        lines = [line for score, line in candidates[:2] if score >= best * 0.48]
+        raw_events.append((frame, best, lines))
+
+    raw_scores = np.array([item[1] for item in raw_events], dtype=np.float32)
+    low = float(np.percentile(raw_scores, 35.0))
+    high = float(np.percentile(raw_scores, 99.0))
+    span = max(1e-6, high - low)
+    normalized = [
+        VideoEvent(
+            frame=frame,
+            score=int(np.clip(round(1 + 99 * (score - low) / span), 1, 100)),
+            lines=lines,
+        )
+        for frame, score, lines in raw_events
+    ]
+    # Keep the review list bounded while preserving high-recall candidates.
+    normalized.sort(key=lambda event: event.score, reverse=True)
+    normalized = normalized[: min(400, len(normalized))]
+    normalized.sort(key=lambda event: event.frame)
+    progress(100.0, f"分析完成：{len(normalized)} 个候选")
+    return info, normalized
+
+
+def resolve_settings(event: VideoEvent, defaults: EventSettings) -> EventSettings:
+    if not event.use_custom:
+        return defaults
+    return EventSettings(
+        effect_mode=event.effect_mode or defaults.effect_mode,
+        local_speed=float(event.local_speed if event.local_speed is not None else defaults.local_speed),
+        hold_seconds=float(event.hold_seconds if event.hold_seconds is not None else defaults.hold_seconds),
+        fade_seconds=float(event.fade_seconds if event.fade_seconds is not None else defaults.fade_seconds),
+        brightness=float(event.brightness if event.brightness is not None else defaults.brightness),
+        mask_width=int(event.mask_width if event.mask_width is not None else defaults.mask_width),
+        mask_feather=int(event.mask_feather if event.mask_feather is not None else defaults.mask_feather),
+        curve=event.curve or defaults.curve,
+        curve_start=float(event.curve_start if event.curve_start is not None else defaults.curve_start),
+        curve_mid=float(event.curve_mid if event.curve_mid is not None else defaults.curve_mid),
+        curve_end=float(event.curve_end if event.curve_end is not None else defaults.curve_end),
+    )
+
+
+def decode_stroke(item: VideoStroke | dict) -> VideoStroke:
+    if isinstance(item, VideoStroke):
+        return item
+    return VideoStroke(
+        points=[[float(x), float(y)] for x, y in item.get("points", [])],
+        width=int(item.get("width", 24)),
+        feather=int(item.get("feather", 14)),
+        erase=bool(item.get("erase", False)),
+        locked=bool(item.get("locked", False)),
+        auto_score=item.get("auto_score"),
+        frame_offset=int(item.get("frame_offset", 0)),
+    )
+
+
+def event_strokes_for_view(event: VideoEvent, defaults: EventSettings) -> list[VideoStroke]:
+    strokes = [decode_stroke(stroke) for stroke in event.strokes]
+    if not strokes and event.lines:
+        strokes = [
+            VideoStroke(
+                points=[[line[0], line[1]], [line[2], line[3]]],
+                width=defaults.mask_width,
+                feather=defaults.mask_feather,
+                auto_score=event.score,
+            )
+            for line in event.lines
+        ]
+    return strokes
+
+
+def ensure_event_strokes(event: VideoEvent, defaults: EventSettings) -> list[VideoStroke]:
+    event.strokes = event_strokes_for_view(event, defaults)
+    return event.strokes
+
+
+def event_offsets(event: VideoEvent, defaults: EventSettings) -> list[int]:
+    strokes = event_strokes_for_view(event, defaults)
+    values = sorted({stroke.frame_offset for stroke in strokes if not stroke.erase})
+    return values or [0]
+
+
+def build_stroke_mask(
+    strokes: list[VideoStroke],
+    width: int,
+    height: int,
+    settings: EventSettings,
+) -> np.ndarray:
+    mask = np.zeros((height, width), dtype=np.float32)
+    for stroke in strokes:
+        if not stroke.points:
+            continue
+        hard_width = settings.mask_width if stroke.auto_score is not None else stroke.width
+        feather = settings.mask_feather if stroke.auto_score is not None else stroke.feather
+        layer = np.zeros_like(mask)
+        points = np.array(
+            [[round(x * (width - 1)), round(y * (height - 1))] for x, y in stroke.points],
+            dtype=np.int32,
+        )
+        if len(points) == 1:
+            cv2.circle(layer, tuple(points[0]), max(1, hard_width // 2), 1.0, -1, cv2.LINE_AA)
+        else:
+            cv2.polylines(layer, [points], False, 1.0, max(1, hard_width), cv2.LINE_AA)
+        if feather > 0:
+            layer = cv2.GaussianBlur(layer, (0, 0), sigmaX=max(0.5, feather / 2.5))
+        layer = np.clip(layer, 0.0, 1.0)
+        if stroke.erase:
+            mask *= 1.0 - layer
+        else:
+            mask = np.maximum(mask, layer)
+    return np.clip(mask, 0.0, 1.0)
+
+
+def build_residual_layer(
+    event: VideoEvent,
+    target: np.ndarray,
+    background: np.ndarray,
+    settings: EventSettings,
+    source_offset: int = 0,
+) -> ResidualLayer | None:
+    height, width = target.shape[:2]
+    strokes = [
+        stroke for stroke in ensure_event_strokes(event, settings)
+        if stroke.frame_offset == source_offset
+    ]
+    mask = build_stroke_mask(strokes, width, height, settings)
+    delta = target.astype(np.float32) - background.astype(np.float32)
+    positive_luma = np.maximum(
+        0.0,
+        delta[..., 0] * 0.114 + delta[..., 1] * 0.587 + delta[..., 2] * 0.299,
+    )
+    gate = np.clip(positive_luma / 2.5, 0.0, 1.0)
+    effective = mask * gate
+    ys, xs = np.where(effective > 0.002)
+    if len(xs) == 0:
+        return None
+    pad = settings.mask_feather + 8
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(width, int(xs.max()) + pad + 1)
+    y1 = min(height, int(ys.max()) + pad + 1)
+    residual = delta[y0:y1, x0:x1] * effective[y0:y1, x0:x1, None] * settings.brightness
+    return ResidualLayer(event.frame, x0, y0, x1, y1, residual, settings, source_offset)
+
+
+def speed_curve_progress(position: float, settings: EventSettings) -> float:
+    position = float(np.clip(position, 0.0, 1.0))
+    speeds = {
+        "匀速": (1.0, 1.0, 1.0),
+        "渐慢": (1.8, 0.8, 0.25),
+        "渐快": (0.25, 0.8, 1.8),
+        "S曲线": (0.35, 1.8, 0.35),
+        "自定义": (settings.curve_start, settings.curve_mid, settings.curve_end),
+    }.get(settings.curve, (1.0, 1.0, 1.0))
+    start, middle, end = (max(0.05, float(value)) for value in speeds)
+    # Integral of a quadratic Bezier speed curve, normalized to 0..1.
+    a = start - 2.0 * middle + end
+    b = -2.0 * start + 2.0 * middle
+    c = start
+    integral = a * position**3 / 3.0 + b * position**2 / 2.0 + c * position
+    total = a / 3.0 + b / 2.0 + c
+    return float(np.clip(integral / max(1e-6, total), 0.0, 1.0))
+
+
+def effect_strength(age_frames: int, fps: float, settings: EventSettings) -> float:
+    source_frame_seconds = 1.0 / fps
+    slowed_frame_seconds = source_frame_seconds / max(0.05, settings.local_speed / 100.0)
+    hold = settings.hold_seconds
+    fade = settings.fade_seconds
+    if settings.effect_mode == "仅流星慢放":
+        hold = max(hold, slowed_frame_seconds)
+        fade = 0.0
+    elif settings.effect_mode == "慢放并淡出":
+        hold = max(hold, slowed_frame_seconds)
+    elapsed = age_frames / fps
+    if elapsed <= hold:
+        return 1.0
+    if fade <= 0 or elapsed > hold + fade:
+        return 0.0
+    progress = speed_curve_progress((elapsed - hold) / fade, settings)
+    return 1.0 - progress
+
+
+def prepare_layers(
+    video_path: Path,
+    clean_video_path: Path | None,
+    events: list[VideoEvent],
+    defaults: EventSettings,
+    progress: Callable[[float, str], None],
+) -> tuple[VideoInfo, list[EventClip]]:
+    info = probe_video(video_path)
+    accepted = [
+        event for event in events
+        if event.accepted and any(not stroke.erase for stroke in ensure_event_strokes(event, defaults))
+    ]
+    if not accepted:
+        raise ValueError("没有已确认并带有流星蒙版的候选")
+
+    meteor_frames = {
+        event.frame + offset
+        for event in accepted
+        for offset in event_offsets(event, defaults)
+        if 0 <= event.frame + offset < info.frames
+    }
+    jobs = [
+        (event, offset, event.frame + offset)
+        for event in accepted
+        for offset in event_offsets(event, defaults)
+        if 0 <= event.frame + offset < info.frames
+    ]
+    layers_by_event: dict[int, list[ResidualLayer]] = {id(event): [] for event in accepted}
+    source_reader = _CachedFrameReader(video_path)
+    clean_reader = None
+    try:
+        if clean_video_path is not None:
+            clean_reader = _CachedFrameReader(clean_video_path)
+        for position, (event, offset, frame_index) in enumerate(jobs, start=1):
+            if clean_reader is not None:
+                target = source_reader.read(frame_index)
+                background = clean_reader.read(frame_index)
+            else:
+                before_index = next(
+                    (value for value in range(frame_index - 1, max(-1, frame_index - 5), -1) if value not in meteor_frames),
+                    max(0, frame_index - 1),
+                )
+                after_index = next(
+                    (value for value in range(frame_index + 1, min(info.frames, frame_index + 5)) if value not in meteor_frames),
+                    min(info.frames - 1, frame_index + 1),
+                )
+                before = source_reader.read(before_index)
+                target = source_reader.read(frame_index)
+                after = source_reader.read(after_index)
+                background = ((before.astype(np.uint16) + after.astype(np.uint16)) // 2).astype(np.uint8)
+            settings = resolve_settings(event, defaults)
+            layer = build_residual_layer(event, target, background, settings, offset)
+            if layer is not None:
+                layer.frame = frame_index
+                layers_by_event[id(event)].append(layer)
+            progress(position / max(1, len(jobs)) * 25.0, f"准备流星层 {position}/{len(jobs)}")
+    finally:
+        source_reader.close()
+        if clean_reader is not None:
+            clean_reader.close()
+
+    clips = [
+        EventClip(event.frame, sorted(layers_by_event[id(event)], key=lambda layer: layer.source_offset), resolve_settings(event, defaults))
+        for event in accepted
+        if layers_by_event[id(event)]
+    ]
+    return info, clips
+
+
+def clip_duration_frames(clip: EventClip, fps: float) -> int:
+    source_span = max(1, max(layer.source_offset for layer in clip.layers) + 1)
+    if clip.settings.effect_mode == "延长并淡出":
+        playback = source_span
+    else:
+        playback = max(source_span, math.ceil(source_span / max(0.05, clip.settings.local_speed / 100.0)))
+    hold = round(max(0.0, clip.settings.hold_seconds) * fps)
+    fade = round(max(0.0, clip.settings.fade_seconds) * fps)
+    if clip.settings.effect_mode == "仅流星慢放":
+        hold = fade = 0
+    return max(1, playback + hold + fade)
+
+
+def sample_clip(clip: EventClip, age: int, fps: float) -> list[tuple[ResidualLayer, float]]:
+    """Return residual layers and blend weights for one retimed event frame."""
+    if age < 0:
+        return []
+    source_span = max(1, max(layer.source_offset for layer in clip.layers) + 1)
+    if clip.settings.effect_mode == "延长并淡出":
+        playback = source_span
+    else:
+        playback = max(source_span, math.ceil(source_span / max(0.05, clip.settings.local_speed / 100.0)))
+    if age < playback:
+        position = 1.0 if playback <= 1 else age / (playback - 1)
+        source_position = speed_curve_progress(position, clip.settings) * max(0, source_span - 1)
+        ordered = sorted(clip.layers, key=lambda layer: layer.source_offset)
+        lower = max((layer for layer in ordered if layer.source_offset <= source_position), key=lambda layer: layer.source_offset, default=ordered[0])
+        upper = min((layer for layer in ordered if layer.source_offset >= source_position), key=lambda layer: layer.source_offset, default=ordered[-1])
+        if lower is upper or upper.source_offset == lower.source_offset:
+            return [(lower, 1.0)]
+        weight = (source_position - lower.source_offset) / (upper.source_offset - lower.source_offset)
+        return [(lower, 1.0 - weight), (upper, weight)]
+    if clip.settings.effect_mode == "仅流星慢放":
+        return []
+    hold = round(max(0.0, clip.settings.hold_seconds) * fps)
+    fade = round(max(0.0, clip.settings.fade_seconds) * fps)
+    tail_age = age - playback
+    if tail_age < hold:
+        return [(max(clip.layers, key=lambda layer: layer.source_offset), 1.0)]
+    if fade <= 0 or tail_age >= hold + fade:
+        return []
+    strength = 1.0 - (tail_age - hold) / fade
+    return [(max(clip.layers, key=lambda layer: layer.source_offset), strength)]
+
+
+def persistent_clip_layer(clip: EventClip) -> ResidualLayer:
+    """Keep each pixel's brightest source-frame color across the whole trail."""
+    x0 = min(layer.x0 for layer in clip.layers)
+    y0 = min(layer.y0 for layer in clip.layers)
+    x1 = max(layer.x1 for layer in clip.layers)
+    y1 = max(layer.y1 for layer in clip.layers)
+    residual = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.float32)
+    brightness = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+    for layer in clip.layers:
+        region = residual[layer.y0 - y0:layer.y1 - y0, layer.x0 - x0:layer.x1 - x0]
+        strengths = brightness[layer.y0 - y0:layer.y1 - y0, layer.x0 - x0:layer.x1 - x0]
+        signal = np.maximum(layer.residual, 0.0)
+        luma = signal[..., 0] * .114 + signal[..., 1] * .587 + signal[..., 2] * .299
+        brighter = luma > strengths
+        region[brighter] = signal[brighter]
+        strengths[brighter] = luma[brighter]
+    return ResidualLayer(clip.start_frame, x0, y0, x1, y1, residual, clip.settings)
+
+
+def add_residual(frame: np.ndarray, layer: ResidualLayer, strength: float = 1.0) -> None:
+    frame[layer.y0:layer.y1, layer.x0:layer.x1] += layer.residual * strength
+
+
+def retained_clip_samples(clip: EventClip, age: int, fps: float,
+                          persistent: ResidualLayer) -> list[tuple[ResidualLayer, float]]:
+    """Use the configured fade to reveal the complete trail continuously."""
+    duration = clip_duration_frames(clip, fps)
+    if age >= duration:
+        return [(persistent, 1.0)]
+    samples = sample_clip(clip, age, fps)
+    if not samples:
+        return []
+    if clip.settings.effect_mode == "仅流星慢放":
+        return samples
+    fade = round(max(0.0, clip.settings.fade_seconds) * fps)
+    if fade <= 0:
+        return samples
+    fade_start = duration - fade
+    if age < fade_start:
+        return samples
+    progress = (age - fade_start + 1) / fade
+    # sample_clip already fades its last source frame. Replace that attenuation
+    # with a crossfade to the full source trail, avoiding a blank/flash boundary.
+    source_strength = max(0.0, 1.0 - progress)
+    last_source = max(clip.layers, key=lambda layer: layer.source_offset)
+    return [(last_source, source_strength), (persistent, progress)]
+
+
+def same_clip_frame(source: np.ndarray, source_index: int, output_index: int,
+                    onset: int, base_clip: EventClip, clips: list[EventClip],
+                    overlay_schedule: dict[int, list[ResidualLayer]],
+                    natural_layers: dict[int, list[ResidualLayer]],
+                    retain_finished: bool = False,
+                    persistent_layers: list[ResidualLayer] | None = None) -> np.ndarray:
+    """Keep the moving source clip and its meteor; relocate other accepted meteors."""
+    frame = source.copy()
+    for layer in natural_layers.get(source_index, ()):
+        roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
+        roi[:] = np.clip(roi.astype(np.float32) -
+                         layer.residual / max(.05, layer.settings.brightness), 0, 255).astype(np.uint8)
+    age = output_index - onset
+    if age < 0:
+        return frame
+    for layer in overlay_schedule.get(age, ()):
+        roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
+        roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+    if retain_finished:
+        base_last = max(layer.frame for layer in base_clip.layers) - min(layer.frame for layer in base_clip.layers)
+        if age > base_last:
+            layer = (persistent_layers[0] if persistent_layers is not None
+                     else persistent_clip_layer(base_clip))
+            roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
+            roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+        other_clips = [clip for clip in clips if clip is not base_clip]
+        for index, clip in enumerate(other_clips):
+            last = max(layer.frame for layer in clip.layers) - min(layer.frame for layer in clip.layers)
+            if age > last:
+                layer = (persistent_layers[index + 1] if persistent_layers is not None
+                         else persistent_clip_layer(clip))
+                roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
+                roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+    return frame
+
+
+def suppressed_source_clips(video: Path, clean: Path | None,
+                            events: list[VideoEvent], defaults: EventSettings,
+                            info: VideoInfo, base_clip: EventClip,
+                            accepted_clips: list[EventClip],
+                            progress: Callable[[float, str], None]) -> list[EventClip]:
+    """Extract visible rejected candidates so the selected base clip can omit them."""
+    start, end, _ = same_clip_bounds(info, base_clip, accepted_clips)
+    candidates = []
+    for event in events:
+        if event.accepted or not start <= event.frame < end:
+            continue
+        candidate = copy.deepcopy(event)
+        candidate.accepted = True
+        candidates.append(candidate)
+    if not candidates:
+        return []
+    return prepare_layers(video, clean, candidates, defaults, progress)[1]
+
+
+def same_screen_frame(background: np.ndarray, clips: list[EventClip],
+                      output_index: int, fps: float, retain_finished: bool = False,
+                      persistent_layers: list[ResidualLayer] | None = None,
+                      schedule: dict[int, list[ResidualLayer]] | None = None) -> np.ndarray:
+    """Composite genuine meteor residuals on the fixed reference background."""
+    if not retain_finished:
+        layers = (schedule if schedule is not None else same_screen_schedule(clips)).get(output_index, ())
+        if not layers:
+            return background
+        result = background.copy()
+        for layer in layers:
+            roi = result[layer.y0:layer.y1, layer.x0:layer.x1]
+            roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+        return result
+    result = background.astype(np.float32)
+    ordered = sorted(clips, key=lambda item: item.start_frame)
+    for index, clip in enumerate(ordered):
+        if retain_finished:
+            first = min(layer.frame for layer in clip.layers)
+            last = max(layer.frame for layer in clip.layers)
+            source_frame = first + output_index
+            if source_frame > last:
+                persistent = (persistent_layers[index] if persistent_layers is not None
+                              else persistent_clip_layer(clip))
+                add_residual(result, persistent)
+            else:
+                for layer in clip.layers:
+                    if layer.frame == source_frame:
+                        add_residual(result, layer)
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def fixed_video_background(video_path: Path, clean_video_path: Path | None,
+                           info: VideoInfo, clips: list[EventClip]) -> np.ndarray:
+    """Use the reference clip, or a temporal median of non-meteor source frames."""
+    probe_path = clean_video_path or video_path
+    excluded = ({layer.frame for clip in clips for layer in clip.layers}
+                if clean_video_path is None else set())
+    available = [index for index in range(info.frames) if index not in excluded]
+    if not available:
+        raise ValueError("没有可用于同屏播放的无流星背景帧；请提供干净参考视频")
+    choices = [available[round((len(available) - 1) * fraction)] for fraction in (0.15, 0.5, 0.85)]
+    frames = [read_video_frame(probe_path, index) for index in choices]
+    if any(frame.shape != frames[0].shape for frame in frames):
+        raise ValueError("背景帧尺寸不一致")
+    # A fixed canvas cannot represent camera pans.  Check reliable global
+    # translations at preview resolution before stacking source coordinates.
+    sample_width = min(512, info.width)
+    sample_height = max(1, round(info.height * sample_width / info.width))
+    first_gray = cv2.cvtColor(cv2.resize(frames[0], (sample_width, sample_height)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    for frame in frames[1:]:
+        other_gray = cv2.cvtColor(cv2.resize(frame, (sample_width, sample_height)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        (dx, dy), response = cv2.phaseCorrelate(first_gray, other_gray)
+        shift = math.hypot(dx * info.width / sample_width, dy * info.width / sample_width)
+        if response > .35 and shift > 2.0:
+            raise ValueError("同屏播放需要固定机位素材；检测到背景位置变化，请改用原视频动态模式")
+    return np.maximum(np.minimum(frames[0], frames[1]),
+                      np.minimum(np.maximum(frames[0], frames[1]), frames[2]))
+
+
+def ffmpeg_executable() -> str | None:
+    from software_registry import SoftwareRegistry
+    registry = SoftwareRegistry()
+    resolved = registry.resolve("ffmpeg")
+    if resolved is not None or registry.paths.get("ffmpeg"):
+        return str(resolved) if resolved is not None else None
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    candidates: list[Path] = []
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        candidates.append(Path(bundle_root) / name)
+    candidates.append(Path(sys.executable).resolve().parent / name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("ffmpeg")
+
+
+def ffmpeg_subprocess_flags() -> int:
+    """Keep FFmpeg/FFprobe child processes from opening a Windows console."""
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def atempo_filter(speed: float) -> str:
+    values: list[float] = []
+    remaining = max(0.05, float(speed))
+    while remaining < 0.5:
+        values.append(0.5)
+        remaining /= 0.5
+    while remaining > 2.0:
+        values.append(2.0)
+        remaining /= 2.0
+    values.append(remaining)
+    return ",".join(f"atempo={value:.6f}" for value in values)
+
+
+def render_video(
+    video_path: Path,
+    output_path: Path,
+    info: VideoInfo,
+    clips: list[EventClip],
+    background_speed: float,
+    keep_audio: bool,
+    progress: Callable[[float, str], None],
+    encoding_quality: str = "匹配源视频（推荐）",
+    intervals: list[VideoInterval] | None = None,
+    transition_seconds: float = 1.0,
+    same_screen: bool = False,
+    fixed_background: np.ndarray | None = None,
+    retain_finished: bool = False,
+    base_clip_frame: int | None = None,
+    suppressed_clips: list[EventClip] | None = None,
+    log_error: Callable[[str, str], None] | None = None,
+) -> Path:
+    ffmpeg = ffmpeg_executable()
+    if ffmpeg is None:
+        raise RuntimeError("没有找到 FFmpeg。请安装 FFmpeg 并加入 PATH，或在打包时附带 FFmpeg。")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path = unique_path(output_path)
+    background_speed = float(np.clip(background_speed, 0.05, 4.0))
+    if same_screen:
+        if base_clip_frame is None and (fixed_background is None or fixed_background.shape != (info.height, info.width, 3)):
+            raise ValueError("同屏播放需要与源视频同尺寸的干净背景")
+        if not clips:
+            raise ValueError("没有可播放的流星亮度层")
+        if keep_audio:
+            raise ValueError("同屏播放不保留原视频音频")
+    plan = (build_playback_plan(info, clips, base_clip_frame, suppressed_clips,
+                                retain_finished) if same_screen else None)
+    if intervals is not None and keep_audio:
+        raise ValueError("区间曲线变速当前输出无声视频，请取消保留音频")
+    positions = source_positions(intervals, info.frames, info.fps, transition_seconds) if intervals is not None else None
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{info.width}x{info.height}",
+        "-r", f"{info.fps:g}", "-i", "-",
+    ]
+    if keep_audio:
+        command += ["-i", str(video_path), "-map", "0:v:0", "-map", "1:a?"]
+    else:
+        command += ["-map", "0:v:0", "-an"]
+    if info.width % 2 or info.height % 2:
+        command += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    command += [
+        "-c:v", "libx264", "-profile:v", "main", "-bf", "0", "-refs", "1",
+        "-g", str(max(1, round(info.fps))), "-keyint_min", str(max(1, round(info.fps))),
+        "-sc_threshold", "0", "-preset", "medium",
+    ]
+    if encoding_quality == "平衡文件 CRF 18":
+        command += ["-crf", "18"]
+    elif encoding_quality == "极高质量 CRF 12" or info.bitrate <= 0:
+        command += ["-crf", "12"]
+    else:
+        target = max(2_000_000, info.bitrate)
+        command += [
+            "-b:v", str(target), "-maxrate", str(round(target * 1.18)),
+            "-bufsize", str(round(target * 2.0)),
+        ]
+    command += ["-pix_fmt", "yuv420p"]
+    if keep_audio:
+        if abs(background_speed - 1.0) < 1e-6:
+            command += ["-c:a", "copy"]
+        else:
+            command += ["-filter:a", atempo_filter(background_speed), "-c:a", "aac", "-b:a", "320k"]
+        command += ["-shortest"]
+    command += ["-movflags", "+faststart", str(output_path)]
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
+    encoder = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=stderr_file,
+                               creationflags=ffmpeg_subprocess_flags())
+    if encoder.stdin is None:
+        raise RuntimeError("无法启动视频编码器")
+    starts: dict[int, list[EventClip]] = {}
+    natural_layers: dict[int, list[ResidualLayer]] = {}
+    for clip in clips:
+        trigger = (min(len(positions) - 1, int(np.searchsorted(positions, clip.start_frame)))
+                   if positions is not None else round(clip.start_frame / background_speed))
+        starts.setdefault(trigger, []).append(clip)
+        for layer in clip.layers:
+            natural_layers.setdefault(layer.frame, []).append(layer)
+    active: list[tuple[int, EventClip]] = []
+    finished: list[ResidualLayer] = []
+    persistent_by_clip = ({id(clip): persistent_clip_layer(clip) for clip in clips}
+                          if retain_finished else {})
+    base_clip = plan.base_clip if plan is not None else None
+    same_screen_layers = ([persistent_by_clip[id(clip)] for clip in plan.persistent_order]
+                          if plan is not None and retain_finished and base_clip is None else None)
+    base_persistent = ([persistent_by_clip[id(clip)] for clip in plan.persistent_order]
+                       if plan is not None and retain_finished and base_clip is not None else None)
+    cache: dict[int, np.ndarray] = {}
+    clean_cache: dict[int, np.ndarray] = {}
+    last_read = -1
+    output_total = (plan.output_frames if plan is not None else
+                    len(positions) if positions is not None else math.floor((info.frames - 1) / background_speed) + 1)
+    pure_retime = not clips
+    progress_start = 0.0 if pure_retime else 25.0
+    progress_span = 99.0 if pure_retime else 74.0
+    last_skip_status = time.monotonic()
+    skipped_since_check = 0
+    prefetch_enabled = (pure_retime and positions is not None and
+                        info.width >= 1920 and info.frames >= 300 and
+                        worth_prefetching(positions, info.frames))
+    if same_screen and base_clip is None:
+        capture = None
+    elif prefetch_enabled:
+        capture = RetimePrefetchCapture(
+            video_path, positions, info.frames,
+            on_wait=lambda output_index: progress(
+                progress_start + output_index / max(1, output_total) * progress_span,
+                f"读取源视频 {last_read + 1}/{info.frames}"))
+    else:
+        capture = cv2.VideoCapture(str(video_path))
+
+    def get_clean_frame(source_index: int, output_index: int) -> np.ndarray:
+        source_index = int(np.clip(source_index, 0, info.frames - 1))
+        cleaned = clean_cache.get(source_index)
+        if cleaned is not None:
+            return cleaned
+        # Fast intervals only use their sampled display-order frames.  Grab
+        # skipped frames without materializing or cleaning pixels that cannot
+        # reach the encoder, then remove natural meteors in the affected ROI.
+        source_frame = get_raw_frame(source_index, output_index)
+        source_layers = natural_layers.get(source_index)
+        if not source_layers:
+            return source_frame
+        x0 = min(layer.x0 for layer in source_layers)
+        y0 = min(layer.y0 for layer in source_layers)
+        x1 = max(layer.x1 for layer in source_layers)
+        y1 = max(layer.y1 for layer in source_layers)
+        region = source_frame[y0:y1, x0:x1].astype(np.float32)
+        for layer in source_layers:
+            region[layer.y0-y0:layer.y1-y0, layer.x0-x0:layer.x1-x0] -= (
+                layer.residual / max(0.05, layer.settings.brightness))
+        cleaned = source_frame.copy()
+        cleaned[y0:y1, x0:x1] = np.clip(region, 0, 255).astype(np.uint8)
+        clean_cache[source_index] = cleaned
+        cache.pop(source_index, None)
+        for old in [value for value in clean_cache if value < source_index - 2]:
+            del clean_cache[old]
+        return cleaned
+
+    def get_raw_frame(source_index: int, output_index: int) -> np.ndarray:
+        """Only retrieve source frames that actually contribute output pixels."""
+        nonlocal last_read, last_skip_status, skipped_since_check
+        if prefetch_enabled:
+            capture.output_index = output_index
+        source_index = int(np.clip(source_index, 0, info.frames - 1))
+        if source_index in cache:
+            return cache[source_index]
+        while last_read + 1 < source_index:
+            if not capture.grab():
+                raise RuntimeError(f"无法读取源视频第 {last_read + 1} 帧")
+            last_read += 1
+            skipped_since_check += 1
+            # A high-speed interval can skip many decoded frames between two
+            # outputs.  Poll the existing progress callback for cancellation
+            # without posting a UI message on every source frame.
+            if skipped_since_check >= 16:
+                skipped_since_check = 0
+                now = time.monotonic()
+                if now - last_skip_status >= .2:
+                    progress(progress_start + output_index / max(1, output_total) * progress_span,
+                             f"读取源视频 {last_read + 1}/{info.frames}")
+                    last_skip_status = now
+        ok, frame = capture.read()
+        if not ok:
+            raise RuntimeError(f"无法读取源视频第 {last_read + 1} 帧")
+        last_read += 1
+        cache[last_read] = frame
+        for old in [value for value in cache if value < last_read - 2]:
+            del cache[old]
+        return frame
+
+    render_error: Exception | None = None
+    try:
+        if pure_retime:
+            progress(0.0, "准备导出变速视频")
+        for output_index in range(output_total):
+            if same_screen:
+                if base_clip is not None:
+                    source_index = plan.base_start + output_index
+                    source = get_raw_frame(source_index, output_index)
+                    frame = same_clip_frame(source, source_index, output_index,
+                                            plan.onset, base_clip, clips, plan.overlay_schedule,
+                                            plan.natural_removal, retain_finished, base_persistent)
+                else:
+                    frame = same_screen_frame(fixed_background, clips, output_index, info.fps,
+                                              retain_finished, same_screen_layers, plan.static_schedule)
+                encoder.stdin.write(memoryview(frame).cast("B"))
+                if output_index % 20 == 0:
+                    progress(progress_start + (output_index + 1) / output_total * progress_span,
+                             f"渲染同屏流星 {output_index + 1}/{output_total}")
+                continue
+            source_position = (float(positions[output_index]) if positions is not None
+                               else min(info.frames - 1, output_index * background_speed))
+            first_index = math.floor(source_position)
+            second_index = min(info.frames - 1, first_index + 1)
+            blend = source_position - first_index
+            if pure_retime:
+                first = get_raw_frame(first_index, output_index)
+                if blend <= 1e-6:
+                    frame = first
+                else:
+                    second = get_raw_frame(second_index, output_index)
+                    frame = cv2.addWeighted(first, 1.0 - blend, second, blend, 0.0)
+            else:
+                first = get_clean_frame(first_index, output_index)
+                if blend <= 1e-6:
+                    frame = first.copy()
+                else:
+                    second = get_clean_frame(second_index, output_index)
+                    frame = cv2.addWeighted(first, 1.0 - blend, second, blend, 0.0)
+                active.extend((output_index, clip) for clip in starts.get(output_index, []))
+                # Most source frames have no visible meteor. Keep those exact
+                # uint8 source pixels and avoid a full 4K float copy and clip.
+                if active or finished:
+                    frame_float = frame.astype(np.float32)
+                    for layer in finished:
+                        add_residual(frame_float, layer)
+                    remaining: list[tuple[int, EventClip]] = []
+                    for trigger, clip in active:
+                        age = output_index - trigger
+                        samples = (retained_clip_samples(clip, age, info.fps,
+                                   persistent_by_clip[id(clip)]) if retain_finished
+                                   else sample_clip(clip, age, info.fps))
+                        for layer, strength in samples:
+                            add_residual(frame_float, layer, strength)
+                        if age + 1 < clip_duration_frames(clip, info.fps):
+                            remaining.append((trigger, clip))
+                        elif retain_finished:
+                            finished.append(persistent_by_clip[id(clip)])
+                    active = remaining
+                    frame = np.clip(frame_float, 0, 255).astype(np.uint8)
+            # Popen's pipe accepts a contiguous buffer directly.  A 4K BGR
+            # frame is ~24 MiB; tobytes() made a second full-frame allocation
+            # for every output frame without changing any pixels.
+            encoder.stdin.write(memoryview(frame).cast("B"))
+            if output_index % 20 == 0:
+                progress(progress_start + (output_index + 1) / output_total * progress_span,
+                         f"渲染视频 {output_index + 1}/{output_total}")
+    except Exception as exc:
+        render_error = exc
+    finally:
+        if capture is not None:
+            capture.release()
+        try:
+            encoder.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+    return_code = encoder.wait()
+    stderr_file.seek(0)
+    ffmpeg_details = stderr_file.read().decode("utf-8", errors="replace").strip()
+    stderr_file.close()
+    if isinstance(render_error, TaskCancelledError) or str(render_error) == "任务已取消":
+        try:
+            output_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise render_error
+    if render_error is not None or return_code != 0:
+        details = ffmpeg_details or str(render_error or "未知 FFmpeg 错误")
+        if log_error is not None:
+            log_error("视频编码失败", details)
+        raise RuntimeError(f"FFmpeg 编码失败：\n{details}") from render_error
+
+    progress(100.0, f"导出完成：{output_path.name}")
+    return output_path
+
+
+def export_meteor_clips(video_path: Path, output_dir: Path, info: VideoInfo,
+                        intervals: list[VideoInterval], progress: Callable[[float, str], None],
+                        encoding_quality: str = ENCODING_QUALITIES[0]) -> list[Path]:
+    """Extract the marked source intervals without changing timing or source files."""
+    validate_intervals(intervals, info.frames)
+    ffmpeg = ffmpeg_executable()
+    if ffmpeg is None:
+        raise RuntimeError("没有找到 FFmpeg")
+    meteor = [item for item in intervals if item.kind == "meteor"]
+    if not meteor:
+        raise ValueError("尚无流星区间")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results: list[Path] = []
+    try:
+        for index, item in enumerate(meteor, 1):
+            target = output_dir / f"{video_path.stem}_meteor_{index:03d}_{item.start / info.fps:.3f}s.mp4"
+            command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{item.start / info.fps:.6f}",
+                       "-i", str(video_path), "-t", f"{(item.end - item.start) / info.fps:.6f}",
+                       "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium"]
+            if info.width % 2 or info.height % 2:
+                command += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+            if encoding_quality == "平衡文件 CRF 18":
+                command += ["-crf", "18"]
+            elif encoding_quality == "极高质量 CRF 12" or info.bitrate <= 0:
+                command += ["-crf", "12"]
+            else:
+                target_bitrate = max(2_000_000, info.bitrate)
+                command += ["-b:v", str(target_bitrate), "-maxrate", str(round(target_bitrate * 1.18)),
+                            "-bufsize", str(round(target_bitrate * 2.0))]
+            command += ["-pix_fmt", "yuv420p", "-c:a", "copy", str(target)]
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       creationflags=ffmpeg_subprocess_flags())
+            try:
+                while True:
+                    try:
+                        _out, error = process.communicate(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        progress((index - 1) / len(meteor) * 100.0,
+                                 f"正在提取流星片段 {index}/{len(meteor)}")
+            except Exception:
+                process.terminate()
+                process.communicate()
+                target.unlink(missing_ok=True)
+                raise
+            if process.returncode:
+                target.unlink(missing_ok=True)
+                raise RuntimeError(error.decode("utf-8", errors="replace"))
+            results.append(target)
+            progress(index / len(meteor) * 100.0, f"已提取流星片段 {index}/{len(meteor)}")
+    except Exception:
+        for target in results:
+            target.unlink(missing_ok=True)
+        raise
+    return results
+
+
+
+# Re-export the original backend surface through the desktop compatibility module.
+__all__ = [name for name in globals() if not name.startswith('__')]

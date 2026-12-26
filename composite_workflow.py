@@ -1,6 +1,7 @@
 """Lightweight workflow guidance. Never reads pixels or invalidates previews."""
 import tkinter as tk
 from tkinter import ttk
+from meteor_composite_workflow_core import usable_mark, meteor_object_count
 
 
 class FileActions(ttk.Frame):
@@ -18,23 +19,6 @@ class FileActions(ttk.Frame):
         return button, menu
 
 
-def usable_mark(stroke):
-    return not stroke.erase and stroke.opacity > 0 and bool(stroke.points)
-
-
-def meteor_object_count(strokes, active_keys):
-    """Count visible logical meteors, not the brush paths inside each one."""
-    seen = set()
-    for key, marks in strokes.items():
-        if key not in active_keys:
-            continue
-        for index, mark in enumerate(marks):
-            if usable_mark(mark):
-                identity = (key, "group", mark.group_id) if mark.group_id else (key, "stroke", index)
-                seen.add(identity)
-    return len(seen)
-
-
 class CompositeWorkflow(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=(0, 6))
@@ -49,13 +33,16 @@ class CompositeWorkflow(ttk.Frame):
             label.pack(side='left', expand=True)
             self.steps.append(label)
         # Fixed allocation keeps state changes from resizing the image canvas.
-        body = ttk.Frame(self, height=84)
-        body.pack(fill='x', pady=(5, 0))
+        body = ttk.Frame(self, height=44)
+        body.pack(fill='x', pady=(3, 0))
         body.pack_propagate(False)
         self.next_button = ttk.Button(body, text='选择素材', command=self.advance)
-        self.next_button.pack(side='right', padx=(6, 0))
-        self.message = ttk.Label(body, text='', wraplength=240, justify='left')
-        self.message.pack(side='left', fill='both', expand=True)
+        self.next_button._keep_text_action = True
+        from action_icons import ActionHint
+        self.next_hint = ActionHint(self.next_button)
+        self.next_button.pack(side='right', padx=(5, 0))
+        self.message = ttk.Label(body, text='', wraplength=190, justify='left', anchor='w')
+        self.message.pack(side='left', fill='x', expand=True)
 
     def refresh(self):
         app = self.app
@@ -76,28 +63,39 @@ class CompositeWorkflow(ttk.Frame):
         stage = 0 if not ready else 1 if not count or app.view_mode.get() not in ('blend', 'labeled') else 2
         if busy:
             stage = 3
-        signature = (ready, count, busy, detection, stage, bool(app.last_export_path))
+        pending = len(getattr(app, "screening_source_paths", [])) if not ready else 0
+        signature = (ready, count, busy, detection, stage, bool(app.last_export_path), pending)
         if signature == self.signature:
             return
         self.signature, self.stage = signature, stage
+        if hasattr(app, 'empty_canvas_button'):
+            if ready:
+                app.empty_canvas_button.place_forget()
+            else:
+                app.empty_canvas_button.place(relx=.5, rely=.5, anchor='center')
         for index, label in enumerate(self.steps):
             label.configure(style='Section.TLabel' if index == stage else 'Muted.TLabel')
-        if not ready:
-            message, action = '选择流星素材和底图\n然后扫描素材。', '选择素材'
+        if not ready and pending:
+            message, action = f'已带入 {pending} 张 · 选择底图', '选择底图'
+        elif not ready:
+            message, action = '选择素材与底图', '选择素材'
         elif not count:
-            message, action = '还没有流星标记，当前只显示底图。\n检测候选，或用画笔标出流星。', '自动检测全部'
+            message, action = '无流星标记 · 可检测或手绘', '自动检测全部'
         elif stage == 1:
-            message, action = f'已有 {count} 条流星标记\n检查蒙版、删除误选，再预览融合。', '查看最终效果'
+            message, action = f'{count} 条流星 · 检查蒙版', '查看融合'
         else:
-            message, action = f'已加入 {count} 条流星标记', '导出合成结果'
+            message, action = f'{count} 条流星 · 融合就绪', '导出'
         if busy:
             message = '正在导出，请等待完成。'
         self.message.configure(text=message)
-        self.next_button.configure(text=action, state='disabled' if busy or (ready and not count and detection) else 'normal')
-        reason = '请先选择素材并扫描' if not ready else '请先检测或画出流星蒙版' if not count else '正在导出' if busy else ''
+        next_disabled = busy or (ready and not count and detection)
+        self.next_button._disabled_reason = '正在导出' if busy else '检测任务进行中，请等待结果' if next_disabled else ''
+        self.next_button.configure(text=action, state='disabled' if next_disabled else 'normal')
+        reason = '正在导出' if busy else '请先选择素材并扫描' if not ready else '请先检测或画出流星蒙版' if not count else ''
         app.load_project_button.configure(state='disabled' if busy else 'normal')
         app.load_project_button._disabled_reason = '导出完成后再载入其他项目' if busy else ''
         app.recent_projects_button.configure(state='disabled' if busy else 'normal')
+        app.recent_projects_button._disabled_reason = '导出完成后再切换项目' if busy else ''
         app.export_button._disabled_reason = reason
         app.export_button.configure(state='disabled' if reason else 'normal')
         app.open_output_button.configure(state='normal' if app.last_export_path else 'disabled')

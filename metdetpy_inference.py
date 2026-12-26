@@ -75,7 +75,7 @@ SUPPORTED_INPUT_COLOR_ORDERS = {"rgb", "bgr"}
 
 DEVICE_MAPPING: dict[str, list[str]] = {
     "cpu": ["CPUExecutionProvider"],
-    "dml": ["DmlExecutionProvider"],
+    "dml": ["DmlExecutionProvider", "CPUExecutionProvider"],
     "cuda": ["CUDAExecutionProvider"],
     DEFAULT_STR: ort.get_available_providers(),
     "coreml": ["CoreMLExecutionProvider"]
@@ -204,6 +204,12 @@ class ONNXBackend(Backend):
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
         options.log_severity_level = 3
+        if providers_key == "dml":
+            # DirectML requires sequential execution without ORT's memory
+            # pattern allocator. Configure it here so a native DML model can
+            # be constructed and warmed without first building a CPU model.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.model_session = ort.InferenceSession(self.weight_path, sess_options=options,
                                                   providers=providers)
         self.shapes: list[list[int]] = [

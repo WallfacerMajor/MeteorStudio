@@ -78,9 +78,11 @@ def read_raster(path):
         if im.getexif().get(274, 1) != 1:
             raise ValueError(f'{path.name}: EXIF 旋转方向不是 1，暂不支持，避免控制点坐标错位')
         if path.suffix.lower() not in {'.tif', '.tiff'}:
-            rgb = np.asarray(im.convert('RGB'))
+            from shared_photo_cache import cached_pillow_rgb
+            rgb = cached_pillow_rgb(path)
         else:
-            rgb = tifffile.imread(path)
+            from shared_photo_cache import cached_tiff_array
+            rgb = cached_tiff_array(path)
     return rgb
 
 
@@ -232,7 +234,7 @@ def run(images, project_file, output_root, siril, ptgui=None, mode='adjacent',
     for path in paths:
         if path.suffix.lower() not in SUFFIXES:
             raise ValueError(f'暂支持 ARW/JPG/PNG/TIFF：{path.name}')
-        if root == path.parent or path.parent in root.parents:
+        if root == path.parent:
             raise ValueError('输出目录请放在照片目录之外')
     if not Path(siril).is_file():
         raise ValueError('请选择有效的 Siril CLI 程序')

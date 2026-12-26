@@ -18,12 +18,16 @@ MODES = {
 SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
 
 
-def read_pixels(path):
+def read_pixels(path, *, reuse_decode=False):
     path = Path(path)
     if path.suffix.lower() not in SUFFIXES:
         raise ValueError(f"暂不支持此格式：{path.name}，请先转换为 TIFF / PNG / JPG")
     if path.suffix.lower() in {".tif", ".tiff"}:
-        data = tifffile.imread(path)
+        if reuse_decode:
+            from shared_photo_cache import cached_tiff_array
+            data = cached_tiff_array(path)
+        else:
+            data = tifffile.imread(path)
     elif path.suffix.lower() == ".png":
         data = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if data is None:
@@ -31,8 +35,12 @@ def read_pixels(path):
         if data.ndim == 3 and data.shape[2] == 3:
             data = cv2.cvtColor(data, cv2.COLOR_BGR2RGB)
     else:
-        with Image.open(path) as im:
-            data = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
+        if reuse_decode:
+            from shared_photo_cache import cached_pillow_rgb
+            data = cached_pillow_rgb(path)
+        else:
+            with Image.open(path) as im:
+                data = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
     if data.ndim == 2:
         data = np.repeat(data[..., None], 3, axis=2)
     if data.ndim != 3 or data.shape[2] != 3 or data.dtype not in (np.uint8, np.uint16):
@@ -46,7 +54,14 @@ def quality_metrics(image):
     scale = min(1, 1600 / max(h, w))
     small = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small.astype(np.float32) / 65535, cv2.COLOR_RGB2GRAY)
-    clipped = sum(np.count_nonzero(np.max(image[y:y + 128], axis=2) >= 65500) for y in range(0, h, 128))
+    # Three channel comparisons avoid the costly generic reduction over RGB's
+    # final axis while keeping exactly the same per-pixel clipping predicate.
+    clipped = 0
+    for y in range(0, h, 128):
+        block = image[y:y + 128]
+        clipped += np.count_nonzero((block[:, :, 0] >= 65500) |
+                                    (block[:, :, 1] >= 65500) |
+                                    (block[:, :, 2] >= 65500))
     return dict(width=w, height=h, analysis_scale=scale,
                 sharpness=float(cv2.Laplacian(gray, cv2.CV_32F).var()),
                 background=float(np.median(gray)),
@@ -68,8 +83,8 @@ def run_experiment(paths, destination, mode, token, progress=lambda *_: None):
         if path.suffix.lower() not in SUFFIXES:
             raise ValueError(f"暂不支持此格式：{path.name}")
     destination = Path(destination).expanduser().resolve()
-    if any(destination == p.parent or p.parent in destination.parents for p in paths):
-        raise ValueError("请选择素材文件夹之外的输出目录")
+    if any(destination == p.parent for p in paths):
+        raise ValueError("请选择不同于素材文件夹的输出目录")
     token.raise_if_cancelled()
     destination.mkdir(parents=True, exist_ok=True)
     output = destination / datetime.now().strftime("实验室_%Y%m%d_%H%M%S_%f")

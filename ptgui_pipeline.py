@@ -7,8 +7,11 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from toolbox import SoftwareRegistry
+from software_registry import SoftwareRegistry
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -18,12 +21,28 @@ import numpy as np
 import psutil
 import tifffile
 from PIL import Image, ImageOps
+from meteor_raw_io import RAW_SUFFIXES, image_info, read_exif, read_rgb
 
 
-IMAGE_SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
+IMAGE_SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png"} | RAW_SUFFIXES
 Progress = Callable[[float, str], None]
 CancelCheck = Callable[[], None]
 PANORAMA_PROJECTIONS = {"rectilinear", "mercator", "equirectangular", "stereographic"}
+
+
+def needs_alignment_review(status: str) -> bool:
+    """Keep one status interpretation for CLI and the desktop review list."""
+    return any(word in str(status or "") for word in ("复查", "处理", "原始状态"))
+
+
+def alignment_batch_status(result: "AlignmentResult") -> str:
+    if not result.project_file or any(
+        "处理" in item.status or "原始状态" in item.status or
+        "对齐失败" in item.status or "无法对齐" in item.status
+        for item in result.items
+    ):
+        return "complete_with_errors"
+    return "complete"
 
 
 @dataclass
@@ -40,6 +59,7 @@ class AlignmentItem:
     sky_coverage: float | None = None
     confirmed_tracks: list[dict] = field(default_factory=list)
     aligned_tracks: list[dict] = field(default_factory=list)
+    aligned_review: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +84,7 @@ class AlignmentResult:
     laboratory: bool = False
     projection: str = "rectilinear"
     canvas_scale: float = 1.0
+    screening_handoff: dict | None = None
 
 
 def load_confirmed_meteor_tracks(folder: Path) -> dict[str, list[dict]]:
@@ -77,12 +98,19 @@ def load_confirmed_meteor_tracks(folder: Path) -> dict[str, list[dict]]:
             return {}
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return {}
+    return confirmed_tracks_from_payload(payload)
+
+
+def confirmed_tracks_from_payload(payload: dict) -> dict[str, list[dict]]:
+    """Retain only explicit per-track judgments from a screening handoff."""
+    if payload.get("format") != "meteor-confirmed-tracks-v1":
+        return {}
     result: dict[str, list[dict]] = {}
     for item in payload.get("items", []):
         if not isinstance(item, dict):
             continue
         tracks = [track for track in item.get("tracks", []) if isinstance(track, dict)]
-        for name in (item.get("exported_name"), item.get("source_name")):
+        for name in (item.get("exported_name"), item.get("source_name"), item.get("source_path")):
             if name:
                 key = str(name).casefold()
                 result[key] = tracks
@@ -92,7 +120,7 @@ def load_confirmed_meteor_tracks(folder: Path) -> dict[str, list[dict]]:
 
 def project_confirmed_tracks(
     tracks: list[dict], pairs: list[tuple[np.ndarray, np.ndarray]],
-    width: int, height: int,
+    width: int, height: int, target_width: int | None = None, target_height: int | None = None,
 ) -> list[dict]:
     """Map normalized screening tracks through the accepted star homography."""
     if not tracks or len(pairs) < 4:
@@ -114,16 +142,73 @@ def project_confirmed_tracks(
             continue
         mapped = dict(track)
         mapped["aligned_start_normalized"] = [
-            float(projected[0, 0] / max(1, width - 1)),
-            float(projected[0, 1] / max(1, height - 1)),
+            float(projected[0, 0] / max(1, (target_width or width) - 1)),
+            float(projected[0, 1] / max(1, (target_height or height) - 1)),
         ]
         mapped["aligned_end_normalized"] = [
-            float(projected[1, 0] / max(1, width - 1)),
-            float(projected[1, 1] / max(1, height - 1)),
+            float(projected[1, 0] / max(1, (target_width or width) - 1)),
+            float(projected[1, 1] / max(1, (target_height or height) - 1)),
         ]
         mapped["mapping"] = "star_homography_reference"
         projected_tracks.append(mapped)
     return projected_tracks
+
+
+def project_screening_review(review: dict, pairs: list[tuple[np.ndarray, np.ndarray]],
+                             width: int, height: int,
+                             target_width: int | None = None, target_height: int | None = None) -> dict:
+    """Keep judgments and supply mapped geometry for an aligned output layer."""
+    mapped = dict(review)
+    analysis_width = int(review.get("analysis_width", 0))
+    analysis_height = int(review.get("analysis_height", 0))
+    candidates = []
+    for candidate in review.get("candidates", []):
+        if not isinstance(candidate, dict):
+            continue
+        point = dict(candidate)
+        try:
+            start = point["start"]
+            end = point["end"]
+            if min(analysis_width, analysis_height) < 2:
+                raise ValueError("missing analysis size")
+            track = {"start_normalized": [float(start[0]) / (analysis_width - 1), float(start[1]) / (analysis_height - 1)],
+                     "end_normalized": [float(end[0]) / (analysis_width - 1), float(end[1]) / (analysis_height - 1)]}
+            point.update(track)
+            transformed = project_confirmed_tracks([track], pairs, width, height, target_width, target_height)
+            if transformed:
+                point["aligned_start_normalized"] = transformed[0]["aligned_start_normalized"]
+                point["aligned_end_normalized"] = transformed[0]["aligned_end_normalized"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        candidates.append(point)
+    mapped["candidates"] = candidates
+    return mapped
+
+
+def _retain_verified_points(project: dict, verified: list[dict],
+                            sky_masks: tuple[np.ndarray, np.ndarray] | None = None,
+                            scale: float = 0.25) -> int:
+    """Reject changed points and remove PTGui's additional automatic points."""
+    points = project.get("controlpoints", [])
+    key = lambda point: json.dumps(point, sort_keys=True, separators=(",", ":"))
+    available = Counter(map(key, points))
+    required = Counter(map(key, verified))
+    if any(available[point] < count for point, count in required.items()):
+        raise RuntimeError("PTGui批处理改变了已验证控制点；请检查本张独立工程后手动优化")
+    if sky_masks is not None:
+        remaining = required.copy()
+        for point in points:
+            identity = key(point)
+            if remaining[identity]:
+                remaining[identity] -= 1
+                continue
+            for image_index, mask in enumerate(sky_masks):
+                x, y = point[str(image_index)][2:4]
+                px, py = round(float(x) * scale), round(float(y) * scale)
+                if px < 0 or py < 0 or py >= mask.shape[0] or px >= mask.shape[1] or mask[py, px] == 0:
+                    raise RuntimeError("PTGui自动增点落在星区外；保留原始素材供手动优化")
+    project["controlpoints"] = verified
+    return len(points) - len(verified)
 
 
 def default_ptgui_path() -> Path | None:
@@ -142,9 +227,12 @@ def list_images(folder: Path) -> list[Path]:
 
 
 def _read_rgb8(path: Path) -> np.ndarray:
+    if path.suffix.lower() in RAW_SUFFIXES:
+        return read_rgb(path, output_bps=8)
     if path.suffix.lower() in {".tif", ".tiff"}:
         try:
-            data = tifffile.imread(path)
+            from shared_photo_cache import cached_tiff_array
+            data = cached_tiff_array(path)
         except (ValueError, RuntimeError):
             with Image.open(path) as image:
                 return np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
@@ -161,8 +249,32 @@ def _read_rgb8(path: Path) -> np.ndarray:
         high = float(np.percentile(finite, 99.9)) if finite.size else 1.0
         scale = 255.0 / max(high, 1e-6)
         return np.nan_to_num(data * scale).clip(0, 255).astype(np.uint8)
-    with Image.open(path) as image:
-        return np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
+    from shared_photo_cache import cached_pillow_rgb
+    return cached_pillow_rgb(path)
+
+
+def _ptgui_input(path: Path, cache_dir: Path) -> Path:
+    """Materialize only a requested RAW as an oriented 16-bit TIFF in output."""
+    if path.suffix.lower() not in RAW_SUFFIXES:
+        return path
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / f"{path.stem}_raw16.tif"
+    if target.is_file():
+        return target
+    # A single uncompressed RGB TIFF needs roughly 6 bytes per pixel. Read
+    # dimensions from LibRaw metadata without decoding or touching the source.
+    width, height, _dtype, _channels = image_info(path)
+    needed = width * height * 6 + 512 * 1024 * 1024
+    available = shutil.disk_usage(cache_dir).free
+    if available < needed:
+        raise OSError(f"输出盘空间不足，{path.name} 的16位TIFF约需 {needed / 2**30:.1f} GiB，当前可用 {available / 2**30:.1f} GiB")
+    rgb = read_rgb(path, output_bps=16)
+    try:
+        tifffile.imwrite(target, rgb, photometric="rgb", compression="zlib")
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _exif_number(value) -> float | None:
@@ -201,13 +313,11 @@ def read_lens_info(
     # Lightroom/Photoshop TIFFs commonly retain camera EXIF in tag 34665 while
     # exposing only IFD0 through Pillow. tifffile resolves that child IFD into
     # a dictionary, so read it before declaring the metadata missing.
-    if path.suffix.lower() in {".tif", ".tiff"} and (focal is None or equivalent is None):
+    if path.suffix.lower() in {".tif", ".tiff"} | RAW_SUFFIXES and (focal is None or equivalent is None):
         try:
-            with tifffile.TiffFile(path) as tif:
-                tag = tif.pages[0].tags.get("ExifTag")
-                nested = tag.value if tag is not None and isinstance(tag.value, dict) else {}
-                focal = focal or _exif_number(nested.get("FocalLength"))
-                equivalent = equivalent or _exif_number(nested.get("FocalLengthIn35mmFilm"))
+            nested = read_exif(path)
+            focal = focal or _exif_number(nested.get("FocalLength"))
+            equivalent = equivalent or _exif_number(nested.get("FocalLengthIn35mmFilm"))
         except (OSError, ValueError, TypeError, KeyError, tifffile.TiffFileError):
             pass
     sensor = float(fallback_sensor_diagonal)
@@ -228,8 +338,10 @@ def make_sky_proxy(
     destination: Path,
     scale: float = 0.25,
     sky_fraction: float | None = None,
+    rgb: np.ndarray | None = None,
 ) -> tuple[int, int]:
-    rgb = _read_rgb8(source)
+    if rgb is None:
+        rgb = _read_rgb8(source)
     height, width = rgb.shape[:2]
     proxy = cv2.resize(rgb, (max(32, round(width * scale)), max(32, round(height * scale))), interpolation=cv2.INTER_AREA)
     # ``sky_fraction`` is retained only as a legacy/fallback safety cap. The
@@ -303,18 +415,25 @@ def make_ptgui_sky_proxy(
     source: Path,
     destination: Path,
     proxy_mask: np.ndarray,
+    rgb: np.ndarray | None = None,
 ) -> None:
-    rgb = _read_rgb8(source)
+    if rgb is None:
+        rgb = _read_rgb8(source)
     mask = cv2.resize(proxy_mask, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
-    feather = cv2.GaussianBlur(mask, (0, 0), max(2.0, min(rgb.shape[:2]) / 900.0)).astype(np.float32) / 255.0
-    rgb = np.clip(rgb.astype(np.float32) * feather[:, :, None], 0, 255).astype(np.uint8)
+    feather = cv2.GaussianBlur(mask, (0, 0), max(2.0, min(rgb.shape[:2]) / 900.0))
+    del mask
+    output = np.empty_like(rgb)
+    for top in range(0, rgb.shape[0], 512):
+        bottom = min(rgb.shape[0], top + 512)
+        weights = feather[top:bottom].astype(np.float32) / 255.0
+        output[top:bottom] = (rgb[top:bottom].astype(np.float32) * weights[:, :, None]).astype(np.uint8)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # These are temporary star-matching pixels, not source photographs. The
     # pipeline reads each original's EXIF before this call and explicitly sets
     # both lenses in the sky and final PTGui projects. Copying an entire TIFF
     # EXIF IFD can exceed JPEG's APP1 limit; copied Orientation would also
     # rotate JPEG pixels already normalized by _read_rgb8.
-    Image.fromarray(rgb, "RGB").save(destination, quality=90, subsampling=0)
+    Image.fromarray(output, "RGB").save(destination, quality=90, subsampling=0)
 
 
 def _script_path_text(path: Path) -> str:
@@ -502,8 +621,28 @@ def match_star_pairs(
     # SIFT emits several orientations for the same point. These are one
     # correspondence, not independent evidence for a reliable homography.
     source, target = _unique_star_pairs(source, target)
-    projected = cv2.perspectiveTransform(source[:, None, :], transform)[:, 0, :]
+    if len(source) < 6:
+        raise RuntimeError(f"去重后仅剩{len(source)}组独立星点")
+    # A homography can fit a small, repeated pattern while bending the rest of
+    # a wide-field frame.  The actual camera motion in this workflow is a
+    # small rigid/affine displacement.  Verify the independent MAGSAC result
+    # with that simpler model *after* SIFT orientation duplicates are removed.
+    # This is deliberately a separate RANSAC pass: it caught DSC04950's
+    # hundreds-of-pixels false points which the first homography kept.
+    affine, affine_inliers = cv2.estimateAffinePartial2D(
+        source, target, method=cv2.RANSAC, ransacReprojThreshold=2.5,
+        maxIters=150000, confidence=0.999, refineIters=20,
+    )
+    if affine is None or affine_inliers is None:
+        raise RuntimeError("独立仿射星点复核失败")
+    projected = cv2.transform(source[:, None, :], affine)[:, 0, :]
     errors = np.linalg.norm(projected - target, axis=1)
+    # RANSAC's mask can include a boundary point after its least-squares
+    # refinement.  Keep the documented proxy-pixel threshold exact.
+    keep = affine_inliers.ravel().astype(bool) & (errors <= 2.5)
+    source, target, errors = source[keep], target[keep], errors[keep]
+    if len(source) < 6:
+        raise RuntimeError(f"仿射重投影复核后仅剩{len(source)}组星点")
     median_error = float(np.median(errors) / full_scale)
     distributed = _distributed_pairs(source, target, base.shape[1], base.shape[0])
     return [(src / full_scale, dst / full_scale) for src, dst in distributed], median_error
@@ -550,6 +689,16 @@ def ptgui_solution_sanity(project: dict) -> tuple[bool, str]:
     if len(groups) != 2:
         return False, "PTGui单张工程结构异常"
 
+    # Every independent two-image project has one fixed local coordinate
+    # system.  A common absolute offset is meaningless here and was the
+    # mechanism behind DSC04950 being exported with both images tilted by
+    # seven degrees.  It also makes a later project look healthy when only
+    # the relative difference is inspected.
+    for key in ("yaw", "pitch", "roll"):
+        reference_value = float(groups[0]["position"]["params"].get(key, 0.0))
+        if abs(reference_value) > 0.05:
+            return False, f"PTGui参考图姿态未归零：{key} {reference_value:.2f}°"
+
     def delta(key: str) -> float:
         base = float(groups[0]["position"]["params"].get(key, 0.0))
         source = float(groups[1]["position"]["params"].get(key, 0.0))
@@ -563,11 +712,45 @@ def ptgui_solution_sanity(project: dict) -> tuple[bool, str]:
         return False, f"PTGui姿态异常：相对旋转 {roll:.1f}°"
     if abs(yaw) > hfov * 0.8 + 5.0 or abs(pitch) > vfov * 0.8 + 5.0:
         return False, f"PTGui姿态超出公共画布：yaw {yaw:.1f}° / pitch {pitch:.1f}°"
+    sane_points, point_message = _control_point_distribution_sanity(project.get("controlpoints", []))
+    if not sane_points:
+        return False, point_message
     for lens in project.get("globallenses", []):
         params = lens.get("lens", {}).get("params", {})
         distortion = max(abs(float(params.get(key, 0.0))) for key in ("a", "b", "c"))
         if distortion > 0.25:
             return False, f"PTGui镜头畸变参数失控：{distortion:.3f}"
+    return True, ""
+
+
+def _control_point_distribution_sanity(control_points: list[dict]) -> tuple[bool, str]:
+    """Reject a CP set with a small core plus large accidental outliers.
+
+    Coordinates in a two-image PTGui project are not residuals, so a broad
+    but consistent camera move is valid.  What is unsafe is a long tail many
+    times larger than its median displacement, as present in the bad 04950
+    project (median 19 px, p95 330 px).
+    """
+    deltas = []
+    for point in control_points:
+        try:
+            reference, source = point["0"], point["1"]
+            if int(reference[0]) != 0 or int(source[0]) != 1:
+                continue
+            dx = float(source[2]) - float(reference[2])
+            dy = float(source[3]) - float(reference[3])
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(dx) and math.isfinite(dy):
+            deltas.append(math.hypot(dx, dy))
+    if len(deltas) < 6:
+        return False, f"PTGui有效控制点不足：{len(deltas)}组"
+    distances = np.asarray(deltas, np.float64)
+    median = float(np.median(distances))
+    p95 = float(np.percentile(distances, 95))
+    permitted = max(32.0, median * 4.0 + 10.0)
+    if p95 > permitted:
+        return False, f"PTGui控制点分布异常：中位位移 {median:.1f}px，P95 {p95:.1f}px"
     return True, ""
 
 
@@ -800,10 +983,10 @@ def configure_single_star_project(
     ]
     project["projectsettings"]["alignsettings"].update(
         {
-            # PTGui's single-project batch "align" gate must remain enabled
-            # even with explicit control points. ``autocpdone`` below prevents
-            # a new CP search; this flag lets -stitchnogui run the optimizer.
-            "generatecp": True,
+            # Manual/fallback projects carry only our verified points. The
+            # batch-only override below enables PTGui's alignment command;
+            # its output is rejected if it changes the control-point count.
+            "generatecp": False,
             "optimize": True,
             "roughlyalign": initial_position is None,
             "straighten": False,
@@ -825,6 +1008,37 @@ def configure_single_star_project(
     project_file.write_text(json.dumps(data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
 
 
+def _relative_pose(reference: dict, source: dict) -> dict[str, float]:
+    """Return PTGui angles as an increment in the reference image's frame."""
+    return {
+        key: (float(source.get(key, 0.0)) - float(reference.get(key, 0.0)) + 180.0) % 360.0 - 180.0
+        for key in ("yaw", "pitch", "roll")
+    }
+
+
+def normalize_single_solution_pose(project_file: Path) -> None:
+    """Anchor a solved two-image PTS without changing its relative result.
+
+    PTGui occasionally writes a common non-zero pose to both groups despite an
+    anchored optimizer setting.  That shared offset is arbitrary for an
+    independent project and changes the output canvas, so normalize it before
+    sanity checking and before transferring to the original-resolution PTS.
+    """
+    data = json.loads(project_file.read_text(encoding="utf-8"))
+    project = data["project"]
+    groups = project.get("imagegroups", [])
+    if len(groups) != 2:
+        raise RuntimeError("单张PTGui工程结构不一致")
+    relative = _relative_pose(
+        groups[0]["position"]["params"], groups[1]["position"]["params"],
+    )
+    for index, group in enumerate(groups):
+        solved = {key: 0.0 for key in ("yaw", "pitch", "roll")} if index == 0 else relative
+        for target in (group["position"]["params"], group["linkable"]["position"]["params"]):
+            target.update(solved)
+    project_file.write_text(json.dumps(data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+
+
 def transfer_single_solution(full_project_file: Path, proxy_project_file: Path) -> None:
     full_data = json.loads(full_project_file.read_text(encoding="utf-8"))
     proxy = json.loads(proxy_project_file.read_text(encoding="utf-8"))["project"]
@@ -832,11 +1046,15 @@ def transfer_single_solution(full_project_file: Path, proxy_project_file: Path) 
     if len(full["imagegroups"]) != 2 or len(proxy["imagegroups"]) != 2:
         raise RuntimeError("单张代理工程与原图工程结构不一致")
     full["globallenses"] = json.loads(json.dumps(proxy["globallenses"]))
+    relative = _relative_pose(
+        proxy["imagegroups"][0]["position"]["params"], proxy["imagegroups"][1]["position"]["params"],
+    )
+
     for index, group in enumerate(full["imagegroups"]):
         group["globallens"] = int(proxy["imagegroups"][index].get("globallens", index))
-        solved = proxy["imagegroups"][index]["position"]["params"]
+        solved = {key: 0.0 for key in ("yaw", "pitch", "roll")} if index == 0 else relative
         for target in (group["position"]["params"], group["linkable"]["position"]["params"]):
-            target.update({key: solved[key] for key in ("yaw", "pitch", "roll")})
+            target.update(solved)
         group["position"]["optimizerflags"].update({"yaw": False, "pitch": False, "roll": False})
         group["linkable"]["position"]["optimizerflags"].update({"yaw": False, "pitch": False, "roll": False})
     full["controlpoints"] = json.loads(json.dumps(proxy["controlpoints"]))
@@ -845,6 +1063,68 @@ def transfer_single_solution(full_project_file: Path, proxy_project_file: Path) 
     full["projectsettings"]["alignsettings"].update({"generatecp": False, "optimize": False, "optimizeexposure": False})
     full["projectsettings"]["batchstitchersettings"].update({"align": False, "stitch": False})
     full_project_file.write_text(json.dumps(full_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+
+
+def validate_exported_alignment(base: Path, aligned: Path, *, strict_star_residual: bool = False) -> tuple[bool, str]:
+    """Check that an exported layer still occupies the reference canvas.
+
+    This intentionally uses a fresh, low-resolution star-feature solve rather
+    than PTGui's optimizer state.  A corrupt projection can have a small CP
+    residual yet move a corner by a thousand pixels; the compositing workspace
+    must then receive the original source and a clear review status.
+    """
+    try:
+        base_rgb, aligned_rgb = _read_rgb8(base), _read_rgb8(aligned)
+    except (OSError, ValueError, RuntimeError, tifffile.TiffFileError) as exc:
+        return False, f"导出对齐复核无法读取图像：{exc}"
+    height, width = base_rgb.shape[:2]
+    if aligned_rgb.shape[:2] != (height, width):
+        return False, f"导出图层尺寸异常：{aligned_rgb.shape[1]}×{aligned_rgb.shape[0]}，应为{width}×{height}"
+    max_side = 1600
+    scale = min(1.0, max_side / max(width, height))
+    preview_size = (max(64, round(width * scale)), max(64, round(height * scale)))
+    def features(rgb: np.ndarray) -> np.ndarray:
+        gray = cv2.cvtColor(cv2.resize(rgb, preview_size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+        return cv2.normalize(cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 10)), None, 0, 255, cv2.NORM_MINMAX)
+    try:
+        base_keypoints, base_descriptors = cv2.SIFT_create(
+            nfeatures=12000, contrastThreshold=0.006, edgeThreshold=15, sigma=1.2,
+        ).detectAndCompute(features(base_rgb), None)
+        aligned_keypoints, aligned_descriptors = cv2.SIFT_create(
+            nfeatures=12000, contrastThreshold=0.006, edgeThreshold=15, sigma=1.2,
+        ).detectAndCompute(features(aligned_rgb), None)
+        if base_descriptors is None or aligned_descriptors is None:
+            return False, "导出对齐复核未找到足够星点"
+        candidates = cv2.BFMatcher(cv2.NORM_L2).knnMatch(aligned_descriptors, base_descriptors, k=2)
+        good = [pair[0] for pair in candidates if len(pair) == 2 and pair[0].distance < 0.72 * pair[1].distance]
+        if len(good) < 8:
+            return False, f"导出对齐复核匹配不足：{len(good)}组"
+        source = np.float32([aligned_keypoints[item.queryIdx].pt for item in good])
+        target = np.float32([base_keypoints[item.trainIdx].pt for item in good])
+        direct_errors = np.linalg.norm(source - target, axis=1) / scale
+        median_star_error = float(np.median(direct_errors))
+        p90_star_error = float(np.percentile(direct_errors, 90))
+        affine, inliers = cv2.estimateAffinePartial2D(
+            source, target, method=cv2.RANSAC, ransacReprojThreshold=2.5,
+            maxIters=150000, confidence=0.999, refineIters=20,
+        )
+    except cv2.error as exc:
+        return False, f"导出对齐复核失败：{exc}"
+    if affine is None or inliers is None or int(inliers.sum()) < 8:
+        return False, "导出对齐复核没有足够一致星点"
+    corners = np.float32([
+        [0, 0], [preview_size[0] - 1, 0],
+        [preview_size[0] - 1, preview_size[1] - 1], [0, preview_size[1] - 1],
+    ])
+    projected = cv2.transform(corners[:, None, :], affine)[:, 0, :]
+    displacement = float(np.linalg.norm(projected - corners, axis=1).max() / scale)
+    rotation = abs(math.degrees(math.atan2(float(affine[1, 0]), float(affine[0, 0]))))
+    if displacement > 50.0 or rotation > 1.0:
+        return False, f"导出对齐异常：角点位移 {displacement:.1f}px，旋转 {rotation:.2f}°"
+    if strict_star_residual and (median_star_error > 5.0 or p90_star_error > 10.0):
+        return False, f"导出星点残差过大：中位 {median_star_error:.1f}px，90分位 {p90_star_error:.1f}px"
+    return True, (f"导出对齐复核通过：角点位移 {displacement:.1f}px，旋转 {rotation:.2f}°；"
+                  f"独立星点残差中位 {median_star_error:.1f}px，90分位 {p90_star_error:.1f}px")
 
 
 def configure_layer_export(
@@ -985,6 +1265,8 @@ def run_alignment_pipeline(
     cancel_check: CancelCheck | None = None,
     confirmed_tracks_by_file: dict[str, list[dict]] | None = None,
     reference_focal_length: float | None = None,
+    item_progress: Callable[[int, AlignmentItem], None] | None = None,
+    screening_handoff: dict | None = None,
 ) -> AlignmentResult:
     if not base.is_file() or not meteor_files:
         raise ValueError("请选择对齐参考图和至少一张流星原图")
@@ -995,6 +1277,10 @@ def run_alignment_pipeline(
         names.add(source.stem.casefold())
         if not source.is_file():
             raise FileNotFoundError(source)
+        if output_root.resolve() == source.parent.resolve():
+            raise ValueError("输出目录必须与流星原片目录分开")
+    if output_root.resolve() == base.parent.resolve():
+        raise ValueError("输出目录必须与参考原片目录分开")
     for executable, label in ((ptgui, "PTGui"), (siril, "Siril")):
         if not executable.is_file():
             raise FileNotFoundError(f"找不到{label}：{executable}")
@@ -1015,11 +1301,12 @@ def run_alignment_pipeline(
     proxy_dir = task_dir / "cache" / "sky_proxies"
     mask_dir = task_dir / "cache" / "sky_masks"
     ptgui_proxy_dir = task_dir / "cache" / "ptgui_full_proxies"
+    raw_input_dir = task_dir / "cache" / "raw16_inputs"
     siril_dir = task_dir / "cache" / "siril_stars"
     layer_dir = task_dir / "aligned_layers"
     reference_dir = task_dir / "aligned_reference"
     project_dir = task_dir / "ptgui_project"
-    for folder in (proxy_dir, mask_dir, ptgui_proxy_dir, siril_dir, layer_dir, reference_dir, project_dir):
+    for folder in (proxy_dir, mask_dir, ptgui_proxy_dir, raw_input_dir, siril_dir, layer_dir, reference_dir, project_dir):
         folder.mkdir(parents=True, exist_ok=True)
     log_file = task_dir / "pipeline.log"
     manifest_file = task_dir / "alignment_manifest.json"
@@ -1064,7 +1351,11 @@ def run_alignment_pipeline(
     accepted: list[Path] = []
     accepted_proxies: list[Path] = []
     accepted_lenses: list[ImageLensInfo] = []
-    for sequence, source in enumerate(meteor_files, start=1):
+    # Keep only one full-resolution decode/model pass resident at a time. Siril
+    # and the proxy-sized matching work can overlap across two photographs.
+    decode_lock = threading.Lock()
+
+    def prepare_one(sequence: int, source: Path):
         track_lookup = confirmed_tracks_by_file or {}
         source_tracks = list(
             track_lookup.get(source.name.casefold())
@@ -1072,20 +1363,23 @@ def run_alignment_pipeline(
             or []
         )
         item = AlignmentItem(str(source), confirmed_tracks=source_tracks)
+        reviews = screening_handoff.get("reviews", {}) if screening_handoff else {}
+        source_review = reviews.get(str(source.resolve())) or reviews.get(str(source))
+        if isinstance(source_review, dict):
+            item.aligned_review = project_screening_review(source_review, [], 1, 1)
         try:
             lens_info = read_lens_info(source, focal_length, sensor_diagonal)
             item.focal_length = lens_info.focal_length
             item.focal_source = lens_info.source
-            notify(
-                4 + sequence / len(meteor_files) * 45,
-                f"Siril寻找星点 {sequence}/{len(meteor_files)}：{source.name}（{lens_info.focal_length:.1f}mm）",
-            )
             proxy = proxy_dir / f"{source.stem}_sky.png"
-            width, height = make_sky_proxy(source, proxy, scale, sky_fraction)
+            with decode_lock:
+                if cancel_check is not None:
+                    cancel_check()
+                rgb = _read_rgb8(source)
+                width, height = make_sky_proxy(source, proxy, scale, sky_fraction, rgb=rgb)
             stars, star_log = siril_find_stars(
-                siril, proxy, siril_dir, source.stem, cancel_check=cancel_check
+                siril, proxy, siril_dir / source.stem, source.stem, cancel_check=cancel_check
             )
-            siril_log += "\n" + star_log
             proxy_image = cv2.imdecode(np.fromfile(proxy, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
             if proxy_image is None:
                 raise RuntimeError("无法读取当前星点代理")
@@ -1102,8 +1396,10 @@ def run_alignment_pipeline(
             item.control_points = len(pairs)
             item.median_error = median_error
             item.aligned_tracks = project_confirmed_tracks(
-                source_tracks, pairs, width, height,
+                source_tracks, pairs, width, height, base_width, base_height,
             )
+            if isinstance(source_review, dict):
+                item.aligned_review = project_screening_review(source_review, pairs, width, height, base_width, base_height)
             accepted_solution, needs_review, quality_message = alignment_solution_quality(
                 len(pairs), median_error,
             )
@@ -1123,20 +1419,49 @@ def run_alignment_pipeline(
             if source_tracks:
                 track_note = f"已继承筛选确认流星 {len(source_tracks)} 条，并从星点控制区排除"
                 item.message = f"{item.message}；{track_note}"
-            item.layer_index = len(accepted) + 2
-            accepted.append(source)
             ptgui_proxy = ptgui_proxy_dir / f"{source.stem}_sky_full.jpg"
-            make_ptgui_sky_proxy(source, ptgui_proxy, sky_mask)
-            accepted_proxies.append(ptgui_proxy)
-            accepted_lenses.append(lens_info)
-            matched.append((item.layer_index, pairs))
+            with decode_lock:
+                if cancel_check is not None:
+                    cancel_check()
+                make_ptgui_sky_proxy(source, ptgui_proxy, sky_mask, rgb=rgb)
+            return item, ptgui_proxy, lens_info, pairs, star_log
         except Exception as exc:
             if cancel_check is not None:
                 cancel_check()
             item.status = "需处理"
             item.message = str(exc)
+            return item, None, None, None, ""
+
+    prepared = [None] * len(meteor_files)
+    # Tiny batches are faster serially on measured 8K inputs because two
+    # concurrent SIFT jobs contend for memory bandwidth. Larger batches can
+    # overlap Siril I/O with the next photograph's preparation.
+    workers = 1 if len(meteor_files) < 5 else 2
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="alignment-stars") as pool:
+        futures = {pool.submit(prepare_one, index, source): index - 1
+                   for index, source in enumerate(meteor_files, start=1)}
+        for completed, future in enumerate(as_completed(futures), start=1):
+            if cancel_check is not None:
+                cancel_check()
+            index = futures[future]
+            prepared[index] = future.result()
+            item = prepared[index][0]
+            if item_progress is not None:
+                item_progress(index, item)
+            notify(4 + completed / len(meteor_files) * 45,
+                   f"星点分析 {completed}/{len(meteor_files)}：{Path(item.source).name} · {item.status}")
+            manifest_file.write_text(json.dumps({"items": [asdict(row[0]) for row in prepared if row is not None]}, ensure_ascii=False, indent=2), encoding="utf-8")
+    for item, proxy, lens_info, pairs, star_log in prepared:
         items.append(item)
-        manifest_file.write_text(json.dumps({"items": [asdict(x) for x in items]}, ensure_ascii=False, indent=2), encoding="utf-8")
+        siril_log += "\n" + star_log
+        if proxy is None:
+            continue
+        source = Path(item.source)
+        item.layer_index = len(accepted) + 2
+        accepted.append(source)
+        accepted_proxies.append(proxy)
+        accepted_lenses.append(lens_info)
+        matched.append((item.layer_index, pairs))
     if not accepted:
         for item in items:
             if export_layers:
@@ -1147,6 +1472,7 @@ def run_alignment_pipeline(
             str(task_dir), "", str(base), None, items, str(log_file),
             siril_log.splitlines()[1] if len(siril_log.splitlines()) > 1 else "Siril",
             str(ptgui), str(siril), laboratory, panorama_projection, canvas_scale,
+            screening_handoff,
         )
         manifest_file.write_text(json.dumps(asdict(result), ensure_ascii=False, indent=2), encoding="utf-8")
         notify(100, "无可靠对齐；已保留原始状态" if export_layers else "未生成可靠控制点，请查看逐张失败原因")
@@ -1165,7 +1491,7 @@ def run_alignment_pipeline(
         not laboratory and panorama_projection == "rectilinear"
         and abs(canvas_scale - 1.0) < 1e-9
     )
-    base_layer = str(base) if reuse_input_reference else None
+    base_layer = str(base) if reuse_input_reference and base.suffix.lower() not in RAW_SUFFIXES else None
     duplicate_layer = None
     first_ready_project: Path | None = None
     previous_position: dict[str, float] | None = None
@@ -1175,9 +1501,22 @@ def run_alignment_pipeline(
     ):
         item = by_source[str(source)]
         needs_review = item.status == "需复查"
+        ready_project = None
         try:
             item_started = time.perf_counter()
             notify(58 + index / len(accepted) * 34, f"PTGui优化位置 {index}/{len(accepted)}：{source.name}")
+            ptgui_base = _ptgui_input(base, raw_input_dir / "reference")
+            ptgui_source = _ptgui_input(source, raw_input_dir / "sources")
+            # Deliver a real-source, control-point-bearing project even when
+            # PTGui's batch optimizer cannot produce a solved pose.
+            ready_project = ready_projects / f"{source.stem}_READY.pts"
+            _run([str(ptgui), "-createproject", str(ptgui_base), str(ptgui_source), "-output", str(ready_project)], project_dir, log_file, cancel_check)
+            configure_single_star_project(
+                ready_project, pairs, base_lens, source_lens, base_width, base_height,
+                initial_position=previous_position if needs_review else None,
+                panorama_projection=panorama_projection, canvas_scale=canvas_scale,
+            )
+            first_ready_project = first_ready_project or ready_project
             sky_project = sky_projects / f"{source.stem}_sky.pts"
             _run([str(ptgui), "-createproject", str(base_ptgui_proxy), str(proxy), "-output", str(sky_project)], project_dir, log_file, cancel_check)
             configure_single_star_project(
@@ -1185,21 +1524,102 @@ def run_alignment_pipeline(
                 initial_position=previous_position if needs_review else None,
                 panorama_projection=panorama_projection, canvas_scale=canvas_scale,
             )
+            # PTGui's batch align gate requires generatecp=True even when
+            # autocpdone is already set and verified control points exist.
+            # Keep stitch=False: no temporary panorama is needed. Reject any
+            # points PTGui adds before the solved pose reaches the real inputs.
+            sky_data = json.loads(sky_project.read_text(encoding="utf-8"))
+            sky_settings = sky_data["project"]
+            verified_points = json.loads(json.dumps(sky_settings["controlpoints"]))
+            sky_settings["projectsettings"]["alignsettings"]["generatecp"] = True
+            sky_project.write_text(json.dumps(sky_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
             _run([str(ptgui), "-stitchnogui", str(sky_project)], project_dir, log_file, cancel_check)
-            optimized = json.loads(sky_project.read_text(encoding="utf-8"))["project"]
-            if not optimized.get("hasbeenoptimized"):
-                raise RuntimeError("PTGui没有完成单张优化")
+            deadline = time.monotonic() + 20
+            optimized = None
+            while time.monotonic() < deadline:
+                if cancel_check is not None:
+                    cancel_check()
+                try:
+                    candidate = json.loads(sky_project.read_text(encoding="utf-8"))["project"]
+                    if candidate.get("hasbeenoptimized"):
+                        optimized = candidate
+                        break
+                except (OSError, json.JSONDecodeError):
+                    pass  # PTGui may be replacing the project file now.
+                time.sleep(0.1)
+            if optimized is not None:
+                normalize_single_solution_pose(sky_project)
+                optimized = json.loads(sky_project.read_text(encoding="utf-8"))["project"]
+            if optimized is None or not optimized.get("hasbeenoptimized"):
+                raise RuntimeError(
+                    "PTGui批处理已退出，但单张工程没有完成优化；请打开本张星点工程检查PTGui批处理状态并手动优化"
+                )
+            source_sky_mask = cv2.imdecode(np.fromfile(mask_dir / f"{source.stem}_sky_mask.png", dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if source_sky_mask is None:
+                raise RuntimeError("缺少当前素材星区蒙版")
+            added_points = _retain_verified_points(optimized, verified_points,
+                                                   (base_sky_mask, source_sky_mask), scale)
+            if added_points:
+                optimized_data = json.loads(sky_project.read_text(encoding="utf-8"))
+                optimized_data["project"] = optimized
+                sky_project.write_text(json.dumps(optimized_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+                item.message += f"；PTGui另加{added_points}个点已从输出工程清除，保留全部已验证控制点"
             sane, sanity_message = ptgui_solution_sanity(optimized)
             if not sane:
                 raise RuntimeError(sanity_message)
-            solved_position = optimized["imagegroups"][1]["position"]["params"]
+            # A rounded EXIF focal length may leave a consistent 1–5% scale
+            # error even with a good orientation solve. Try one bounded source
+            # FOV refinement; keep the fixed-lens project as the fallback.
+            fixed_project = sky_project
+            fov_project = sky_projects / f"{source.stem}_fov.pts"
+            fov_data = json.loads(fixed_project.read_text(encoding="utf-8"))
+            fov_model = fov_data["project"]
+            fov_model["hasbeenoptimized"] = False
+            fov_model["globallenses"][1]["lens"]["optimizerflags"]["fov"] = True
+            fov_model["projectsettings"]["batchstitchersettings"].update({"align": True, "stitch": False})
+            fov_model["projectsettings"]["alignsettings"].update({"generatecp": True, "optimize": True})
+            fov_project.write_text(json.dumps(fov_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+            try:
+                _run([str(ptgui), "-stitchnogui", str(fov_project)], project_dir, log_file, cancel_check)
+                fov_deadline = time.monotonic() + 12
+                while time.monotonic() < fov_deadline:
+                    if cancel_check is not None:
+                        cancel_check()
+                    try:
+                        refined = json.loads(fov_project.read_text(encoding="utf-8"))["project"]
+                        if refined.get("hasbeenoptimized"):
+                            break
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError("PTGui未完成有界焦距微调")
+                refined_focal = float(refined["globallenses"][1]["lens"]["params"]["focallength"])
+                refined_base = float(refined["globallenses"][0]["lens"]["params"]["focallength"])
+                if not (0.94 <= refined_focal / source_lens.focal_length <= 1.06):
+                    raise RuntimeError("焦距微调超过EXIF起点的6%范围")
+                if abs(refined_base - base_lens.focal_length) > 1e-6:
+                    raise RuntimeError("焦距微调改变了参考镜头或已验证控制点")
+                _retain_verified_points(refined, verified_points,
+                                        (base_sky_mask, source_sky_mask), scale)
+                refined_data = json.loads(fov_project.read_text(encoding="utf-8"))
+                refined_data["project"] = refined
+                fov_project.write_text(json.dumps(refined_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+                for lens in refined["globallenses"]:
+                    if any(abs(float(lens["lens"]["params"][key])) > 1e-9 for key in ("a", "b", "c")):
+                        raise RuntimeError("焦距微调改变了镜头畸变")
+                sane, sanity_message = ptgui_solution_sanity(refined)
+                if not sane:
+                    raise RuntimeError(sanity_message)
+                normalize_single_solution_pose(fov_project)
+                sky_project = fov_project
+                item.message += f"；来源镜头焦距从EXIF {source_lens.focal_length:.2f}mm有界微调至{refined_focal:.2f}mm"
+            except Exception as refine_exc:
+                if cancel_check is not None:
+                    cancel_check()
+                item.message += f"；焦距微调未采用（{refine_exc}），保留固定镜头结果"
+            solved_position = json.loads(sky_project.read_text(encoding="utf-8"))["project"]["imagegroups"][1]["position"]["params"]
             previous_position = {key: float(solved_position[key]) for key in ("yaw", "pitch", "roll")}
-            ready_project = ready_projects / f"{source.stem}_READY.pts"
-            _run([str(ptgui), "-createproject", str(base), str(source), "-output", str(ready_project)], project_dir, log_file, cancel_check)
-            configure_input_lenses(
-                ready_project, [base_lens, source_lens], base_width, base_height,
-                panorama_projection=panorama_projection, canvas_scale=canvas_scale,
-            )
             transfer_single_solution(ready_project, sky_project)
             if not export_layers:
                 item.status = "工程已生成（需复查）" if needs_review else "工程已生成"
@@ -1234,14 +1654,56 @@ def run_alignment_pipeline(
                     generated_meteor = generated[0]
                 target = layer_dir / f"{source.stem}.tif"
                 os.replace(generated_meteor, target)
-                item.output_layer = str(target)
-                item.status = "已导出（需复查）" if needs_review else "已导出"
-                item.message += f"；本张优化与导出 {time.perf_counter() - item_started:.1f}秒"
+                qa_base = Path(base_layer) if base_layer else ptgui_base
+                # PTGui's 100% optimum size can move by a few pixels when a
+                # source FOV is refined. Re-render only that rare mismatch at
+                # the reference canvas size; retain the first 16-bit output.
+                with Image.open(qa_base) as reference_image:
+                    expected_width, expected_height = reference_image.size
+                with tifffile.TiffFile(target) as rendered:
+                    actual_height, actual_width = rendered.pages[0].shape[:2]
+                if ((actual_width, actual_height) != (expected_width, expected_height)
+                        and abs(actual_width - expected_width) <= 8
+                        and abs(actual_height - expected_height) <= 8):
+                    exact_data = json.loads(ready_project.read_text(encoding="utf-8"))
+                    exact_size = exact_data["project"]["outputsize"]
+                    exact_size["fractionofoptimumsize"] *= expected_width / actual_width
+                    ready_project.write_text(json.dumps(exact_data, ensure_ascii=False, indent="\t") + "\n", encoding="utf-8")
+                    corrected_base = layer_dir / f"{source.stem}_corrected_aligned.tif"
+                    configure_layer_export(ready_project, corrected_base, export_reference=False)
+                    _run([str(ptgui), "-stitchnogui", str(ready_project)], project_dir, log_file, cancel_check)
+                    corrected = sorted(layer_dir.glob(f"{source.stem}_corrected_aligned*.tif"))
+                    if len(corrected) == 1:
+                        with tifffile.TiffFile(corrected[0]) as rerendered:
+                            corrected_height, corrected_width = rerendered.pages[0].shape[:2]
+                        if (corrected_width, corrected_height) == (expected_width, expected_height):
+                            os.replace(target, layer_dir / f"{source.stem}_uncorrected.tif")
+                            os.replace(corrected[0], target)
+                            item.message += "；PTGui输出比例已按参考图画幅微调，保留首次未修正16位图层"
+                qa_ok, qa_message = validate_exported_alignment(
+                    qa_base, target,
+                    strict_star_residual=(base.suffix.lower() in RAW_SUFFIXES or source.suffix.lower() in RAW_SUFFIXES),
+                )
+                if qa_ok:
+                    item.output_layer = str(target)
+                    item.status = "已导出（需复查）" if needs_review else "已导出"
+                    item.message += f"；{qa_message}；本张优化与导出 {time.perf_counter() - item_started:.1f}秒"
+                else:
+                    # Retain the independent PTS and rendered TIFF for an
+                    # expert to inspect, but never pass a visibly displaced
+                    # layer into automatic meteor compositing.
+                    item.output_layer = item.source
+                    item.status = "需处理（已输出原始状态）"
+                    item.message += f"；{qa_message}；已自动使用原始素材，工程与对齐输出已保留供复查"
         except Exception as exc:
             if cancel_check is not None:
                 cancel_check()
             item.status = "需处理"
             item.message = str(exc)
+            if ready_project is not None and ready_project.is_file():
+                item.message += f"；已保留真实原图与控制点的独立工程：{ready_project}"
+        if item_progress is not None:
+            item_progress(meteor_files.index(source), item)
     project_file = first_ready_project or project_dir
     # A per-image failure must not remove the photograph from the workflow.
     # Keep the read-only original as the editable fallback; successfully
@@ -1253,11 +1715,14 @@ def run_alignment_pipeline(
             item.output_layer = item.source
             item.message = (previous + "；" if previous else "") + "已保留原始素材，可在MeteorStudio中手动放置"
     if export_layers and base_layer is None:
-        raise RuntimeError("没有任何单张PTGui工程成功导出")
+        # PTGui may fail every selected pair. Keep the chosen reference and all
+        # original sources available for manual placement and later reopening.
+        base_layer = str(_ptgui_input(base, raw_input_dir / "reference"))
     result = AlignmentResult(
         str(task_dir), str(project_file), base_layer, duplicate_layer, items,
         str(log_file), siril_log.splitlines()[1] if len(siril_log.splitlines()) > 1 else "Siril",
         str(ptgui), str(siril), laboratory, panorama_projection, canvas_scale,
+        screening_handoff,
     )
     manifest_file.write_text(json.dumps(asdict(result), ensure_ascii=False, indent=2), encoding="utf-8")
     notify(100, "对齐图层处理完成" if export_layers else "独立控制点工程处理完成")

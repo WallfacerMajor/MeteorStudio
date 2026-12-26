@@ -21,9 +21,10 @@ class CandidateBoundsTests(unittest.TestCase):
 
         with patch('meteor_composer.np.linalg.lstsq', side_effect=separate_channels):
             expected = remove_local_background_cast(source, base, alpha, 70)
-        with patch('meteor_composer.np.linalg.lstsq', wraps=solve) as solver:
+        with patch('meteor_composer.np.linalg.lstsq', wraps=solve) as fallback, \
+             patch('meteor_composer.np.linalg.solve', wraps=np.linalg.solve) as fast_solver:
             actual = remove_local_background_cast(source, base, alpha, 70)
-        self.assertEqual(solver.call_count, 1)
+        self.assertEqual(fast_solver.call_count + fallback.call_count, 1)
         np.testing.assert_allclose(actual, expected, atol=0.0001, rtol=0.00001)
 
     def test_geometry_only_matches_real_crop_without_raster_work(self):

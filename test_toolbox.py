@@ -12,13 +12,13 @@ from ptgui_pipeline import run_alignment_pipeline
 class ToolboxTests(unittest.TestCase):
     def test_all_tools_are_available_without_category_pages(self):
         entries = list(iter_tools(TOOL_MENU))
-        self.assertEqual(len(entries), 11)
-        self.assertEqual(len({spec.key for spec, path in entries}), 11)
+        self.assertEqual(len(entries), 12)
+        self.assertEqual(len({spec.key for spec, path in entries}), 12)
         self.assertIn(('star_reduction', ('laboratory',)), [(spec.key, path) for spec, path in entries])
 
     def test_hierarchy_supports_nested_categories(self):
         nodes, ancestors = menu_level(("meteor",))
-        self.assertEqual({node.key for node in nodes}, {"screening", "alignment", "composite", "video"})
+        self.assertEqual({node.key for node in nodes}, {"screening", "alignment", "composite", "video", "video_intervals"})
         self.assertEqual(ancestors[0].title, "流星工具")
         nested = (ToolGroup("a", "A", "", (ToolGroup("b", "B", "", WORKSPACES),)),)
         self.assertEqual(menu_level(("a", "b"), nested)[0], WORKSPACES)

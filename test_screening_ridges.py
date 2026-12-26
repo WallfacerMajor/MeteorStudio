@@ -14,9 +14,20 @@ from meteor_screening import (
     source_ridge_is_persistent,
 )
 from meteor_detection import candidate_feature_vector, prepare_ml_maps
+from meteor_composer_core import content_distance_map
+from meteor_screening_core import _screening_content_distance_map
 
 
 class ScreeningRidgeTests(unittest.TestCase):
+    def test_grayscale_content_distance_matches_shared_rgb_helper_exactly(self):
+        rng = np.random.default_rng(2709)
+        gray = rng.integers(0, 255, (211, 337), dtype=np.uint8).astype(np.float32)
+        gray[:31] = 0
+        gray[:, :18] = 0
+        gray[80:124, 125:188] = 1
+        expected = content_distance_map(np.repeat(gray[..., None], 3, axis=2))
+        np.testing.assert_array_equal(_screening_content_distance_map(gray), expected)
+
     def test_cloud_width_and_faint_core_are_independent_of_exposure_and_scale(self):
         y, _x = np.mgrid[:360, :560]
         cloud = (35 + 25*np.exp(-.5*((y-190)/6)**2)).astype(np.float32)

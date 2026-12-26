@@ -21,6 +21,115 @@ ML_FEATURE_NAMES = [
 ]
 
 
+def fixed_position_repeat_ids(tracks: list[dict]) -> set[object]:
+    """Return IDs belonging to three-or-more nearby, stationary line tracks.
+
+    ``tracks`` is deliberately a small, UI-free normalized geometry protocol:
+    ``id``, ``sequence``, ``start``, ``end`` and an optional normalized
+    ``width``.  Points are in image fractions, so captures with different
+    proxy sizes can be compared without importing either workspace.  A
+    component must be a chronological chain whose consecutive sequence gaps
+    are no greater than three.  This rules out a coincidental three-frame
+    match assembled from distant captures.
+    """
+    if len(tracks) < 3:
+        return set()
+
+    normalized = []
+    for track in tracks:
+        try:
+            start = np.asarray(track["start"], dtype=np.float64)
+            end = np.asarray(track["end"], dtype=np.float64)
+            vector = end - start
+            length = float(np.linalg.norm(vector))
+            sequence = int(track["sequence"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if length <= 1e-6 or not np.isfinite(length):
+            continue
+        normalized.append({
+            "id": track.get("id"),
+            "sequence": sequence,
+            "start": start,
+            "end": end,
+            "center": (start + end) * 0.5,
+            "direction": vector / length,
+            "length": length,
+            "width": max(0.0, float(track.get("width", 0.0) or 0.0)),
+        })
+    if len(normalized) < 3:
+        return set()
+
+    def matches(first: dict, second: dict) -> bool:
+        gap = abs(second["sequence"] - first["sequence"])
+        if not 0 < gap <= 3:
+            return False
+        # A line has no intrinsic direction: start/end reversal is equivalent.
+        direction = first["direction"]
+        other_direction = second["direction"]
+        if abs(float(direction @ other_direction)) < np.cos(np.deg2rad(8.0)):
+            return False
+        length = first["length"]
+        other_length = second["length"]
+        if not 0.55 <= other_length / max(length, 1e-6) <= 1.82:
+            return False
+        normal = np.asarray((-direction[1], direction[0]))
+        delta = second["center"] - first["center"]
+        width = first["width"] + second["width"]
+        # Registration can move a narrow residual by a few proxy pixels.  The
+        # normalized floors are about 3px on a 700px proxy, while the width and
+        # length terms keep broad or slightly fragmented trails comparable.
+        across_limit = max(0.0045, width * 0.55, min(length, other_length) * 0.08)
+        along_limit = max(0.006, width * 0.75, min(length, other_length) * 0.18)
+        if abs(float(delta @ normal)) > across_limit or abs(float(delta @ direction)) > along_limit:
+            return False
+        # Centre proximity is insufficient for crossing lines.  Require a
+        # substantial common projected interval on the first line.
+        second_projection = (second["start"] - first["center"]) @ direction
+        second_projection_end = (second["end"] - first["center"]) @ direction
+        first_start, first_end = -length * 0.5, length * 0.5
+        overlap = min(first_end, max(second_projection, second_projection_end)) - max(
+            first_start, min(second_projection, second_projection_end)
+        )
+        return overlap >= min(length, other_length) * 0.48
+
+    # Only captures at most three positions apart can match.  Indexing by
+    # sequence avoids comparing every candidate with every capture in a long
+    # screening run, while retaining the existing geometry and clique rules.
+    by_sequence: dict[int, list[int]] = {}
+    for index, track in enumerate(normalized):
+        by_sequence.setdefault(track["sequence"], []).append(index)
+
+    neighbors = [set() for _ in normalized]
+    for index, first in enumerate(normalized):
+        sequence = first["sequence"]
+        for gap in (-3, -2, -1, 1, 2, 3):
+            for other_index in by_sequence.get(sequence + gap, ()):
+                if other_index > index and matches(first, normalized[other_index]):
+                    neighbors[index].add(other_index)
+                    neighbors[other_index].add(index)
+
+    rejected: set[object] = set()
+    # Do not use connected components here. A->B and B->C can each be small
+    # registration offsets while A->C has visibly drifted, which is a moving
+    # track rather than a stationary residual.  Require a strict three-way
+    # clique so every member directly agrees with every other member.
+    for anchor, direct_neighbors in enumerate(neighbors):
+        ordered = sorted(direct_neighbors)
+        for first_offset, first in enumerate(ordered):
+            for second in ordered[first_offset + 1:]:
+                if second not in neighbors[first]:
+                    continue
+                trio = (anchor, first, second)
+                positions = sorted(normalized[index]["sequence"] for index in trio)
+                if len(set(positions)) != 3 or any(
+                    later - earlier > 3 for earlier, later in zip(positions, positions[1:])
+                ):
+                    continue
+                rejected.update(normalized[index]["id"] for index in trio)
+    return rejected
+
+
 def count_true_runs(values: np.ndarray) -> int:
     padded = np.pad(values.astype(np.int8), (1, 1))
     return int(np.count_nonzero(np.diff(padded) == 1))

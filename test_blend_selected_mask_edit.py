@@ -34,10 +34,11 @@ class BlendSelectedMaskEditTests(unittest.TestCase):
                 key = str(source_path)
                 original = Stroke([(40 / 179, 60 / 119), (105 / 179, 60 / 119)], 9, 1,
                                   star_removal=20)
+                other = Stroke([(40 / 179, 92 / 119), (105 / 179, 92 / 119)], 9, 1)
                 app.current_path = source_path
                 app.files = [source_path]
                 app.pairs = {key: base_path}
-                app.strokes[key] = [original]
+                app.strokes[key] = [original, other]
                 app.preview_source = image
                 app.preview_aligned_source = image
                 app.preview_original_source = image
@@ -60,9 +61,19 @@ class BlendSelectedMaskEditTests(unittest.TestCase):
                 y = round(y0 + 60 / 120 * (y1 - y0))
                 app.canvas.event_generate("<ButtonPress-1>", x=x, y=y)
                 app.canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
-                app.control_notebook.select(app.selected_tools_tab)
                 app.update()
                 self.assertEqual(app.selected_object, (key, 0))
+                self.assertEqual(app.control_notebook.select(), str(app.selected_tools_tab))
+                # The normal B/E shortcuts must immediately target the object
+                # selected by the real canvas click.
+                app.canvas.focus_set()
+                app.update_idletasks()
+                app.canvas.event_generate("<KeyPress-e>")
+                app.update()
+                self.assertEqual(app.selected_canvas_tool.get(), "erase")
+                app.canvas.event_generate("<KeyPress-b>")
+                app.update()
+                self.assertEqual(app.selected_canvas_tool.get(), "paint")
                 brightness_scale = app.selected_object_controls[0]
                 self.assertEqual(str(brightness_scale.cget("state")), "normal")
                 with patch("incremental_parameters.schedule", return_value=False), \
@@ -117,6 +128,24 @@ class BlendSelectedMaskEditTests(unittest.TestCase):
                         analyze.assert_called_once()
                     self.assertIsNone(original.brightness_override)
                     self.assertEqual((original.star_removal, original.mask_choke), (20, 18))
+
+                # A completed marquee owns a real right click inside it.  The
+                # region-delete palette must take priority over the object
+                # menu, even when the pointer is over a meteor.
+                app.region_clear_selection = (0.1, 0.1, 0.9, 0.9)
+                app._draw_region_clear_selection()
+                with patch.object(type(app.object_menu), "tk_popup") as popup:
+                    app.canvas.event_generate("<Button-3>", x=x, y=y)
+                    app.update()
+                    popup.assert_not_called()
+                self.assertEqual(app.selected_object, (key, 0))
+                self.assertIn("remove", app.region_clear_menu_items)
+                self.assertEqual(
+                    app.canvas.itemcget(app.region_clear_menu_items["remove"], "text"),
+                    "删除区域内所有流星",
+                )
+                self.assertIsNone(app.canvas.grab_current())
+                app._clear_region_clear_selection()
             finally:
                 app.destroy()
 
@@ -267,6 +296,14 @@ class BlendSelectedMaskEditTests(unittest.TestCase):
                     after_paint = app._clone_strokes(app.strokes[key])
 
                     app._set_edit_mode("erase")
+                    # The same effective-alpha connection rule applies to an
+                    # eraser.  A distant erase dab is ignored and creates no
+                    # history; the next connected eraser below is retained.
+                    erase_history = len(app.edit_history[key])
+                    drag((210, 145), (226, 145))
+                    self.assertEqual(app.strokes[key], after_paint)
+                    self.assertEqual(len(app.edit_history[key]), erase_history)
+                    self.assertIn("须接触", app.status.get())
                     drag(tuple(end - direction * 2), tuple(end + direction * 5))
                     self.assertEqual(len(app.strokes[key]), 4)
                     self.assertTrue(app.strokes[key][-1].erase)
@@ -325,7 +362,10 @@ class BlendSelectedMaskEditTests(unittest.TestCase):
                     )[0]
                     np.testing.assert_allclose(full[cy0:cy1, cx0:cx1], local, atol=2)
 
-                    deadline = time.monotonic() + 1.45
+                    # Cover both delayed preview windows after actual Tk
+                    # pointer paint/erase releases.  Neither may escalate a
+                    # selected-object edit to global or exact recomposition.
+                    deadline = time.monotonic() + 1.75
                     while time.monotonic() < deadline:
                         app.update()
                         time.sleep(0.02)

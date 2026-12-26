@@ -7,6 +7,7 @@ datas += collect_data_files('setuptools._vendor.jaraco.text')
 datas += copy_metadata('numpy')
 datas += copy_metadata('pillow')
 datas += copy_metadata('tifffile')
+datas += copy_metadata('numexpr')
 
 
 a = Analysis(
@@ -14,7 +15,7 @@ a = Analysis(
     pathex=[str(__import__('pathlib').Path(SPECPATH).parents[1])],
     binaries=[],
     datas=datas,
-    hiddenimports=['app', 'pair_smoke'],
+    hiddenimports=['app', 'local_job', 'pair_smoke', 'streaming_smoke'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

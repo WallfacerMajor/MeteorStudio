@@ -138,7 +138,7 @@ def parameter_slider(parent, title, variable, lower, upper, command=None, colors
         def paint(event):
             width = max(2, event.width)
             track.configure(width=width)
-            track.put('#292929', to=(0, 0, width, track_height))
+            track.put('#25272a', to=(0, 0, width, track_height))
             row = []
             for x in range(width):
                 position = x/(width-1)*(len(stops)-1)
@@ -152,7 +152,11 @@ def parameter_slider(parent, title, variable, lower, upper, command=None, colors
 
 
 def stack_controls(frame, width=320):
-    """Reflow existing controls without replacing widgets or their event bindings."""
+    """Reflow one explicitly selected action group without changing child frames.
+
+    A frame may contain a semantic row, a notebook, or a collapsible section;
+    recursively flattening it silently changes both meaning and minimum width.
+    """
     from action_icons import is_icon_action
     children = list(frame.winfo_children())
     for child in children:
@@ -193,8 +197,8 @@ def stack_controls(frame, width=320):
                 index += 1
             enable_slider_editing(slider,child,numeric)
             continue
-        if isinstance(child, (ttk.Frame, ttk.LabelFrame)):
-            stack_controls(child, width-16)
+        if isinstance(child, (ttk.Frame, ttk.LabelFrame)) and getattr(child, '_stack_actions', False):
+            stack_controls(child, max(180, child.winfo_width() if child.winfo_width() > 1 else width-16))
         if isinstance(child, ttk.Scale):
             enable_slider_editing(child)
         if isinstance(child, ttk.Label):
@@ -205,22 +209,40 @@ def stack_controls(frame, width=320):
 
 def scroll_controls(frame, width=340, reflow=True):
     if reflow:
-        stack_controls(frame, width)
+        stack_controls(frame, frame.winfo_width() if frame.winfo_width() > 1 else width)
     children = list(frame.pack_slaves())
     for child in children:
         child.pack_forget()
-    canvas = tk.Canvas(frame, width=width, highlightthickness=0, background='#292929')
+    canvas = tk.Canvas(frame, width=width, highlightthickness=0, background='#25272a')
     bar = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
+    horizontal = ttk.Scrollbar(frame, orient='horizontal', command=canvas.xview)
     bar.pack(side='right', fill='y')
     canvas.pack(fill='both', expand=True)
-    canvas.configure(yscrollcommand=bar.set)
-    content = ttk.Frame(canvas, padding=(4, 4, 8, 8))
+    canvas.configure(yscrollcommand=bar.set, xscrollcommand=horizontal.set)
+    # Horizontal insets count toward reqwidth and created a permanent, empty
+    # 12 px overflow in otherwise well-fitted inspector panels.
+    content = ttk.Frame(canvas, padding=(0, 4, 0, 8))
     item = canvas.create_window(0, 0, window=content, anchor='nw')
-    canvas.bind('<Configure>', lambda e: canvas.itemconfigure(item, width=e.width))
-    content.bind('<Configure>', lambda e: canvas.configure(scrollregion=(0, 0, e.width, max(e.height, canvas.winfo_height()))))
+    def update_extent(_event=None):
+        available = max(1, canvas.winfo_width())
+        needed = max(available, content.winfo_reqwidth())
+        canvas.itemconfigure(item, width=needed)
+        canvas.configure(scrollregion=(0, 0, needed,
+                         max(content.winfo_reqheight(), canvas.winfo_height())))
+        if needed > available + 2:
+            if not horizontal.winfo_manager():
+                horizontal.pack(side='bottom', fill='x', before=canvas)
+        elif horizontal.winfo_manager():
+            horizontal.pack_forget()
+            canvas.xview_moveto(0)
+    canvas.bind('<Configure>', update_extent)
+    content.bind('<Configure>', update_extent)
     frame._inspector_canvas = canvas
+    # Consumers that add an intentional collapsible section after initial
+    # reflow must pack it into this same visual container, not beside it.
+    frame._inspector_content = content
     # Action rows retain their original Tk parent through pack(in_=...).
-    frame._inspector_scrolled_widgets = tuple(child for child in frame.winfo_children() if child not in (canvas, bar))
+    frame._inspector_scrolled_widgets = tuple(child for child in frame.winfo_children() if child not in (canvas, bar, horizontal))
     for child in children:
         child.pack(in_=content, fill='x', pady=3)
         child.lift()
@@ -240,4 +262,5 @@ def scroll_controls(frame, width=340, reflow=True):
         for child in widget.winfo_children():
             bind(child)
     bind(frame)
+    frame.after_idle(update_extent)
     return canvas

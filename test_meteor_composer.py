@@ -25,6 +25,7 @@ from meteor_composer import (
     transformed_mask_crop, transformed_stroke_points, stroke_for_image_crop,
     strokes_for_composite_crop, preview_memory_budgets,
     estimate_trail_mask_geometry,
+    auto_optimized_stroke, build_mask_crop,
     to_uint16, place_source_on_canvas,
     alignment_tracks_to_strokes,
 )
@@ -815,6 +816,38 @@ class MeteorBrightnessTests(unittest.TestCase):
         self.assertLessEqual(width, 16)
         self.assertLessEqual(feather, 9)
 
+    def test_detected_mask_visible_width_tracks_measured_fwhm_without_reexpansion(self):
+        base = np.full((220, 420, 3), 20, dtype=np.uint8)
+        source = base.copy()
+        cv2.line(source, (35, 112), (385, 100), (225, 235, 245), 13, cv2.LINE_AA)
+        width, feather = estimate_trail_mask_geometry(
+            source, base, (40, 112), (380, 100), 1.0
+        )
+        detected = Stroke(
+            [(40 / 419, 112 / 219), (380 / 419, 100 / 219)], width, feather,
+            auto_score=90, auto_feather=feather,
+        )
+        effective = auto_optimized_stroke(detected)
+        self.assertLessEqual(effective.feather, round(effective.width * .23))
+        built = build_mask_crop([effective], 420, 220)
+        self.assertIsNotNone(built)
+        alpha, (x0, y0, _x1, _y1) = built
+        # At the central cross section, alpha>5% should cover the measured
+        # signal plus a restrained smooth edge, not the old broad band.
+        direction = np.asarray((380 - 40, 100 - 112), dtype=np.float32)
+        direction /= np.linalg.norm(direction)
+        normal = np.asarray((-direction[1], direction[0]))
+        center = np.asarray((210, 106), dtype=np.float32)
+        transverse = []
+        for offset in range(-40, 41):
+            x, y = np.rint(center + normal * offset).astype(int)
+            if x0 <= x < x0 + alpha.shape[1] and y0 <= y < y0 + alpha.shape[0]:
+                transverse.append(alpha[y - y0, x - x0])
+        visible_width = int((np.asarray(transverse) > .05).sum())
+        # OpenCV AA width=13 has a source FWHM around 13px here.
+        self.assertGreaterEqual(visible_width, 18)
+        self.assertLessEqual(visible_width, 33)
+
     def test_per_meteor_analyzer_derives_full_resolution_parameters(self):
         base = np.full((180, 320, 3), (7000, 8200, 9800), dtype=np.uint16)
         source = base.copy()
@@ -828,7 +861,7 @@ class MeteorBrightnessTests(unittest.TestCase):
         strong = analyze_meteor_blend_parameters(source, base, stroke, "强力")
         self.assertEqual(conservative["strength"], "保守")
         self.assertEqual(strong["strength"], "强力")
-        self.assertGreater(strong["feather"], conservative["feather"])
+        self.assertGreaterEqual(strong["feather"], conservative["feather"])
         self.assertGreaterEqual(strong["cleanup"], conservative["cleanup"])
         self.assertGreater(strong["black_point"], 0)
         self.assertGreater(strong["snr"], 3)

@@ -146,10 +146,12 @@ class TemporalReferenceTests(unittest.TestCase):
         )
         window = MeteorScreeningWindow.__new__(MeteorScreeningWindow)
         window._selected_result = MagicMock(return_value=result)
+        window.decisions = {}
+        window.decision_sources = {}
         window._candidate_indices_for_action = MagicMock(return_value=[0])
         window._record_screening_diagnostic = MagicMock()
         window._sync_photo_decision_from_candidates = MagicMock()
-        window._refresh_tree = MagicMock()
+        window._refresh_review_row = MagicMock()
         window._rebuild_preview_overlay = MagicMock()
         window._show_selected = MagicMock()
         window._schedule_autosave = MagicMock()
@@ -206,10 +208,10 @@ class TemporalReferenceTests(unittest.TestCase):
                 return image
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", return_value=([], 0)),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", return_value=([], 0)),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     window, source, 1, str(source), CancellationToken("analysis", 1),
@@ -229,6 +231,7 @@ class TemporalReferenceTests(unittest.TestCase):
             scheduler = MagicMock()
             window = SimpleNamespace(
                 analysis_running=False,
+                export_running=False,
                 source_dir=SimpleNamespace(get=lambda: folder),
                 files=[Path("old.jpg")], results=[object()],
                 decisions={"old": "accept"}, decision_sources={"old": "manual"},
@@ -250,9 +253,11 @@ class TemporalReferenceTests(unittest.TestCase):
                 filtered_result_indices=[0],
                 filter_summary=SimpleNamespace(set=MagicMock()),
                 analysis_generation=4, analyze_button=SimpleNamespace(configure=MagicMock()),
+                cancel_button=SimpleNamespace(configure=MagicMock()),
+                _activate_review_archive=MagicMock(),
             )
             with patch(
-                "meteor_screening.capture_sort_key",
+                "meteor_screening_core.capture_sort_key",
                 side_effect=AssertionError("metadata read leaked onto Tk caller"),
             ):
                 MeteorScreeningWindow.analyze(window)
@@ -310,11 +315,11 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_fast_preview", side_effect=fast_preview),
-                patch("meteor_screening.screening_preview", side_effect=precise_preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=detect),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=fast_preview),
+                patch("meteor_screening_core.screening_preview", side_effect=precise_preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=detect),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     window, source, 1, str(source), CancellationToken("analysis", 1),
@@ -351,10 +356,10 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=detect),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=detect),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     window, source, 1, str(source), CancellationToken("analysis", 1),
@@ -387,10 +392,10 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=detect),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=detect),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     window, source, 1, str(source), CancellationToken("analysis", 1),
@@ -426,12 +431,12 @@ class TemporalReferenceTests(unittest.TestCase):
                     first_token.cancel()
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", return_value=([], 0)),
-                patch("meteor_screening.write_screening_checkpoint", side_effect=stop_after_first_batch),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", return_value=([], 0)),
+                patch("meteor_screening_core.write_screening_checkpoint", side_effect=stop_after_first_batch),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     SimpleNamespace(work_queue=first_queue, preview_cache_budget=32 << 20),
@@ -449,11 +454,11 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=resumed_detect),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=resumed_detect),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
@@ -472,11 +477,11 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [], 0
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=invalidated_detect),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=invalidated_detect),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
@@ -534,13 +539,13 @@ class TemporalReferenceTests(unittest.TestCase):
                     first_token.cancel()
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_screening.screening_preview", side_effect=lambda path: preview(path) + 1),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=candidate),
-                patch("meteor_screening.write_screening_checkpoint", side_effect=stop_after_refine_group),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_screening_core.screening_preview", side_effect=lambda path: preview(path) + 1),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=candidate),
+                patch("meteor_screening_core.write_screening_checkpoint", side_effect=stop_after_refine_group),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
@@ -558,12 +563,12 @@ class TemporalReferenceTests(unittest.TestCase):
                 return [((12, 36), (82, 34), 80)], 1
 
             with (
-                patch("meteor_screening.capture_sort_key", side_effect=lambda path: ("", path.name)),
-                patch("meteor_screening.screening_worker_counts", return_value=(4, 1)),
-                patch("meteor_screening.screening_fast_preview", side_effect=preview),
-                patch("meteor_screening.screening_preview", side_effect=lambda path: preview(path) + 1),
-                patch("meteor_composer.load_meteor_ranker", return_value=None),
-                patch("meteor_composer.detect_trails", side_effect=resumed_candidate),
+                patch("meteor_screening_core.capture_sort_key", side_effect=lambda path: ("", path.name)),
+                patch("meteor_screening_core.screening_worker_counts", return_value=(4, 1)),
+                patch("meteor_screening_core.screening_fast_preview", side_effect=preview),
+                patch("meteor_screening_core.screening_preview", side_effect=lambda path: preview(path) + 1),
+                patch("meteor_composer_core.load_meteor_ranker", return_value=None),
+                patch("meteor_composer_core.detect_trails", side_effect=resumed_candidate),
             ):
                 MeteorScreeningWindow._analyze_worker(
                     SimpleNamespace(work_queue=queue.Queue(), preview_cache_budget=32 << 20),
@@ -615,7 +620,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 100, logical_cpus=32, physical_cpus=24,
                 available_memory=32 << 30,
             ),
-            (16, 4),
+            (16, 8),
         )
         self.assertEqual(
             screening_worker_counts(
@@ -980,7 +985,7 @@ class TemporalReferenceTests(unittest.TestCase):
                 click_image(65, 40)
                 click_image(220, 100)
                 self.assertEqual(window.selected_candidates[path], {0, 1})
-                self.assertIn("已选择 2 条", window.candidate_status.get())
+                self.assertIn("选中 2 条", window.candidate_status.get())
                 click_image(220, 100)
                 self.assertEqual(window.selected_candidates[path], {0})
                 window.select_all_candidates_button.invoke()
@@ -1237,7 +1242,7 @@ class TemporalReferenceTests(unittest.TestCase):
             self.assertEqual(abs(call.args[1] - 60), 8)
             self.assertEqual(call.args[1], call.args[3])
             self.assertEqual(call.kwargs["width"], 1.5)
-        self.assertEqual(canvas.create_text.call_args.kwargs["text"], "88%")
+        self.assertEqual(canvas.create_text.call_args.kwargs["text"], "待判断 · 88")
 
     def test_selected_candidate_has_subtle_fixed_screen_guides(self):
         canvas = MagicMock()
@@ -1246,8 +1251,8 @@ class TemporalReferenceTests(unittest.TestCase):
         )
         self.assertEqual(canvas.create_line.call_count, 4)
         for call in canvas.create_line.call_args_list:
-            self.assertEqual(call.kwargs["fill"], "#70cbd9")
-            self.assertLessEqual(call.kwargs["width"], 1.5)
+            self.assertEqual(call.kwargs["fill"], "#b9a16c")
+            self.assertEqual(call.kwargs["width"], 2.2)
             self.assertAlmostEqual(abs(call.args[2] - call.args[0]), 10)
         canvas.create_text.assert_not_called()
 

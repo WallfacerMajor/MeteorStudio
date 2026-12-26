@@ -22,6 +22,7 @@ def run(app):
 
     def click(widget):
         window=widget.winfo_toplevel()
+        window.attributes('-topmost',True)
         window.lift();window.focus_force();pump(.05)
         x,y=widget.winfo_width()//2,widget.winfo_height()//2
         assert widget.winfo_ismapped() and x>0 and y>0
@@ -97,16 +98,16 @@ def run(app):
             pump(.05)
             assert time.monotonic()<deadline,app.status.get()
         app.amount.set(68);app.amount_changed();pump(.15)
-        with patch('app.filedialog.askdirectory',return_value=str(root)):
+        with patch('app.filedialog.asksaveasfilename',return_value=str(root/'双星云.tif')):
             click(app.export_button)
             wait_idle()
-        assert app.export_directory and (app.export_directory/'siril-result.tif').is_file()
+        assert app.export_directory and (app.export_directory/'双星云.tif').is_file()
         assert (app.session/'pair-import.ssf').exists()
         assert not (app.session/'separate.ssf').exists()
-        exported=read_rgb(app.export_directory/'siril-result.tif')[0]
+        exported=read_rgb(app.export_directory/'双星云.tif')[0]
         expected=reduce_siril_preview(original,background,.68)
         np.testing.assert_allclose(exported,expected,atol=4/65535)
-        assert tifffile.imread(app.export_directory/'siril-result.tif').dtype==np.uint16
+        assert tifffile.imread(app.export_directory/'双星云.tif').dtype==np.uint16
         metadata=json.loads((app.session/'input.json').read_text(encoding='utf-8'))
         assert metadata['source_mode']=='siril-star-mask'
         assert metadata['starless_source']==str(starless_path)
@@ -116,10 +117,10 @@ def run(app):
         app.siril.set(str(root/'missing-siril.exe'))
         app.config.set(str(root/'missing-config.ini'))
         with patch.object(Comparison,'run_siril',side_effect=AssertionError('local export launched Siril')):
-            with patch('app.filedialog.askdirectory',return_value=str(root)):
+            with patch('app.filedialog.asksaveasfilename',return_value=str(root/'本地缩星.tif')):
                 click(app.export_button)
                 wait_idle()
-        assert (app.export_directory/'local-result.tif').is_file()
+        assert (app.export_directory/'本地缩星.tif').is_file()
         assert not (app.export_directory/'siril-result.tif').exists()
         session=app.session
         app.load_session(session)

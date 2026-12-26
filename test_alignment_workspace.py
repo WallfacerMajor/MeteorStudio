@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from PIL import Image, TiffImagePlugin
 
-from alignment_workspace import AlignmentWorkspace
+from alignment_workspace import AlignmentWorkspace, needs_alignment_review
 
 
 class FakeVar:
@@ -15,8 +15,34 @@ class FakeVar:
     def get(self):
         return self.value
 
+    def set(self, value):
+        self.value = value
+
+
+class FakeWidget:
+    def configure(self, **_kwargs):
+        pass
+
+    def focus_set(self):
+        pass
+
+    def selection_range(self, *_args):
+        pass
+
+
+class FakeInspector:
+    def select(self, *_args):
+        pass
+
+    _inspector_canvas = SimpleNamespace(yview_moveto=lambda *_args: None)
+
 
 class ReferenceFocalInputTests(unittest.TestCase):
+    def test_original_fallback_requires_alignment_review(self):
+        self.assertTrue(needs_alignment_review("已输出（原始状态）"))
+        self.assertTrue(needs_alignment_review("已导出（需复查）"))
+        self.assertFalse(needs_alignment_review("已导出"))
+
     def test_reference_without_exif_requires_user_value(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "reference.png"
@@ -24,8 +50,13 @@ class ReferenceFocalInputTests(unittest.TestCase):
             fake = SimpleNamespace(
                 sensor_diagonal=FakeVar(43.2666),
                 reference_focal_length=FakeVar(""),
+                reference_focal_input=FakeWidget(),
+                reference_focal_status=FakeVar(""),
+                configuration=FakeInspector(), inputs_tab=FakeInspector(),
+                edit_inspector=FakeInspector(),
             )
-            with self.assertRaisesRegex(ValueError, "参考图没有EXIF"):
+            fake._focus_reference_focal = lambda message: AlignmentWorkspace._focus_reference_focal(fake, message)
+            with self.assertRaisesRegex(ValueError, "请填写参考图焦距"):
                 AlignmentWorkspace._reference_focal(fake, path)
             fake.reference_focal_length.value = "20"
             focal, source = AlignmentWorkspace._reference_focal(fake, path)
