@@ -18,7 +18,7 @@ HIDDEN_IMPORTS = (
     "pretrained_detection", "metdetpy_inference", "screening_inference_backend",
     "screening_skyseg_process", "meteor_cli", "meteor_cli_common", "output_paths", "software_registry",
     "meteor_cli_color", "meteor_cli_photos", "meteor_cli_video", "meteor_cli_star",
-    "meteor_cli_composite", "meteor_cli_alignment", "meteor_cli_screening", "meteor_cli_workflow",
+    "meteor_cli_composite", "meteor_cli_alignment", "meteor_cli_screening", "meteor_cli_workflow", "meteor_cli_cache",
 )
 EXCLUDED_MODULES = (
     "torch", "torchvision", "transformers", "triton", "llvmlite", "numba",

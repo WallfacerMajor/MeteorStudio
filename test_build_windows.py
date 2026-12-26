@@ -1,6 +1,7 @@
 import unittest
 
 from build_windows import HIDDEN_IMPORTS, pyinstaller_arguments
+from meteor_cli import MODULES
 
 
 class WindowsBuildConfigurationTests(unittest.TestCase):
@@ -14,6 +15,9 @@ class WindowsBuildConfigurationTests(unittest.TestCase):
     def test_build_without_ffmpeg_has_no_empty_binary_argument(self):
         arguments = pyinstaller_arguments(None)
         self.assertNotIn("--add-binary", arguments)
+
+    def test_dynamic_cli_modules_are_packaged(self):
+        self.assertTrue(set(MODULES).issubset(HIDDEN_IMPORTS))
 
 
 if __name__ == "__main__":
