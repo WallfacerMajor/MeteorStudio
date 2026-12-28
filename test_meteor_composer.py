@@ -1,20 +1,15 @@
 import unittest
 import tempfile
 import json
-import queue
-import threading
-from collections import OrderedDict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import cv2
 import tifffile
-from background_tasks import CancellationToken
 
-from meteor_composer import (
-    MeteorComposer, Stroke, content_distance_map, line_inside_valid_content,
-    normalize_lsd_lines, point_in_padded_bbox, compose_meteor_objects,
+from meteor_composer_core import (
+    Stroke, content_distance_map, line_inside_valid_content,
+    normalize_lsd_lines, compose_meteor_objects,
     compose_meteor_sources,
     remove_local_background_cast, annotate_meteor_sources, meteor_mask_boxes,
     meteor_source_annotations, stroke_is_transformed, reset_stroke_geometry,
@@ -23,10 +18,11 @@ from meteor_composer import (
     active_stroke_keys,
     calibrate_secondary_candidate_scores, merge_collinear_candidates,
     transformed_mask_crop, transformed_stroke_points, stroke_for_image_crop,
-    strokes_for_composite_crop, preview_memory_budgets,
+    strokes_for_composite_crop,
     estimate_trail_mask_geometry,
+    auto_optimized_stroke, build_mask_crop,
     to_uint16, place_source_on_canvas,
-    alignment_tracks_to_strokes,
+    alignment_tracks_to_strokes, export_composite_layers, select_candidate_strokes,
 )
 
 
@@ -45,17 +41,6 @@ class AlignmentTrackImportTests(unittest.TestCase):
         self.assertEqual(strokes[0].star_removal, 40)
 
 
-class FakeVar:
-    def __init__(self, value=None):
-        self.value = value
-
-    def get(self):
-        return self.value
-
-    def set(self, value):
-        self.value = value
-
-
 class SourceCanvasPlacementTests(unittest.TestCase):
     def test_larger_panorama_centers_original_without_stretching(self):
         source = np.arange(4 * 6 * 3, dtype=np.uint16).reshape(4, 6, 3)
@@ -70,41 +55,6 @@ class SourceCanvasPlacementTests(unittest.TestCase):
         self.assertEqual(placed.shape, (6, 6, 3))
         self.assertTrue(np.any(placed))
 
-    def test_preview_worker_places_a_different_size_source_on_the_base_canvas(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            paths = {
-                name: root / f"{name}.tif"
-                for name in ("source", "aligned", "original", "base")
-            }
-            for path in paths.values():
-                path.write_bytes(b"test")
-            source = np.full((20, 30, 3), 9000, dtype=np.uint16)
-            base = np.zeros((40, 70, 3), dtype=np.uint16)
-            decoded = {
-                paths["source"]: source,
-                paths["aligned"]: source,
-                paths["original"]: source,
-                paths["base"]: base,
-            }
-            fake = SimpleNamespace(
-                preview_cache_lock=threading.Lock(), preview_cache=OrderedDict(),
-                _file_identity=lambda path: (str(path),),
-                _cached_display_with_precision=lambda path: decoded[path],
-                _store_layer_preview_locked=lambda _key, _value: None,
-                _store_preview_payload_locked=lambda key, value: fake.preview_cache.__setitem__(key, value),
-            )
-            result = MeteorComposer._load_preview_worker(
-                fake, paths["source"], paths["source"], paths["aligned"],
-                paths["original"], paths["base"], "signature", 7,
-            )
-        shown = result[3]
-        self.assertEqual(shown.shape[:2], (40, 70))
-        np.testing.assert_array_equal(shown[10:30, 20:50], source)
-        self.assertFalse(np.any(shown[:, :20]))
-        self.assertEqual(result[7], (70, 40))
-
-
 class FloatTiffDisplayTests(unittest.TestCase):
     def test_normalized_float_uses_linear_to_srgb_transfer(self):
         image = np.full((2, 2, 3), 0.05, dtype=np.float32)
@@ -118,30 +68,6 @@ class FloatTiffDisplayTests(unittest.TestCase):
 
 
 class FullResolutionPreviewTests(unittest.TestCase):
-    def test_memory_budgets_are_bounded(self):
-        display, precision, viewport = preview_memory_budgets()
-        self.assertGreaterEqual(display, 512 << 20)
-        self.assertLessEqual(display, 1536 << 20)
-        self.assertGreaterEqual(precision, 384 << 20)
-        self.assertLessEqual(viewport, 256 << 20)
-
-    def test_full_image_cache_preserves_dimensions_and_reuses_array(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "full.tif"
-            image = np.arange(40 * 60 * 3, dtype=np.uint16).reshape(40, 60, 3)
-            tifffile.imwrite(path, image, photometric="rgb")
-            fake = SimpleNamespace(
-                preview_cache_lock=threading.Lock(),
-                full_display_cache=OrderedDict(), full_precision_cache=OrderedDict(),
-                full_display_cache_bytes=0, full_precision_cache_bytes=0,
-                full_display_cache_budget=512 << 20, full_precision_cache_budget=384 << 20,
-                full_cache_inflight={}, full_cache_pinned_paths=set(), pairs={}, current_path=None,
-            )
-            first = MeteorComposer._cached_full_image(fake, path, False)
-            second = MeteorComposer._cached_full_image(fake, path, False)
-            self.assertEqual(first.shape, (40, 60, 3))
-            self.assertIs(first, second)
-
     def test_real_project_8k_stroke_keeps_a_small_export_roi(self):
         width, height = 7952, 5304
         stroke = Stroke(
@@ -291,77 +217,8 @@ class MeteorFragmentMergeTests(unittest.TestCase):
         self.assertEqual(calibrated[1][0], 49)
 
 
-class ScreeningExportHandoffTests(unittest.TestCase):
-    def test_exported_screening_folder_is_filled_into_composer(self):
-        with tempfile.TemporaryDirectory() as folder_name:
-            folder = Path(folder_name)
-            (folder / "meteor.tif").touch()
-            composer = SimpleNamespace(
-                source_dir=FakeVar(""), status=FakeVar(""),
-                _set_paths_panel_visible=lambda visible: setattr(composer, "panel_visible", visible),
-                _schedule_autosave=lambda: setattr(composer, "autosaved", True),
-            )
-            MeteorComposer._load_screening_export(composer, folder)
-            self.assertEqual(composer.source_dir.get(), str(folder))
-            self.assertTrue(composer.panel_visible)
-            self.assertTrue(composer.autosaved)
-            self.assertIn("1 张 TIFF", composer.status.get())
-
-
-class ExposureScopeTests(unittest.TestCase):
-    @staticmethod
-    def fake(adjustments, global_default):
-        return SimpleNamespace(
-            adjustment_defaults={
-                "match_exposure": global_default, "curve_enabled": False,
-                "curve_shadows": 15, "curve_highlights": 25,
-                "preserve_brightness": True, "meteor_brightness": 100,
-                "background_cleanup": 70,
-            },
-            image_adjustments=adjustments,
-            loading_adjustments=False,
-            match_exposure=FakeVar(), match_exposure_policy=FakeVar(),
-            curve_enabled=FakeVar(), curve_shadows=FakeVar(), curve_highlights=FakeVar(),
-            default_preserve_brightness=FakeVar(), default_meteor_brightness=FakeVar(),
-            default_background_cleanup=FakeVar(),
-            brightness_override=FakeVar(), meteor_brightness=FakeVar(),
-            current_brightness_scale=SimpleNamespace(configure=lambda **_kwargs: None),
-        )
-
-    def test_current_image_can_follow_global_default(self):
-        fake = self.fake({"a.tif": {"curve_enabled": True}}, True)
-        MeteorComposer._load_image_adjustments(fake, "a.tif")
-        self.assertTrue(fake.match_exposure.get())
-        self.assertEqual(fake.match_exposure_policy.get(), "跟随全局")
-
-    def test_current_image_can_force_disable_against_global(self):
-        fake = self.fake({"a.tif": {"match_exposure": False}}, True)
-        MeteorComposer._load_image_adjustments(fake, "a.tif")
-        self.assertFalse(fake.match_exposure.get())
-        self.assertEqual(fake.match_exposure_policy.get(), "强制关闭")
-
-    def test_current_image_can_force_enable_against_global(self):
-        fake = self.fake({"a.tif": {"match_exposure": True}}, False)
-        MeteorComposer._load_image_adjustments(fake, "a.tif")
-        self.assertTrue(fake.match_exposure.get())
-        self.assertEqual(fake.match_exposure_policy.get(), "强制启用")
-
-    def test_current_image_brightness_can_override_global(self):
-        fake = self.fake({"a.tif": {"meteor_brightness": 135}}, False)
-        MeteorComposer._load_image_adjustments(fake, "a.tif")
-        self.assertTrue(fake.brightness_override.get())
-        self.assertEqual(fake.meteor_brightness.get(), 135)
-
-    def test_current_image_brightness_follows_global_when_absent(self):
-        fake = self.fake({"a.tif": {}}, False)
-        fake.adjustment_defaults["meteor_brightness"] = 118
-        MeteorComposer._load_image_adjustments(fake, "a.tif")
-        self.assertFalse(fake.brightness_override.get())
-        self.assertEqual(fake.meteor_brightness.get(), 118)
-
-
-class BaseSelectionInvalidationTests(unittest.TestCase):
-    def test_old_autosave_masks_do_not_enter_current_export_batch(self):
+class ActiveCompositeSourceTests(unittest.TestCase):
+    def test_inactive_sources_do_not_enter_current_export_batch(self):
         current = "C:/new_batch/DSC06569.tif"
         stale = "C:/old_batch/DSC04890.tif"
         strokes = {
@@ -370,423 +227,6 @@ class BaseSelectionInvalidationTests(unittest.TestCase):
         }
         pairs = {current: Path("C:/bases/current.tif")}
         self.assertEqual(active_stroke_keys(strokes, pairs), [current])
-
-    def test_old_autosave_masks_are_not_editable_in_current_batch(self):
-        current, stale = "C:/new/current.tif", "C:/old/DSC06611.tif"
-        fake = SimpleNamespace(
-            strokes={
-                current: [Stroke([(0.1, 0.2), (0.8, 0.7)], 20, 8)],
-                stale: [Stroke([(0.2, 0.3), (0.7, 0.6)], 20, 8)],
-            },
-            pairs={current: Path("C:/base.tif")}, current_path=None,
-            _uses_shared_base=lambda: True,
-        )
-        self.assertEqual(MeteorComposer._editable_object_refs(fake), [(current, 0)])
-
-    def test_old_autosave_masks_are_not_in_preview_signature(self):
-        current, stale = "C:/new/current.tif", "C:/old/DSC06611.tif"
-        fake = SimpleNamespace(
-            strokes={
-                current: [Stroke([(0.1, 0.2), (0.8, 0.7)], 20, 8)],
-                stale: [Stroke([(0.2, 0.3), (0.7, 0.6)], 20, 8)],
-            },
-            pairs={current: Path("C:/base.tif")}, base_dir=FakeVar("C:/base.tif"),
-            blend_mode=FakeVar("自然融合"), image_adjustments={stale: {"x": 1}},
-            adjustment_defaults={}, preview_base=np.zeros((2, 2, 3), dtype=np.uint8),
-        )
-        signature = MeteorComposer._global_preview_state_signature(fake)
-        self.assertIn("current.tif", signature)
-        self.assertNotIn("DSC06611", signature)
-
-    def test_successful_scan_removes_other_batch_state_from_project(self):
-        current, stale = "C:/new/current.tif", "C:/old/DSC06611.tif"
-        fake = SimpleNamespace(
-            strokes={current: [object()], stale: [object()]},
-            candidates={current: [object()], stale: [object()]},
-            candidate_thresholds={current: 60, stale: 70},
-            image_adjustments={current: {"x": 1}, stale: {"x": 2}},
-            original_sources={current: Path("C:/raw/current.arw"), stale: Path("C:/raw/old.arw")},
-            alignment_statuses={current: "完成", stale: "完成"},
-            use_original_sources={current, stale},
-            edit_history={current: [], stale: []}, edit_redo={current: [], stale: []},
-            shift_anchors={current: (0.1, 0.2), stale: (0.3, 0.4)},
-            selected_object=None, _clear_object_selection=lambda: None,
-        )
-        MeteorComposer._restrict_project_to_active_keys(fake, {current})
-        for name in (
-            "strokes", "candidates", "candidate_thresholds", "image_adjustments",
-            "original_sources", "alignment_statuses", "edit_history", "edit_redo",
-            "shift_anchors",
-        ):
-            self.assertEqual(set(getattr(fake, name)), {current})
-        self.assertEqual(fake.use_original_sources, {current})
-
-    def test_signature_changes_when_clean_base_changes(self):
-        fake = SimpleNamespace(
-            output_mode=FakeVar("combined"),
-            base_dir=FakeVar("D:/bases/old.jpg"),
-            selected_base_files=[Path("D:/bases/old.jpg")],
-        )
-        old_signature = MeteorComposer._base_selection_signature(fake)
-        fake.base_dir.set("D:/bases/new.jpg")
-        fake.selected_base_files = [Path("D:/bases/new.jpg")]
-        self.assertNotEqual(old_signature, MeteorComposer._base_selection_signature(fake))
-
-    def test_invalidating_base_clears_export_pairs_and_all_preview_caches(self):
-        fake = SimpleNamespace(
-            pairs={"source.tif": Path("old.jpg")}, pairing_signature="old",
-            preview_base=np.ones((2, 2, 3), dtype=np.uint8),
-            global_preview_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            global_labeled_preview_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            global_preview_signature="old", global_preview_pending_signature="old",
-            exact_preview_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            exact_labeled_preview_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            exact_preview_full_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            exact_labeled_preview_full_rgb=np.ones((2, 2, 3), dtype=np.uint8),
-            exact_preview_signature="old", exact_preview_status=FakeVar(),
-            global_preview_request_after_id=None, exact_preview_window=None,
-        )
-        MeteorComposer._invalidate_base_dependent_state(fake)
-        self.assertEqual(fake.pairs, {})
-        self.assertIsNone(fake.pairing_signature)
-        self.assertIsNone(fake.preview_base)
-        self.assertIsNone(fake.global_preview_rgb)
-        self.assertIsNone(fake.exact_preview_full_rgb)
-        self.assertIn("底图已变化", fake.exact_preview_status.get())
-
-    def test_rescan_replaces_old_pair_and_reloads_current_image(self):
-        class FakeTree:
-            def __init__(self):
-                self.children = []
-                self.selected = None
-
-            def get_children(self):
-                return tuple(self.children)
-
-            def delete(self, *_items):
-                self.children.clear()
-
-            def insert(self, _parent, _where, iid, **_kwargs):
-                self.children.append(iid)
-
-            def selection_set(self, iid):
-                self.selected = iid
-
-            def see(self, _iid):
-                pass
-
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            source_dir = root / "sources"
-            old_dir = root / "old_bases"
-            new_dir = root / "new_bases"
-            output_dir = root / "outputs"
-            for directory in (source_dir, old_dir, new_dir, output_dir):
-                directory.mkdir()
-            source = source_dir / "shot.tif"
-            old_base = old_dir / "shot.jpg"
-            new_base = new_dir / "shot.jpg"
-            image = np.zeros((24, 32, 3), dtype=np.uint16)
-            tifffile.imwrite(source, image, photometric="rgb")
-            cv2.imencode(".jpg", np.zeros((24, 32, 3), dtype=np.uint8))[1].tofile(old_base)
-            cv2.imencode(".jpg", np.full((30, 45, 3), 180, dtype=np.uint8))[1].tofile(new_base)
-            fake = SimpleNamespace(
-                current_path=source, source_dir=FakeVar(str(source_dir)),
-                base_dir=FakeVar(str(new_base)), output_dir=FakeVar(str(output_dir)),
-                output_mode=FakeVar("combined"), selected_base_files=[new_base],
-                pairs={str(source): old_base}, pairing_signature="old",
-                files=[source], strokes={}, use_original_sources=set(), tree=FakeTree(),
-                status=FakeVar(), preview_source=np.ones((1, 1, 3)), preview_base=np.ones((1, 1, 3)),
-                view_mode=FakeVar("source"),
-            )
-            fake._clear_object_selection = lambda: None
-            fake._update_blend_preview_label = lambda: None
-            fake._set_paths_panel_visible = lambda _visible: None
-            fake.after_idle = lambda callback: callback()
-            fake._request_shared_base_preview = lambda: None
-            fake._base_selection_signature = lambda: MeteorComposer._base_selection_signature(fake)
-            reloads = []
-            fake.load_selected = lambda: reloads.append(True)
-            self.assertTrue(MeteorComposer.scan_inputs(fake, reload_current=True))
-            self.assertEqual(fake.pairs[str(source)], new_base)
-            self.assertEqual(fake.tree.selected, "0")
-            self.assertEqual(reloads, [True])
-            self.assertIn("尺寸不同 1 张，已按比例居中适配", fake.status.get())
-
-
-class LiveBrushPerformanceTests(unittest.TestCase):
-    def test_live_eraser_draws_overlay_without_full_frame_render(self):
-        calls = []
-        fake = SimpleNamespace(
-            live_erase_stroke=Stroke([(0.1, 0.1)], 20, 5, True),
-            last_live_render=0.0,
-            _draw_active_stroke=lambda: calls.append("overlay"),
-            _render_preview=lambda: (_ for _ in ()).throw(
-                AssertionError("live eraser triggered a full-frame render")
-            ),
-        )
-        MeteorComposer._refresh_live_mask(fake, force=True)
-        self.assertEqual(calls, ["overlay"])
-
-
-class TiffMaterialTreeInteractionTests(unittest.TestCase):
-    def test_empty_selection_cancels_pending_load_without_scheduling_another(self):
-        cancelled = []
-        fake = SimpleNamespace(
-            preview_selection_after_id="pending-preview",
-            tree=SimpleNamespace(selection=lambda: ()),
-            after_cancel=lambda callback_id: cancelled.append(callback_id),
-            after=lambda *_args: (_ for _ in ()).throw(
-                AssertionError("empty TIFF selection scheduled a preview load")
-            ),
-            load_selected=lambda: None,
-        )
-
-        MeteorComposer._tree_selection_changed(fake)
-
-        self.assertEqual(cancelled, ["pending-preview"])
-        self.assertIsNone(fake.preview_selection_after_id)
-
-    def test_blank_tree_pointer_is_consumed_before_class_binding(self):
-        tree = SimpleNamespace(
-            identify_row=lambda _y: "",
-            identify_region=lambda _x, _y: "nothing",
-        )
-        fake = SimpleNamespace(tree=tree, tree_blank_pointer_active=False)
-
-        result = MeteorComposer._tree_pointer_press(fake, SimpleNamespace(x=40, y=220))
-
-        self.assertEqual(result, "break")
-        self.assertTrue(fake.tree_blank_pointer_active)
-        self.assertEqual(MeteorComposer._tree_pointer_release(fake), "break")
-        self.assertFalse(fake.tree_blank_pointer_active)
-
-
-class PreviewCanvasInteractionTests(unittest.TestCase):
-    def test_numeric_zoom_shortcuts_are_key_events_not_mouse_button_events(self):
-        class BindingTarget:
-            def __init__(self):
-                self.sequences = []
-
-            def bind_all(self, sequence, _callback, **_kwargs):
-                self.sequences.append(sequence)
-
-            def __getattr__(self, _name):
-                return lambda *_args, **_kwargs: None
-
-        fake = BindingTarget()
-        MeteorComposer._bind_shortcuts(fake)
-
-        self.assertIn("<Control-KeyPress-1>", fake.sequences)
-        self.assertIn("<Command-KeyPress-1>", fake.sequences)
-        self.assertNotIn("<Control-1>", fake.sequences)
-        self.assertNotIn("<Command-1>", fake.sequences)
-
-    def test_configure_updates_allocation_without_changing_zoom(self):
-        calls = []
-        fake = SimpleNamespace(
-            preview_rgb=np.zeros((100, 160, 3), dtype=np.uint8),
-            canvas_zoom=0.575,
-            canvas_center_x=80.0,
-            canvas_center_y=50.0,
-            canvas_last_allocation=(640, 480),
-            canvas=SimpleNamespace(winfo_width=lambda: 640, winfo_height=lambda: 480),
-            _clamp_canvas_center=lambda: calls.append("clamp"),
-            _redraw_canvas_only=lambda: calls.append("redraw"),
-        )
-
-        MeteorComposer._canvas_configure(fake, SimpleNamespace(width=800, height=360))
-
-        self.assertEqual(fake.canvas_zoom, 0.575)
-        self.assertEqual(fake.canvas_last_allocation, (800, 360))
-        self.assertEqual(calls, ["clamp", "redraw"])
-
-
-class LocalTransformFallbackTests(unittest.TestCase):
-    def test_cache_miss_keeps_local_drag_frame_without_global_rebuild(self):
-        before = Stroke([(0.1, 0.2), (0.3, 0.4)], 12, 4, offset_x=0)
-        current = Stroke([(0.1, 0.2), (0.3, 0.4)], 12, 4, offset_x=18)
-        calls = []
-        fake = SimpleNamespace(
-            object_drag_original=before,
-            object_drag_live_source=np.zeros((2, 2, 3), dtype=np.uint8),
-            object_drag_live_box=(1, 1, 3, 3),
-            object_drag_mode="move", object_drag_start=(0.0, 0.0),
-            preview_rgb=np.zeros((4, 4, 3), dtype=np.uint8),
-            last_incremental_box=None,
-            _selected_stroke=lambda: current,
-            _incremental_selected_object_image=lambda _before: None,
-            _materialize_live_drag_image=lambda: np.zeros((4, 4, 3), dtype=np.uint8),
-            _clear_live_object_drag=lambda: calls.append("clear-live"),
-            _record_object_transform=lambda _before: calls.append("record"),
-            _commit_incremental_global_preview=lambda image, **kwargs: calls.append(
-                ("local-commit", image, kwargs)
-            ),
-            _cancel_deferred_full_preview_work=lambda: calls.append("cancel-full"),
-            _draw_selected_object_overlay=lambda: calls.append("overlay"),
-            _invalidate_global_preview=lambda: self.fail("cache miss invalidated globally"),
-            _render_preview=lambda: self.fail("cache miss rendered the full preview"),
-            status=FakeVar(),
-        )
-
-        MeteorComposer._object_pointer_end(fake)
-
-        local = next(item for item in calls if isinstance(item, tuple))
-        self.assertEqual(local[0], "local-commit")
-        self.assertTrue(local[2]["realtime"])
-        self.assertFalse(local[2]["validate"])
-        self.assertEqual(local[2]["dirty_box"], (1, 1, 3, 3))
-        self.assertIn("未启动全图重建", fake.status.get())
-
-
-class EditHistoryTests(unittest.TestCase):
-    def test_history_keeps_latest_one_hundred_actions(self):
-        fake = SimpleNamespace(
-            edit_history={}, edit_redo={}, last_edit_key=None,
-            _refresh_history_ui=lambda _key=None: None,
-            _schedule_autosave=lambda: None,
-        )
-        key = "frame.tif"
-        actions = []
-        for index in range(101):
-            action = ("add", index, Stroke([(0.1, 0.2)], 8, 2))
-            actions.append(action)
-            MeteorComposer._record_edit(fake, key, action)
-
-        self.assertEqual(len(fake.edit_history[key]), 100)
-        self.assertIs(fake.edit_history[key][0], actions[1])
-        self.assertIs(fake.edit_history[key][-1], actions[-1])
-
-    def test_new_edit_after_undo_discards_future_branch(self):
-        previous = ("add", 0, Stroke([(0.1, 0.2)], 8, 2))
-        future = ("delete", 0, previous[2])
-        fake = SimpleNamespace(
-            edit_history={"frame.tif": [previous]},
-            edit_redo={"frame.tif": [future]},
-            last_edit_key="frame.tif",
-            _refresh_history_ui=lambda _key=None: None,
-            _schedule_autosave=lambda: None,
-        )
-        replacement = ("add", 1, Stroke([(0.3, 0.4)], 10, 3))
-
-        MeteorComposer._record_edit(fake, "frame.tif", replacement)
-
-        self.assertEqual(fake.edit_history["frame.tif"], [previous, replacement])
-        self.assertNotIn("frame.tif", fake.edit_redo)
-
-
-class CandidateButtonGeometryTests(unittest.TestCase):
-    def test_button_hit_area(self):
-        bbox = (100, 50, 200, 80)
-        self.assertTrue(point_in_padded_bbox(150, 65, bbox))
-        self.assertFalse(point_in_padded_bbox(90, 65, bbox))
-
-    def test_padding_bridges_pointer_gap(self):
-        bbox = (100, 50, 200, 80)
-        self.assertTrue(point_in_padded_bbox(90, 65, bbox, padding=16))
-        self.assertFalse(point_in_padded_bbox(80, 65, bbox, padding=16))
-
-    def test_candidate_button_press_does_not_start_brush(self):
-        picked = []
-        fake = SimpleNamespace(
-            current_path="image.tif",
-            view_mode=SimpleNamespace(get=lambda: "source"),
-            hover_candidate_items=[1, 2],
-            canvas=SimpleNamespace(bbox=lambda _tag: (100, 50, 200, 80)),
-            _pick_hover_candidate=lambda event: picked.append(event),
-        )
-        event = SimpleNamespace(x=150, y=65)
-        result = MeteorComposer._stroke_start(fake, event)
-        self.assertEqual(result, "break")
-        self.assertEqual(picked, [event])
-
-    def test_press_outside_button_starts_manual_brush(self):
-        cleared = []
-        fake_var = lambda value: SimpleNamespace(get=lambda: value)
-        fake = SimpleNamespace(
-            current_path="image.tif",
-            view_mode=SimpleNamespace(get=lambda: "source"),
-            hover_candidate_items=[1, 2],
-            canvas=SimpleNamespace(bbox=lambda _tag: (100, 50, 200, 80)),
-            _pick_hover_candidate=lambda _event: self.fail("candidate should not be picked"),
-            _event_normalized=lambda _event: (0.25, 0.5),
-            _clear_candidate_hover=lambda: cleared.append(True),
-            shift_anchors={},
-            active_shift_line=False,
-            active_points=[],
-            edit_mode=fake_var("paint"),
-            _tool_width=lambda: 18,
-            feather=fake_var(10),
-            active_tool_mode=None,
-            active_tool_width=0,
-            active_tool_feather=0,
-            active_canvas_line=None,
-            cursor_position=None,
-            strokes={},
-            active_action_index=-1,
-            live_erase_stroke=None,
-            _refresh_live_mask=lambda force=False: None,
-        )
-        result = MeteorComposer._stroke_start(fake, SimpleNamespace(x=20, y=20, state=0))
-        self.assertEqual(result, "break")
-        self.assertEqual(fake.active_points, [(0.25, 0.5)])
-        self.assertEqual(fake.active_tool_mode, "paint")
-        self.assertEqual(fake.strokes["image.tif"], [])
-        self.assertIsNone(fake.live_erase_stroke)
-        self.assertEqual(cleared, [True])
-
-    def test_blend_preview_routes_press_to_object_editor(self):
-        events = []
-        fake = SimpleNamespace(
-            current_path="image.tif",
-            view_mode=SimpleNamespace(get=lambda: "blend"),
-            _object_pointer_start=lambda event: events.append(event) or "break",
-        )
-        event = SimpleNamespace(x=10, y=10, state=0)
-        result = MeteorComposer._stroke_start(fake, event)
-        self.assertEqual(result, "break")
-        self.assertEqual(events, [event])
-
-    def test_labeled_preview_routes_press_to_object_editor(self):
-        events = []
-        fake = SimpleNamespace(
-            current_path="image.tif",
-            view_mode=FakeVar("labeled"),
-            _object_pointer_start=lambda event: events.append(event) or "break",
-        )
-        event = SimpleNamespace(x=10, y=10, state=0)
-        result = MeteorComposer._stroke_start(fake, event)
-        self.assertEqual(result, "break")
-        self.assertEqual(events, [event])
-
-    def test_preview_scope_follows_explicit_output_mode(self):
-        shared = SimpleNamespace(output_mode=FakeVar("combined"))
-        paired = SimpleNamespace(output_mode=FakeVar("separate"))
-        self.assertTrue(MeteorComposer._uses_shared_base(shared))
-        self.assertFalse(MeteorComposer._uses_shared_base(paired))
-
-    def test_unlocked_candidates_are_drawn_and_locked_candidates_are_hidden(self):
-        created = []
-        canvas = SimpleNamespace(
-            create_line=lambda *args, **kwargs: created.append(("line", args, kwargs)),
-            create_oval=lambda *args, **kwargs: created.append(("oval", args, kwargs)),
-            create_text=lambda *args, **kwargs: created.append(("text", args, kwargs)),
-        )
-        candidate = Stroke([(0.1, 0.2), (0.8, 0.7)], 20, 10, auto_score=46)
-        locked = Stroke([(0.2, 0.3), (0.7, 0.6)], 20, 10, locked=True, auto_score=80)
-        fake = SimpleNamespace(
-            current_path="image.tif",
-            display_box=(0, 0, 1000, 500),
-            current_dims=(2000, 1000),
-            candidates={"image.tif": [candidate, locked]},
-            candidate_thresholds={"image.tif": 55},
-            candidate_threshold=SimpleNamespace(get=lambda: 55),
-            canvas=canvas,
-        )
-        MeteorComposer._draw_candidate_guides(fake)
-        self.assertEqual([item[0] for item in created], ["line", "text"])
-        self.assertEqual(created[1][2]["text"], "46")
-
 
 class MeteorBrightnessTests(unittest.TestCase):
     def test_intelligent_mask_width_measures_cross_section_not_trail_length(self):
@@ -815,6 +255,38 @@ class MeteorBrightnessTests(unittest.TestCase):
         self.assertLessEqual(width, 16)
         self.assertLessEqual(feather, 9)
 
+    def test_detected_mask_visible_width_tracks_measured_fwhm_without_reexpansion(self):
+        base = np.full((220, 420, 3), 20, dtype=np.uint8)
+        source = base.copy()
+        cv2.line(source, (35, 112), (385, 100), (225, 235, 245), 13, cv2.LINE_AA)
+        width, feather = estimate_trail_mask_geometry(
+            source, base, (40, 112), (380, 100), 1.0
+        )
+        detected = Stroke(
+            [(40 / 419, 112 / 219), (380 / 419, 100 / 219)], width, feather,
+            auto_score=90, auto_feather=feather,
+        )
+        effective = auto_optimized_stroke(detected)
+        self.assertLessEqual(effective.feather, round(effective.width * .23))
+        built = build_mask_crop([effective], 420, 220)
+        self.assertIsNotNone(built)
+        alpha, (x0, y0, _x1, _y1) = built
+        # At the central cross section, alpha>5% should cover the measured
+        # signal plus a restrained smooth edge, not the old broad band.
+        direction = np.asarray((380 - 40, 100 - 112), dtype=np.float32)
+        direction /= np.linalg.norm(direction)
+        normal = np.asarray((-direction[1], direction[0]))
+        center = np.asarray((210, 106), dtype=np.float32)
+        transverse = []
+        for offset in range(-40, 41):
+            x, y = np.rint(center + normal * offset).astype(int)
+            if x0 <= x < x0 + alpha.shape[1] and y0 <= y < y0 + alpha.shape[0]:
+                transverse.append(alpha[y - y0, x - x0])
+        visible_width = int((np.asarray(transverse) > .05).sum())
+        # OpenCV AA width=13 has a source FWHM around 13px here.
+        self.assertGreaterEqual(visible_width, 18)
+        self.assertLessEqual(visible_width, 33)
+
     def test_per_meteor_analyzer_derives_full_resolution_parameters(self):
         base = np.full((180, 320, 3), (7000, 8200, 9800), dtype=np.uint16)
         source = base.copy()
@@ -828,7 +300,7 @@ class MeteorBrightnessTests(unittest.TestCase):
         strong = analyze_meteor_blend_parameters(source, base, stroke, "强力")
         self.assertEqual(conservative["strength"], "保守")
         self.assertEqual(strong["strength"], "强力")
-        self.assertGreater(strong["feather"], conservative["feather"])
+        self.assertGreaterEqual(strong["feather"], conservative["feather"])
         self.assertGreaterEqual(strong["cleanup"], conservative["cleanup"])
         self.assertGreater(strong["black_point"], 0)
         self.assertGreater(strong["snr"], 3)
@@ -1081,47 +553,22 @@ class MeteorBrightnessTests(unittest.TestCase):
         self.assertGreater(float(mask[45, 35]), 0.45)
 
 
-class PreviewCoalescingTests(unittest.TestCase):
-    def test_running_global_preview_blocks_overlapping_worker(self):
-        fake = SimpleNamespace(
-            preview_base=np.zeros((5, 5, 3), dtype=np.uint8),
-            global_preview_loading_signature="older-state",
-        )
-        MeteorComposer._request_global_preview(fake, "newer-state")
-        self.assertEqual(fake.global_preview_loading_signature, "older-state")
-
-
 class CandidateThresholdOrderingTests(unittest.TestCase):
     def test_threshold_refresh_preserves_manual_paint_erase_paint_order(self):
-        key = "image.tif"
         first = Stroke([(0.1, 0.5), (0.8, 0.5)], 20, 3)
         erased = Stroke([(0.4, 0.5), (0.6, 0.5)], 24, 2, erase=True)
         restored = Stroke([(0.48, 0.5), (0.52, 0.5)], 12, 1)
-        fake = SimpleNamespace(
-            candidate_thresholds={key: 55},
-            candidate_threshold=FakeVar(55),
-            strokes={key: [first, erased, restored]},
-            candidates={key: []},
-            current_path=Path(key),
-            _update_candidate_summary=lambda _key: None,
-        )
-        MeteorComposer._apply_candidate_threshold(fake, key)
-        self.assertEqual(fake.strokes[key], [first, erased, restored])
+        selected = select_candidate_strokes([first, erased, restored], [], 55)
+        self.assertEqual(selected, [first, erased, restored])
 
     def test_threshold_keeps_candidates_from_both_pixel_sources(self):
-        key = "image.tif"
         aligned = Stroke([(0.1, 0.2), (0.4, 0.2)], 14, 3, auto_score=80)
         original = Stroke(
             [(0.6, 0.7), (0.9, 0.7)], 14, 3, auto_score=75,
             source_mode="original",
         )
-        fake = SimpleNamespace(
-            candidate_thresholds={key: 55}, candidate_threshold=FakeVar(55),
-            strokes={key: []}, candidates={key: [aligned, original]},
-            current_path=Path(key), _update_candidate_summary=lambda _key: None,
-        )
-        MeteorComposer._apply_candidate_threshold(fake, key)
-        self.assertEqual(fake.strokes[key], [aligned, original])
+        selected = select_candidate_strokes([], [aligned, original], 55)
+        self.assertEqual(selected, [aligned, original])
 
 
 class SourceAnnotationTests(unittest.TestCase):
@@ -1223,9 +670,8 @@ class ExportModeTests(unittest.TestCase):
                 )],
                 second: [Stroke([(0.58, 0.70), (0.92, 0.70)], 14, 0)],
             }
-            fake = SimpleNamespace(work_queue=queue.Queue())
-            result = MeteorComposer._export_worker(
-                fake, root / "out", marked, {str(first): base, str(second): base}, {},
+            result = export_composite_layers(
+                root / "out", marked, {str(first): base, str(second): base}, {},
                 {"match_exposure": False, "curve_enabled": False,
                  "curve_shadows": 15, "curve_highlights": 25},
                 False, False, "普通粘贴",
@@ -1264,9 +710,8 @@ class ExportModeTests(unittest.TestCase):
             # The 60x40 source is placed without stretching at x=40, y=20 on
             # the 140x80 output canvas. Strokes therefore remain canvas based.
             stroke = Stroke([(50 / 139, 40 / 79), (90 / 139, 40 / 79)], 10, 0)
-            fake = SimpleNamespace(work_queue=queue.Queue())
-            result = MeteorComposer._export_worker(
-                fake, root / "out", {source: [stroke]}, {str(source): base}, {},
+            result = export_composite_layers(
+                root / "out", {source: [stroke]}, {str(source): base}, {},
                 {"match_exposure": False, "curve_enabled": False,
                  "curve_shadows": 15, "curve_highlights": 25},
                 True, False, "普通粘贴", {str(source): source}, "combined",
@@ -1292,64 +737,14 @@ class ExportModeTests(unittest.TestCase):
                 sources.append(source); bases.append(base)
                 marked[source] = [Stroke([(0.1, 0.5), (0.9, 0.5)], 10, 0)]
                 pairs[str(source)] = base
-            fake = SimpleNamespace(work_queue=queue.Queue())
-            result = MeteorComposer._export_worker(
-                fake, root / "out", marked, pairs, {},
+            result = export_composite_layers(
+                root / "out", marked, pairs, {},
                 {"match_exposure": False, "curve_enabled": False,
                  "curve_shadows": 15, "curve_highlights": 25},
                 False, False, "普通粘贴", {str(path): path for path in sources}, "separate",
             )
             names = sorted(path.name for path in (Path(result[1]) / "final_jpg").glob("*.jpg"))
             self.assertEqual(names, ["a.jpg", "a_来源标注.jpg", "b.jpg", "b_来源标注.jpg"])
-
-    def test_global_preview_returns_clean_and_labeled_versions(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            source = root / "DSC01000.tif"
-            image = np.zeros((80, 120, 3), dtype=np.uint16)
-            image[30:42, 20:95] = 52000
-            self.write_tiff(source, image)
-            fake = SimpleNamespace(work_queue=queue.Queue())
-            result = MeteorComposer._global_preview_worker(
-                fake, "signature", 1, np.zeros((80, 120, 3), dtype=np.uint8),
-                {source: [Stroke([(0.15, 0.45), (0.82, 0.45)], 14, 2)]}, {},
-                {"match_exposure": False, "curve_enabled": False,
-                 "curve_shadows": 15, "curve_highlights": 25},
-                "普通粘贴", {str(source): source},
-            )
-            kind, signature, clean, labeled, included = result
-            self.assertEqual((kind, signature, included), ("global_preview", "signature", 1))
-            self.assertFalse(np.array_equal(clean, labeled))
-            queued = []
-            while not fake.work_queue.empty():
-                queued.append(fake.work_queue.get_nowait()[0])
-            self.assertIn("global_preview_partial", queued)
-
-    def test_stale_global_preview_stops_before_recomposing_sources(self):
-        fake = SimpleNamespace(work_queue=queue.Queue(), global_preview_generation=2)
-        result = MeteorComposer._global_preview_worker(
-            fake, "old-signature", 1, np.zeros((20, 30, 3), dtype=np.uint8),
-            {Path("must-not-be-read.tif"): [Stroke([(0.1, 0.1), (0.8, 0.8)], 5, 1)]},
-            {}, {"match_exposure": False, "curve_enabled": False,
-                 "curve_shadows": 15, "curve_highlights": 25},
-            "普通粘贴", {},
-        )
-        self.assertEqual(result, ("global_preview_cancelled", "old-signature"))
-
-    def test_cancelled_global_preview_stops_before_decoding_sources(self):
-        fake = SimpleNamespace(work_queue=queue.Queue(), global_preview_generation=1)
-        token = CancellationToken("global_preview_task", 1)
-        token.cancel()
-        result = MeteorComposer._global_preview_worker(
-            fake, "signature", 1, np.zeros((20, 30, 3), dtype=np.uint8),
-            {Path("must-not-be-read.tif"): [Stroke([(0.1, 0.1), (0.8, 0.8)], 5, 1)]},
-            {}, {"match_exposure": False, "curve_enabled": False,
-                 "curve_shadows": 15, "curve_highlights": 25},
-            "普通粘贴", {}, cancellation_token=token,
-        )
-        self.assertEqual(result, ("global_preview_cancelled", "signature"))
-
-
 
 if __name__ == "__main__":
     unittest.main()

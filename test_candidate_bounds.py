@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-from meteor_composer import Stroke, transformed_object_crop, remove_local_background_cast
+from meteor_composer_core import Stroke, transformed_object_crop, remove_local_background_cast
 
 
 class CandidateBoundsTests(unittest.TestCase):
@@ -19,11 +19,15 @@ class CandidateBoundsTests(unittest.TestCase):
                 for channel in range(3)
             ]),)
 
-        with patch('meteor_composer.np.linalg.lstsq', side_effect=separate_channels):
+        with patch('meteor_composer_core.np.linalg.cond', return_value=np.inf), \
+             patch('meteor_composer_core.np.linalg.lstsq', side_effect=separate_channels) as oracle:
             expected = remove_local_background_cast(source, base, alpha, 70)
-        with patch('meteor_composer.np.linalg.lstsq', wraps=solve) as solver:
+        oracle.assert_called_once()
+        with patch('meteor_composer_core.np.linalg.lstsq', wraps=solve) as fallback, \
+             patch('meteor_composer_core.np.linalg.solve', wraps=np.linalg.solve) as fast_solver:
             actual = remove_local_background_cast(source, base, alpha, 70)
-        self.assertEqual(solver.call_count, 1)
+        fast_solver.assert_called_once()
+        fallback.assert_not_called()
         np.testing.assert_allclose(actual, expected, atol=0.0001, rtol=0.00001)
 
     def test_geometry_only_matches_real_crop_without_raster_work(self):
@@ -35,8 +39,8 @@ class CandidateBoundsTests(unittest.TestCase):
                 stroke.length_scale = scale
                 stroke.offset_x = 25
                 expected = transformed_object_crop(image, stroke)
-                with patch('meteor_composer.build_mask_crop', side_effect=AssertionError('raster mask')):
-                    with patch('meteor_composer.cv2.warpAffine', side_effect=AssertionError('pixel warp')):
-                        actual = transformed_object_crop(image, stroke, bounds_only=True)
+                with patch('meteor_composer_core.build_mask_crop', side_effect=AssertionError('raster mask')), \
+                     patch('meteor_composer_core.cv2.warpAffine', side_effect=AssertionError('pixel warp')):
+                    actual = transformed_object_crop(image, stroke, bounds_only=True)
                 self.assertEqual(actual[3], expected[3])
                 self.assertEqual(actual[:3], (None, None, None))

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
-from meteor_screening import (
+from meteor_screening_core import (
     ScreeningCandidate, ScreeningResult, _extend_source_ridge,
     classify_screening_proposal, screening_candidate_from_json,
     mark_temporal_repeats, merge_screening_proposals,
@@ -14,9 +14,20 @@ from meteor_screening import (
     source_ridge_is_persistent,
 )
 from meteor_detection import candidate_feature_vector, prepare_ml_maps
+from meteor_composer_core import content_distance_map
+from meteor_screening_core import _screening_content_distance_map
 
 
 class ScreeningRidgeTests(unittest.TestCase):
+    def test_grayscale_content_distance_matches_shared_rgb_helper_exactly(self):
+        rng = np.random.default_rng(2709)
+        gray = rng.integers(0, 255, (211, 337), dtype=np.uint8).astype(np.float32)
+        gray[:31] = 0
+        gray[:, :18] = 0
+        gray[80:124, 125:188] = 1
+        expected = content_distance_map(np.repeat(gray[..., None], 3, axis=2))
+        np.testing.assert_array_equal(_screening_content_distance_map(gray), expected)
+
     def test_cloud_width_and_faint_core_are_independent_of_exposure_and_scale(self):
         y, _x = np.mgrid[:360, :560]
         cloud = (35 + 25*np.exp(-.5*((y-190)/6)**2)).astype(np.float32)
@@ -133,10 +144,11 @@ class ScreeningRidgeTests(unittest.TestCase):
         cv2.line(gray,(120,100),(400,160),70,1,cv2.LINE_AA)
         detector=MagicMock()
         detector.detect.return_value=(np.repeat(np.array([[[120,100,400,160]]],np.float32),1000,axis=0),None,None,None)
-        with patch('meteor_composer.cv2.createLineSegmentDetector',return_value=detector), \
-             patch('meteor_screening.screening_ridge_shape',wraps=screening_ridge_shape) as physical:
+        with patch('meteor_screening_core.cv2.createLineSegmentDetector',return_value=detector), \
+             patch('meteor_screening_core.screening_ridge_shape',wraps=screening_ridge_shape) as physical:
             source_ridge_proposals(gray,np.full_like(gray,25),np.ones(gray.shape,np.uint8)*255)
-        self.assertLessEqual(physical.call_count,184)
+        self.assertGreater(physical.call_count, 0)
+        self.assertLessEqual(physical.call_count, 184)
 
     def test_verified_long_tail_replaces_short_core_without_duplicate(self):
         trails=merge_screening_proposals([((245,120),(280,120),80)], [((115,120),(405,120),90)])
@@ -160,8 +172,12 @@ class ScreeningRidgeTests(unittest.TestCase):
         gap=sequence((0,1,3))
         gap[1].candidates[0].label='meteor'
         mark_temporal_repeats(gap,(360,560))
-        self.assertEqual(len(gap[1].candidates),1)
-        self.assertFalse(gap[0].candidates or gap[2].candidates)
+        confirmed, = gap[1].candidates
+        self.assertEqual((confirmed.label, confirmed.score), ("meteor", 80))
+        for side in (gap[0], gap[2]):
+            moving, = side.candidates
+            self.assertEqual((moving.score, moving.detection_score, moving.temporal_status),
+                             (49, 80, "continuous_motion"))
 
     def test_sequence_index_round_trip_and_legacy_default(self):
         self.assertEqual(screening_result_from_json({'path':'frame','sequence_index':17}).sequence_index,17)
@@ -175,7 +191,10 @@ class ScreeningRidgeTests(unittest.TestCase):
         results=[ScreeningResult(str(i),[ScreeningCandidate(a,b,80)],80,sequence_index=i)
                  for i,(a,b) in enumerate(lines)]
         mark_temporal_repeats(results,(934,1400))
-        self.assertFalse(results[1].candidates)
+        moving, = results[1].candidates
+        self.assertEqual((moving.score, moving.detection_score, moving.temporal_status),
+                         (49, 80, "continuous_motion"))
+        self.assertGreaterEqual(moving.temporal_matches, 2)
 
     def test_two_adjacent_exposure_pieces_alone_are_not_aircraft_proof(self):
         results=[ScreeningResult('first',[ScreeningCandidate((20,60),(75,60),80)],80),

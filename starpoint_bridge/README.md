@@ -1,6 +1,6 @@
 # StarPointBridge V2.2 集成
 
-来自 2026-09-19 的用户项目：`C:/Users/meijie/Documents/Codex/2026-09-18/p-s/outputs/StarPointBridge`。
+来自 2026-09-19 的用户项目 StarPointBridge。
 保留其星心匹配、亮星三角形、退化检测、已有工程追加和有序优先＋全局补配逻辑，仅将模块导入改为包内引用。
 
 工具箱 UI 位于 `control_points_workspace.py`，复用共享主题、外部软件设置、纯图标、运行日志和顶层工作区导航。

@@ -63,7 +63,7 @@ def exercise_white_balance(root, window):
         wait_for(lambda: window.levels is not None and window.photo is not None and not window.busy)
         assert not window.empty_button.winfo_ismapped()
         assert window.control_canvas.winfo_rootx() >= window.canvas.winfo_rootx() + window.canvas.winfo_width()
-        assert window.export_button.winfo_rootx() >= window.canvas.winfo_rootx() + window.canvas.winfo_width()
+        assert window.export_button.winfo_rooty() < window.canvas.winfo_rooty()
         assert window.output_entry.winfo_rootx() >= window.canvas.winfo_rootx() + window.canvas.winfo_width()
         assert np.array_equal(window.levels[0], pixels)
         before = window.settings()
@@ -210,6 +210,16 @@ def exercise_white_balance(root, window):
             try:
                 with patch("white_balance_workspace.filedialog.askopenfilenames", return_value=(str(path), str(second), str(broken))):
                     click(root, window.batch_button)
+                assert not window.busy and window.result == previous
+                assert len(window.batch_tree.get_children()) == 3
+                assert "3 张" in window.batch_summary.get()
+                window.batch_tree.selection_set("2")
+                click(root, window.batch_remove_button)
+                assert len(window.batch_tree.get_children()) == 2
+                with patch("white_balance_workspace.filedialog.askopenfilenames", return_value=(str(broken),)):
+                    click(root, window.batch_button)
+                assert len(window.batch_tree.get_children()) == 3
+                click(root, window.batch_export_button)
                 wait_for(lambda: not window.busy and window.result != previous)
             finally:
                 root.after_cancel(timer_id)

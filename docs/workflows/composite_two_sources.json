@@ -1,0 +1,53 @@
+{
+  "steps": [
+    {
+      "id": "create",
+      "command": "composite.create",
+      "input": {
+        "base": "D:/请替换/底图/共享底图.tif",
+        "sources": [
+          "D:/请替换/原片/流星一.tif",
+          "D:/请替换/原片/流星二.tif"
+        ],
+        "output_dir": "D:/请替换/结果",
+        "output_mode": "combined",
+        "strokes": {
+          "D:/请替换/原片/流星一.tif": [
+            {"points": [[0.15, 0.25], [0.42, 0.48]], "width": 8, "feather": 4, "locked": true}
+          ],
+          "D:/请替换/原片/流星二.tif": [
+            {"points": [[0.55, 0.30], [0.82, 0.58]], "width": 8, "feather": 4, "locked": true}
+          ]
+        }
+      }
+    },
+    {
+      "id": "adjust_first_meteor",
+      "command": "composite.edit",
+      "input": {
+        "project_path": {"$ref": {"step": "create", "path": ["result", "project_path"]}},
+        "source": "D:/请替换/原片/流星一.tif",
+        "output_dir": "D:/请替换/结果",
+        "action": "set",
+        "index": 0,
+        "changes": {"brightness_override": 130}
+      }
+    },
+    {
+      "id": "preview",
+      "command": "composite.preview",
+      "input": {
+        "project_path": {"$ref": {"step": "adjust_first_meteor", "path": ["result", "project_path"]}},
+        "output_dir": "D:/请替换/结果"
+      }
+    },
+    {
+      "id": "export_16bit",
+      "command": "composite.export",
+      "input": {
+        "project_path": {"$ref": {"step": "adjust_first_meteor", "path": ["result", "project_path"]}},
+        "output_dir": "D:/请替换/结果"
+      }
+    }
+  ]
+}

@@ -1,76 +1,36 @@
-#!/bin/zsh
+#!/bin/bash
 set -euo pipefail
 
-cd "${0:A:h}"
+cd "$(dirname "$0")"
 
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "找不到 python3。推荐先执行：brew install python@3.12"
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "请在 macOS 上构建 MeteorStudio.app。" >&2
   exit 1
 fi
 
-venv_dir=".venv-build-macos"
-python3 -m venv "$venv_dir"
-python_bin="$venv_dir/bin/python"
-
-"$python_bin" -m pip install --upgrade pip wheel
-"$python_bin" -m pip install -r requirements.txt pyinstaller
-"$python_bin" app_icon.py
-"$python_bin" build_star_reduction.py
-
-args=(
-  --noconfirm
-  --clean
-  --windowed
-  --name MeteorStudio
-  --icon build/app-icons/nightscape.icns
-  --collect-data setuptools._vendor.jaraco.text
-  --collect-all ncnn
-  --collect-all onnxruntime
-  --osx-bundle-identifier com.wallfacemajor.meteorstudio
-  --hidden-import background_tasks
-  --hidden-import meteor_detection
-  --hidden-import meteor_learning
-  --hidden-import video_meteor
-  --hidden-import alignment_workspace
-  --hidden-import ptgui_pipeline
-  --hidden-import meteor_screening
-  --hidden-import preview_viewer
-  --hidden-import gui_interaction_smoke
-  --hidden-import editable_composite_smoke
-  --hidden-import project_import_smoke
-  --hidden-import control_points_workspace
-  --hidden-import control_points_smoke
-  --hidden-import pretrained_detection
-  --hidden-import metdetpy_inference
-  --exclude-module torch
-  --exclude-module torchvision
-  --exclude-module transformers
-  --exclude-module triton
-  --exclude-module llvmlite
-  --exclude-module numba
-  --exclude-module onnx
-  --exclude-module matplotlib
-  --exclude-module timm
-  --exclude-module tokenizers
-  --add-data "meteor_ranker.json:."
-  --add-data "candidate_dataset.npz:."
-  --add-data "model_assets:model_assets"
-  --add-data "third_party_licenses:third_party_licenses"
-  --add-data "docs/PRETRAINED_MODELS.md:docs"
-  --add-data "metdetpy_inference.py:third_party_source"
-  --add-data "experiments/star_reduction_compare/dist/StarReductionCompare:star_reduction"
-)
-
-if command -v ffmpeg >/dev/null 2>&1; then
-  args+=(--add-binary "$(command -v ffmpeg):.")
+architecture="$(uname -m)"
+if [[ -n "${METEOR_BUILD_PYTHON:-}" ]]; then
+  python="$METEOR_BUILD_PYTHON"
+elif command -v python3.12 >/dev/null 2>&1; then
+  python="$(command -v python3.12)"
 else
-  echo "警告：未找到 FFmpeg。图片功能可用，视频导出需要另行安装 FFmpeg。"
+  echo "找不到 Python 3.12。请先安装，例如 brew install python@3.12。" >&2
+  exit 1
 fi
 
-"$python_bin" -m PyInstaller "${args[@]}" meteor_composer.py
-
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - dist/MeteorStudio.app
+if [[ "$("$python" -c 'import platform, sys; print(f"{sys.version_info.major}.{sys.version_info.minor}", platform.machine())')" != "3.12 $architecture" ]]; then
+  echo "请使用与构建终端架构 $architecture 一致的 Python 3.12。" >&2
+  exit 1
 fi
 
-echo "完成：dist/MeteorStudio.app ($(uname -m))"
+venv_dir=".venv-build-macos-$architecture"
+"$python" -m venv "$venv_dir"
+python_bin="$venv_dir/bin/python"
+"$python_bin" -m pip install --only-binary=:all: -r requirements.txt 'PyInstaller>=6.22,<7'
+"$python_bin" -m PyInstaller --noconfirm --clean MeteorStudio.spec
+
+app="dist/MeteorStudio.app"
+lipo -verify_arch "$architecture" "$app/Contents/MacOS/MeteorStudio"
+lipo -verify_arch "$architecture" "$app/Contents/MacOS/MeteorStudioCLI"
+codesign --verify --deep --strict "$app"
+echo "完成：$app ($architecture)"

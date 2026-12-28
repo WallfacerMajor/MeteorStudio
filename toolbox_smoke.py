@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import time
+import tkinter as tk
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image, ImageGrab
@@ -100,13 +101,18 @@ def exercise_empty_open(root, window, dialog_target, path):
 
 def capture(window, name):
     # Check the visible UI's persistent copy even when screenshots are disabled.
+    from action_icons import is_icon_action
     for widget in widgets(window):
+        if not widget.winfo_ismapped():
+            continue
         if isinstance(widget, (ttk.Button, ttk.Menubutton)):
-            assert widget.cget('image') and str(widget.cget('compound')) == 'none', (name, widget, 'Action must be icon-only')
+            if is_icon_action(widget):
+                assert widget.cget('image') and str(widget.cget('compound')) == 'none', (name, widget, 'Mapped action must be icon-only')
+            elif str(widget.cget('text')).strip() and widget.cget('image') and widget.cget('text') != '运行日志 · Ctrl+L':
+                assert str(widget.cget('compound')) != 'none', (name, widget, widget.cget('text'), 'Text hidden by image')
         if isinstance(widget, (ttk.Label, ttk.LabelFrame, ttk.Button)):
             text = str(widget.cget('text'))
             assert not any(phrase in text for phrase in ('源素材只读', '原图只读', '本地处理', '独立输出', '共用同一本地模型', '16 位合成链路', '滚轮缩放', '打开照片开始', '选择任意版本即可', 'Alt临时切换', '所有输出写入新文件', '绿色虚线=候选')), text
-            assert not (isinstance(widget, ttk.Button) and text == '运行日志'), text
     target = os.environ.get("NIGHTSCAPE_SCREENSHOTS")
     if target:
         folder = Path(target)
@@ -129,7 +135,7 @@ def exercise_action_hints(app):
     window = tk.Toplevel(app)
     window.geometry('380x200+80+80')
     calls = []
-    caption = tk.StringVar(window, '保存项目')
+    caption = tk.StringVar(window, '画笔')
     button = ttk.Button(window, textvariable=caption, command=lambda: calls.append('run'))
     button.pack(padx=30, pady=45)
     iconize_actions(window)
@@ -139,7 +145,7 @@ def exercise_action_hints(app):
         pump(app, .6)
         hint = button._action_hint
         assert hint.popup and hint.popup.winfo_ismapped()
-        assert hint.popup.winfo_children()[0].cget('text') == '保存项目'
+        assert hint.popup.winfo_children()[0].cget('text') == '画笔'
         assert not calls and window.grab_current() is None
         button.event_generate('<Leave>')
         assert hint.popup is None
@@ -148,12 +154,16 @@ def exercise_action_hints(app):
         capture(window, 'action-hint.png')
         pump(app, 1.9)
         assert hint.popup is None
-        caption.set('载入项目')
-        assert button._action_key == 'load'
+        caption.set('橡皮擦')
+        assert button._action_key == 'eraser'
         button.configure(state='disabled')
         click(app, button)
         assert calls == ['run'] and hint.popup
-        assert hint.popup.winfo_children()[0].cget('text') == '载入项目（当前不可用）'
+        assert hint.popup.winfo_children()[0].cget('text') == '橡皮擦（当前不可用）'
+        business = ttk.Button(window, text='保存项目')
+        business.pack()
+        iconize_actions(business)
+        assert business.cget('text') == '保存项目' and not business.cget('image')
         owned_timer = hint.timer
         window.destroy()
         pump(app, 2)
@@ -162,7 +172,82 @@ def exercise_action_hints(app):
     finally:
         if window.winfo_exists():
             window.destroy()
-    return {'icon_only_actions': 'passed', 'click_hover_hints': 'passed', 'disabled_dynamic_hint_cleanup': 'passed'}
+    return {'common_icon_actions': 'passed', 'business_action_text': 'passed',
+            'click_hover_hints': 'passed', 'disabled_dynamic_hint_cleanup': 'passed'}
+
+
+def exercise_home_navigation(app):
+    from toolbox import TOOL_MENU, iter_tools
+
+    home = app.toolbox_home
+    expected = {spec.key for spec, _ in iter_tools(TOOL_MENU)}
+    assert len(expected) == 12 and 'video_intervals' in expected
+    assert set(home.tool_buttons) == expected
+    assert all(button.cget('text').strip() for button in home.tool_buttons.values())
+    for title in ('载入项目', '软件设置', '运行日志'):
+        matches = [widget for widget in widgets(home)
+                   if isinstance(widget, (tk.Button, ttk.Button, ttk.Menubutton))
+                   and widget.cget('text') == title and widget.winfo_ismapped()]
+        assert len(matches) == 1, (title, matches)
+        assert matches[0].cget('image') and str(matches[0].cget('compound')) == 'left', title
+    photo = [home.tool_buttons[key] for key in ('screening', 'alignment', 'composite')]
+    assert photo[0].winfo_rootx() < photo[1].winfo_rootx() < photo[2].winfo_rootx()
+    assert max(button.winfo_rooty() for button in photo) - min(button.winfo_rooty() for button in photo) < 80
+
+    photo[0].focus_force()
+    pump(app, .1)
+    photo[0].event_generate('<Right>')
+    pump(app, .1)
+    assert app.focus_get() is home.tool_buttons['alignment']
+    home.tool_buttons['alignment'].event_generate('<Down>')
+    pump(app, .1)
+    assert app.focus_get() is home.tool_buttons['video']
+    with patch.object(app, 'navigate_tool') as navigate:
+        target = home.tool_buttons['screening']
+        target.focus_force()
+        target.event_generate('<Return>')
+        pump(app, .1)
+        navigate.assert_called_once()
+        assert navigate.call_args.args[0].key == 'screening'
+        navigate.reset_mock()
+        target.event_generate('<space>')
+        pump(app, .1)
+        navigate.assert_called_once()
+    app.show_toolbox()
+    pump(app, .2)
+    assert app.focus_get() is app.toolbox_home.tool_buttons['screening']
+    with tempfile.TemporaryDirectory() as folder:
+        recent = [Path(folder) / 'night-one.project.json', Path(folder) / 'night-two.project.json']
+        with patch.object(app, '_recent_project_paths', return_value=recent):
+            app.show_toolbox()
+            pump(app, .15)
+            assert len(app.toolbox_home.recent_project_buttons) == 2
+            with patch.object(app, '_load_project_path') as load:
+                for button, path in zip(app.toolbox_home.recent_project_buttons, recent):
+                    assert button.winfo_ismapped() and path.stem.split('.')[0] in button.cget('text')
+                    button.invoke()
+                    load.assert_called_with(path)
+    app.show_toolbox()
+    pump(app, .15)
+
+    app.geometry('660x500+20+20')
+    pump(app, .5)
+    home = app.toolbox_home
+    assert home.tool_buttons['white_balance'].winfo_rooty() > home.tool_buttons['screening'].winfo_rooty()
+    viewport = home.launcher_viewport
+    assert viewport.yview()[1] < 1, 'Narrow launcher should scroll'
+    last = home.tool_buttons['quality']
+    last.focus_force()
+    pump(app, .25)
+    top = viewport.winfo_rooty()
+    assert top <= last.winfo_rooty() and last.winfo_rooty() + last.winfo_height() <= top + viewport.winfo_height()
+    assert viewport.yview()[0] > 0
+    app.geometry('1280x820+20+20')
+    pump(app, .25)
+    return {'all_12_direct_tools': 'passed', 'three_step_row': 'passed',
+            'keyboard_navigation': 'passed', 'focus_restore': 'passed',
+            'recent_projects': 'passed',
+            'narrow_scroll_reveal': 'passed'}
 
 
 def run_smoke(app):
@@ -197,7 +282,7 @@ def run_smoke(app):
             window.destroy()
     app.attributes("-topmost", True)
     app.state("normal")
-    app.geometry("1280x820+20+20")
+    app.geometry("1280x800+20+20")
     app.lift()
     app.focus_force()
     icon_checks = exercise_action_hints(app)
@@ -209,7 +294,7 @@ def run_smoke(app):
     pump(app, 0.3)
     assert app.toolbox_home.winfo_ismapped()
     capture(app, "toolbox.png")
-    assert set(app.toolbox_home.tool_buttons) == {"screening", "alignment", "composite", "video", "control_points", "white_balance", "light_pollution", "trails", "mean", "quality", "star_reduction"}
+    home_checks = exercise_home_navigation(app)
     assert not any(isinstance(w, ttk.Button) and w.cget('text') in ('打开子菜单  →', '进入工作区  →') for w in widgets(app.toolbox_home))
     app.geometry('1000x680+20+20')
     pump(app, 1.4)
@@ -370,7 +455,7 @@ def run_smoke(app):
             pump(app, 1.4)
             assert child.edit_inspector.winfo_rootx() >= child.canvas.winfo_rootx() + child.canvas.winfo_width()
             assert child.canvas.winfo_width() >= 150 and child.canvas.winfo_height() >= 200
-            target = child.export_button if key == 'screening' else next(w for w in widgets(child) if isinstance(w, ttk.Button) and w.cget('text') == '导出动态流星视频')
+            target = child.export_button
             reveal_control(app, target)
             assert child.winfo_containing(target.winfo_rootx()+target.winfo_width()//2, target.winfo_rooty()+target.winfo_height()//2) == target, (attr, target, target.winfo_rooty(), child.winfo_height())
             capture(child, f"{attr}-small.png")
@@ -380,7 +465,7 @@ def run_smoke(app):
                 script, _ = app.tk.call("after", "info", timer)
                 if set(app.tk.splitlist(script)) & commands:
                     owned_timers.add(timer)
-            back = next(w for w in widgets(child) if isinstance(w, ttk.Button) and w.cget("text") in {"返回流星合成功能", "返回流星合成工作区"})
+            back = next(w for w in widgets(child) if isinstance(w, ttk.Button) and w.cget("text") in {"打开合成工作区", "返回流星合成功能", "返回流星合成工作区"})
             click(app, back)
             # Tkinter command names contain id(callback). After destruction,
             # another workspace may reuse that Python address and method name.
@@ -389,7 +474,7 @@ def run_smoke(app):
             assert not (owned_timers & remaining), (attr, owned_timers & remaining)
             pump(app, 1.4)
             assert getattr(app, attr) is None and app.composite_panel.winfo_ismapped()
-    return {**icon_checks, **settings_checks, **white_balance_checks, **light_pollution_checks, **laboratory_checks, "direct_tool_entries": "passed", "return_to_toolbox": "passed", "toolbox_navigation": "passed", "control_points_entry": "passed", "scan_nonblocking": "passed", "scan_inputs_disabled": "passed", "stale_scan_prevented": "passed", "return_and_delayed_close": "passed", "composite_navigation": "passed", "screening_video_timer_cleanup": "passed", "screening_filters_do_not_overlap": "passed", "empty_export_never_imports_cwd": "passed"}
+    return {**icon_checks, **home_checks, **settings_checks, **white_balance_checks, **light_pollution_checks, **laboratory_checks, "direct_tool_entries": "passed", "return_to_toolbox": "passed", "toolbox_navigation": "passed", "control_points_entry": "passed", "scan_nonblocking": "passed", "scan_inputs_disabled": "passed", "stale_scan_prevented": "passed", "return_and_delayed_close": "passed", "composite_navigation": "passed", "screening_video_timer_cleanup": "passed", "screening_filters_do_not_overlap": "passed", "empty_export_never_imports_cwd": "passed"}
 
 
 if __name__ == "__main__":

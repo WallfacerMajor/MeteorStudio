@@ -14,7 +14,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -24,19 +24,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install FFmpeg and virtual display
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg xvfb
       - name: Install runtime dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Check source syntax
-        run: python -m compileall -q .
-      - name: Run focused editor interaction checks
         run: |
-          xvfb-run -a python release_live_smoke.py
-          xvfb-run -a python release_color_smoke.py
-          xvfb-run -a python release_video_smoke.py
-          xvfb-run -a python project_import_smoke.py
-          xvfb-run -a python recommendation_controls_smoke.py
+          python -m pip install --only-binary=:all: -r requirements.txt
+      - name: Check tracked Python syntax
+        run: git ls-files -z '*.py' | xargs -0 python -m compileall -q
+      - name: Check Qt workbench and headless CLI
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tools/smoke_release.py run_studio_qt.py --platform offscreen
+          python -m unittest test_build_windows test_meteor_cli_no_tk test_component_checks
 
   windows:
     needs: test
@@ -47,10 +45,19 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install FFmpeg
-        run: choco install ffmpeg --no-progress -y
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ffmpeg = Get-ChildItem "$env:ChocolateyInstall/lib/ffmpeg/tools" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpeg) { throw 'Chocolatey did not install the FFmpeg binary.' }
+          "METEOR_FFMPEG_PATH=$($ffmpeg.FullName)" >> $env:GITHUB_ENV
       - name: Build Windows application
         shell: cmd
         run: build_windows.bat < nul
+      - name: Check packaged Qt and CLI
+        shell: pwsh
+        run: python tools/smoke_release.py dist/MeteorStudio/MeteorStudio.exe --cli dist/MeteorStudio/MeteorStudioCLI.exe --platform windows
       - name: Archive Windows application
         shell: pwsh
         run: Compress-Archive -Path dist/MeteorStudio -DestinationPath MeteorStudio-Windows-x64.zip
@@ -71,12 +78,23 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.architecture == 'x86_64' && 'x64' || 'arm64' }}
       - name: Install FFmpeg
         run: brew install ffmpeg
-      - name: Build APP and DMG
+      - name: Build and verify APP
         run: |
-          chmod +x build_macos.command create_macos_dmg.command build_macos_dmg.command
-          version="${{ inputs.version }}"
+          test "$(uname -m)" = "${{ matrix.architecture }}"
+          METEOR_BUILD_PYTHON="$(command -v python)" ./build_macos.command
+          python tools/smoke_release.py dist/MeteorStudio.app/Contents/MacOS/MeteorStudio \
+            --cli dist/MeteorStudio.app/Contents/MacOS/MeteorStudioCLI --platform cocoa --external-video
+      - name: Create DMG
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version="$REQUESTED_VERSION"
           if [[ -z "$version" ]]; then
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               version="${GITHUB_REF_NAME#v}"
@@ -84,7 +102,8 @@ jobs:
               version="$(sed -n 's/^APP_VERSION = "\([^"]*\)"/\1/p' meteor_composer.py | head -1)"
             fi
           fi
-          ./build_macos_dmg.command "$version"
+          ./create_macos_dmg.command "$version"
+          hdiutil verify dist/MeteorStudio-"$version"-${{ matrix.architecture }}.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: MeteorStudio-macOS-${{ matrix.architecture }}
@@ -94,6 +113,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
     needs: [windows, macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Read application version

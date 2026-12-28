@@ -4,17 +4,21 @@ import copy
 import hashlib
 import itertools
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
 import tifffile
 import rawpy
+from meteor_raw_io import RAW_SUFFIXES
+from alignment_star_cache import catalogue, extractor_identity
 from starpoint_bridge.meteor_helpers import (siril_find_stars, filter_sky_stars, match_star_pairs,
                             _distributed_pairs, _run_cancellable_process)
 
-SUFFIXES = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.arw'}
+SUFFIXES = {'.jpg', '.jpeg', '.png', '.tif', '.tiff'} | RAW_SUFFIXES
 
 def digest(path, check=lambda: None):
     h = hashlib.sha256()
@@ -24,25 +28,34 @@ def digest(path, check=lambda: None):
             h.update(block)
     return h.hexdigest()
 
-def make_proxy(path, output, longest=2400):
+
+def stat_snapshot(path):
+    stat = path.stat()
+    return {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+
+
+def make_proxy(path, output, longest=2400, *, allow_half_size=True):
     # Use stored raster coordinates, NEVER rotate the source according to EXIF.
     # A nontrivial EXIF orientation is rejected until its PTGui mapping is verified.
     raw_info = {}
-    if path.suffix.lower() == '.arw':
+    if path.suffix.lower() in RAW_SUFFIXES:
         try:
             with rawpy.imread(str(path)) as raw:
                 sizes = raw.sizes
+                width, height = int(sizes.width), int(sizes.height)
+                half = allow_half_size and max(width, height) >= 4800
                 # PTGui stores control points in unrotated, uncropped LibRaw
                 # raster coordinates. Its camera orientation is a lens pose.
-                rgb = raw.postprocess(user_flip=0, half_size=False,
+                rgb = raw.postprocess(user_flip=0, half_size=half,
                     use_camera_wb=True, no_auto_bright=True, output_bps=16,
                     gamma=(1, 1))
-                if rgb.shape[:2] != (sizes.height, sizes.width):
+                expected = ((height + 1) // 2, (width + 1) // 2) if half else (height, width)
+                if rgb.shape[:2] != expected:
                     raise ValueError('RAW 解码发生了未支持的尺寸变化')
                 raw_info = {'decoder': 'LibRaw/rawpy', 'raw_flip': int(sizes.flip),
-                            'raw_visible_size': [int(sizes.width), int(sizes.height)]}
+                            'raw_visible_size': [width, height]}
         except rawpy.LibRawError as e:
-            raise ValueError(f'{path.name}: ARW 解码失败：{e}') from e
+            raise ValueError(f'{path.name}: RAW 解码失败：{e}') from e
     else:
         rgb = read_raster(path)
     if rgb.ndim == 3 and rgb.shape[0] in (3, 4) and rgb.shape[-1] not in (3, 4):
@@ -53,8 +66,9 @@ def make_proxy(path, output, longest=2400):
     if rgb.ndim != 2:
         raise ValueError(f'{path.name}: 不支持的图像维度')
     h, w = rgb.shape
-    scale = min(1., longest / max(w, h))
-    pw, ph = max(1, round(w * scale)), max(1, round(h * scale))
+    width, height = raw_info.get('raw_visible_size', (w, h))
+    scale = min(1., longest / max(width, height), w / width, h / height)
+    pw, ph = max(1, round(width * scale)), max(1, round(height * scale))
     gray = cv2.resize(rgb.astype(np.float32), (pw, ph), interpolation=cv2.INTER_AREA)
     finite = gray[np.isfinite(gray)]
     if not finite.size:
@@ -70,7 +84,7 @@ def make_proxy(path, output, longest=2400):
     if not ok:
         raise ValueError('无法创建检测缓存')
     encoded.tofile(output)
-    return {'width': w, 'height': h, 'pw': pw, 'ph': ph, **raw_info}
+    return {'width': width, 'height': height, 'pw': pw, 'ph': ph, **raw_info}
 
 
 def read_raster(path):
@@ -78,20 +92,34 @@ def read_raster(path):
         if im.getexif().get(274, 1) != 1:
             raise ValueError(f'{path.name}: EXIF 旋转方向不是 1，暂不支持，避免控制点坐标错位')
         if path.suffix.lower() not in {'.tif', '.tiff'}:
-            rgb = np.asarray(im.convert('RGB'))
+            from shared_photo_cache import cached_pillow_rgb
+            rgb = cached_pillow_rgb(path)
         else:
-            rgb = tifffile.imread(path)
+            from shared_photo_cache import cached_tiff_array
+            rgb = cached_tiff_array(path)
     return rgb
 
 
 def validate_raw_geometry(data, paths, detected):
-    for index, (_, _, dims) in detected.items():
-        if paths[index].suffix.lower() != '.arw':
+    for index, path in enumerate(paths):
+        if path.suffix.lower() not in RAW_SUFFIXES:
             continue
+        if index in detected:
+            _, _, dims = detected[index]
+            width, height = dims['width'], dims['height']
+        else:
+            raw = rawpy.RawPy()
+            try:
+                raw.open_file(str(path))
+                width, height = raw.sizes.width, raw.sizes.height
+            except rawpy.LibRawError as e:
+                raise ValueError(f'{path.name}: 无法核对 RAW 尺寸：{e}') from e
+            finally:
+                raw.close()
         size = data['project']['imagegroups'][index].get('size')
-        if size != [dims['width'], dims['height']]:
-            raise ValueError(f'{paths[index].name}: PTGui 尺寸 {size} 与 ARW 解码尺寸 '
-                             f"{dims['width']}×{dims['height']} 不一致，停止输出以避免控制点错位")
+        if size != [width, height]:
+            raise ValueError(f'{path.name}: PTGui 尺寸 {size} 与 RAW 解码尺寸 '
+                             f'{width}×{height} 不一致，停止输出以避免控制点错位')
 
 def full_coordinates(points, dimensions):
     # OpenCV resize maps pixel centres, not the top-left corner of each pixel.
@@ -210,13 +238,16 @@ def append_points(data, paths, additions):
     return result
 
 def run(images, project_file, output_root, siril, ptgui=None, mode='adjacent',
-        notify=lambda s: None, check=lambda: None, *, remove_existing_points=False):
+        notify=lambda s: None, check=lambda: None, *, remove_existing_points=False,
+        exact_directory=False, verify_sha256=False, image_progress=None):
     root = Path(output_root).resolve()
     original_data = None
     removed_points = 0
     originals = []
     if project_file:
         project_file = Path(project_file).resolve(strict=True)
+        if exact_directory and root == project_file.parent:
+            raise ValueError('输出目录请放在原 PTGui 工程目录之外')
         original_data = json.loads(project_file.read_text(encoding='utf-8-sig'))
         paths = project_images(original_data, project_file.parent)
         originals.append(project_file)
@@ -231,50 +262,95 @@ def run(images, project_file, output_root, siril, ptgui=None, mode='adjacent',
         raise ValueError('未知匹配方式')
     for path in paths:
         if path.suffix.lower() not in SUFFIXES:
-            raise ValueError(f'暂支持 ARW/JPG/PNG/TIFF：{path.name}')
-        if root == path.parent or path.parent in root.parents:
+            raise ValueError(f'不支持此照片格式：{path.name}')
+        if root == path.parent:
             raise ValueError('输出目录请放在照片目录之外')
-    if not Path(siril).is_file():
+    from software_registry import software_program_path
+
+    siril = software_program_path("siril", siril).absolute()
+    ptgui = software_program_path("ptgui", ptgui).absolute() if ptgui else None
+    if not siril.is_file():
         raise ValueError('请选择有效的 Siril CLI 程序')
     if original_data is None and (not ptgui or not Path(ptgui).is_file()):
         raise ValueError('从照片新建工程需要 PTGui 程序')
     root.mkdir(parents=True, exist_ok=True)
     import tempfile
-    task = Path(tempfile.mkdtemp(prefix=time.strftime('星点控制点_%Y%m%d_%H%M%S_'), dir=root))
+    if exact_directory:
+        if any(root.iterdir()):
+            raise ValueError('控制点结果文件夹须为空')
+        task = root
+    else:
+        task = Path(tempfile.mkdtemp(prefix=time.strftime('星点控制点_%Y%m%d_%H%M%S_'), dir=root))
     cache = task / 'cache'
     cache.mkdir()
     originals += paths
-    notify('校验输入文件（只读 SHA-256）…')
-    hashes = {str(p): digest(p, check) for p in originals}
+    notify('记录输入文件大小与修改时间…' if not verify_sha256 else '校验输入文件（SHA-256）…')
+    signature = (lambda path: digest(path, check)) if verify_sha256 else stat_snapshot
+    signatures = {}
+    for path in originals:
+        check()
+        signatures[str(path)] = signature(path)
     report = {'format': 'starpoint-bridge-v1', 'images': [], 'pairs': [],
-              'input_sha256': hashes, 'output_project': None,
+              'input_sha256' if verify_sha256 else 'input_stat': signatures,
+              'output_project': None,
               'removed_existing_points': removed_points,
               'remove_existing_points': bool(project_file and remove_existing_points)}
     try:
         detected = {}
-        for index, path in enumerate(paths):
-            check()
-            notify(f'检测星点 {index+1}/{len(paths)}：{path.name}')
+        decode_lock = threading.Lock()
+        extractor = extractor_identity(Path(siril))
+
+        def detect(index, path):
+            record = {'index': index, 'path': str(path)}
             try:
-                proxy = cache / f'image_{index:04d}.png'
-                dims = make_proxy(path, proxy)
-                stars, log = siril_find_stars(Path(siril), proxy, cache,
-                                             f'image_{index:04d}', cancel_check=check)
-                (cache / f'siril_{index:04d}.log').write_text(log, encoding='utf-8')
-                stars = filter_sky_stars(stars, (dims['ph'], dims['pw']))
-                from pretrained_detection import filter_alignment_stars
-                stars = filter_alignment_stars(stars, proxy)
+                name = f'image_{index:04d}'
+                proxy = cache / f'{name}.png'
+                work = cache / name
+                siril_log = cache / f'siril_{index:04d}.log'
+                star_file = work / f'{name}_stars.lst'
+                semantic = proxy.with_name(proxy.stem + '_semantic_sky.png')
+
+                def extract():
+                    with decode_lock:
+                        check()
+                        dims = make_proxy(path, proxy)
+                    stars, log = siril_find_stars(Path(siril), proxy, work, name, cancel_check=check)
+                    siril_log.write_text(log, encoding='utf-8')
+                    from pretrained_detection import filter_alignment_stars
+                    stars = filter_alignment_stars(filter_sky_stars(stars, (dims['ph'], dims['pw'])), proxy)
+                    return stars, dims
+
+                stars, dims, hit = catalogue(path, extractor, ("bridge-v1", 2400, True),
+                                              (proxy, semantic, siril_log, star_file), extract, check)
+                record.update(dims)
+                record['star_cache_hit'] = hit
                 np.savetxt(cache / f'centroids_{index:04d}.csv', stars, delimiter=',', header='x,y', comments='')
-                detected[index] = (proxy, stars, dims)
-                report['images'].append({'index': index, 'path': str(path), 'stars': len(stars), **dims})
-                warning = sparse_star_warning(cache / f'image_{index:04d}_stars.lst', len(stars))
+                record['stars'] = len(stars)
+                warning = sparse_star_warning(work / f'{name}_stars.lst', len(stars))
                 if warning:
-                    report['images'][-1]['warning'] = warning
-                    notify(f'图片 {index+1}：{warning}')
-            except (ValueError, RuntimeError, OSError) as e:
+                    record['warning'] = warning
+                return record, (proxy, stars, dims)
+            except (ValueError, RuntimeError, OSError, cv2.error) as e:
                 check()
-                report['images'].append({'index': index, 'path': str(path), 'error': str(e)})
-                notify(f'待处理：{path.name}：{e}')
+                record['error'] = str(e)
+                return record, None
+
+        if original_data is not None:
+            validate_raw_geometry(original_data, paths, {})
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='control-points') as pool:
+            inflight = {i: pool.submit(detect, i, paths[i]) for i in range(2)}
+            for index, path in enumerate(paths):
+                check()
+                record, stars = inflight.pop(index).result()
+                if (following := index + 2) < len(paths):
+                    inflight[following] = pool.submit(detect, following, paths[following])
+                report['images'].append(record)
+                if stars is not None:
+                    detected[index] = stars
+                if image_progress is not None:
+                    image_progress(index + 1, len(paths), record)
+                note = record.get('error') or record.get('warning')
+                notify(f'星点检测 {index+1}/{len(paths)}：{path.name}' + (f' · {note}' if note else ''))
         points = []
         edges = []
         if original_data is not None and mode == 'adjacent':
@@ -350,7 +426,10 @@ def run(images, project_file, output_root, siril, ptgui=None, mode='adjacent',
         validate_raw_geometry(original_data, paths, detected)
         final = append_points(original_data, paths, points)
         notify('复核原照片与原工程未改变…')
-        unchanged = all(digest(p, check) == hashes[str(p)] for p in originals)
+        unchanged = True
+        for path in originals:
+            check()
+            unchanged &= signature(path) == signatures[str(path)]
         report['inputs_unchanged'] = unchanged
         if not unchanged:
             raise RuntimeError('输入文件在运行期间发生变化，已停止输出')

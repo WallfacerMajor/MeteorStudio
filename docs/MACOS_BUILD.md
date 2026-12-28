@@ -1,14 +1,12 @@
 # macOS 构建与 DMG 制作
 
-Windows 不能直接生成可运行的 macOS 应用。必须在真实 Mac 或 macOS 构建机上执行以下步骤。
+在 Mac 或 GitHub Actions 的 macOS 构建机上运行以下步骤，生成 Qt 工作台和配套 CLI。
 
 ## 1. 支持的架构
 
 - Apple Silicon Mac 构建得到 `arm64` 应用。
 - Intel Mac 构建得到 `x86_64` 应用。
-- 默认脚本构建当前 Mac 的原生架构，不会伪造 Universal 2。
-
-如果要发布 Universal 2，推荐分别在 Apple Silicon 和 Intel 环境构建两个版本并分别发布。也可以使用 Universal 2 Python 和所有依赖的 Universal 2 wheel，但必须逐个验证 OpenCV、NumPy、SciPy 和 scikit-learn 的架构。
+- 使用原生终端和同架构 Python 3.12。Apple Silicon 构建请使用 `arm64` 终端与 Python。两个版本使用不同的虚拟环境，可分别构建和分发。
 
 ## 2. 安装基础环境
 
@@ -18,7 +16,7 @@ Windows 不能直接生成可运行的 macOS 应用。必须在真实 Mac 或 ma
 brew install python@3.12 ffmpeg
 ```
 
-再安装：
+外部组件可按需安装。
 
 - PTGui Pro：通常位于 `/Applications/PTGui Pro.app`。
 - Siril：通常位于 `/Applications/Siril.app`；也可以通过 Homebrew 安装提供 `siril-cli` 的版本。
@@ -27,9 +25,9 @@ MeteorStudio 会自动尝试：
 
 - `/Applications/PTGui Pro.app/Contents/MacOS/PTGui Pro`
 - `/Applications/Siril.app/Contents/MacOS/siril-cli`
-- `PATH` 中的 `siril-cli` 和 `ffmpeg`
+- `PATH` 和 Homebrew 常见位置中的 `siril-cli`、`ffmpeg`、`ffprobe`。
 
-找不到时可在星空对齐窗口中手动选择。
+找不到时可在「设置 → 组件」中手动选择。视频功能需要 FFmpeg 与 FFprobe，并要求 FFmpeg 支持 `libx264`。可通过 Homebrew 安装，也可从 [FFmpeg 下载页](https://ffmpeg.org/download.html#build-mac) 获取对应架构的可执行文件。使用星空对齐时需要按所选流程安装 Siril 和 PTGui。StarNet 供暗房星点分离按需使用。
 
 ## 3. 获取源码
 
@@ -38,20 +36,31 @@ git clone https://github.com/WallfacerMajor/MeteorStudio.git
 cd MeteorStudio
 ```
 
-## 4. 一键生成 APP
+## 4. 从源码启动或生成 APP
+
+以下命令从源码启动 Qt 工作台。
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
+./run_macos.command
+```
+
+以下命令构建 APP。
 
 ```bash
 chmod +x build_macos.command
 ./build_macos.command
 ```
 
-脚本会创建隔离的 `.venv-build-macos`，安装依赖并生成：
+脚本创建架构专用的 `.venv-build-macos-arm64` 或 `.venv-build-macos-x86_64`，安装对应架构的 wheel。桌面与命令行入口位于以下位置。
 
 ```text
 dist/MeteorStudio.app
+dist/MeteorStudio.app/Contents/MacOS/MeteorStudioCLI
 ```
 
-如果系统存在 FFmpeg，脚本会把它放入应用包；PTGui 和 Siril因许可证及体积原因不会被打包。
+可用 `METEOR_BUILD_PYTHON=/path/to/python3.12` 指定构建解释器。包内包含 Qt、图片编解码器、推理运行库、仓库已有模型和许可文件。FFmpeg、PTGui、Siril 和 StarNet 通过组件设置使用本机安装。独立的旧版 Tk 缩星工具可从 `experiments/star_reduction_compare/` 单独构建，Qt 暗房使用工作台的原生缩星功能。
 
 ## 5. 一键生成 DMG
 
@@ -72,9 +81,9 @@ dist/MeteorStudio-0.1.0-arm64.dmg
 ./create_macos_dmg.command 0.1.0
 ```
 
-## 6. 未签名版本的打开方式
+## 6. 本地构建的打开方式
 
-未签名应用适合自己测试。首次打开时：
+脚本检查应用的临时签名。首次打开本机构建时：
 
 1. 在 Finder 中右键 `MeteorStudio.app`，选择“打开”。
 2. 再次确认“打开”。
@@ -139,5 +148,12 @@ file dist/MeteorStudio.app/Contents/MacOS/MeteorStudio
 codesign -dv --verbose=4 dist/MeteorStudio.app 2>&1 || true
 ```
 
-至少验证：程序启动、图片读取、项目保存、Siril 星点检测、PTGui 单张工程生成以及 FFmpeg 视频导出。
+测试脚本使用隔离的合成素材验证打包版。
+
+```bash
+python3.12 tools/smoke_release.py dist/MeteorStudio.app/Contents/MacOS/MeteorStudio \
+  --cli dist/MeteorStudio.app/Contents/MacOS/MeteorStudioCLI --platform cocoa --external-video
+```
+
+脚本启动真实 Cocoa 窗口，切换工作区，导出并读回 16 位 TIFF。CLI 检查筛片模型、合成和 FFmpeg 兼容性。PTGui 授权与渲染、Siril 星点检测和真实相机素材仍需在装有对应组件的 Mac 上验证。
 

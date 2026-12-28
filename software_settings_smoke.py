@@ -16,7 +16,7 @@ def exercise_settings(app):
         specs = tuple(SoftwareSpec(s.key, s.title, ()) for s in SOFTWARE)
         registry = lambda: SoftwareRegistry(folder/'software.json', specs)
         with patch('toolbox.SoftwareRegistry', side_effect=registry), patch('toolbox.filedialog.askopenfilename', return_value=str(executable)):
-            button = next(w for w in widgets(app.toolbox_home) if isinstance(w, ttk.Menubutton) and w.cget('text') == '设置')
+            button = next(w for w in widgets(app.toolbox_home) if isinstance(w, ttk.Menubutton) and w.cget('text') == '软件设置')
             assert not any(isinstance(w, ttk.LabelFrame) and '外部软件' in w.cget('text') for w in widgets(app.toolbox_home))
             def save_dialog():
                 try:
@@ -33,8 +33,8 @@ def exercise_settings(app):
             menu = app.nametowidget(str(button.cget('menu')))
             assert menu.entrycget(0, 'label') == '外部软件与路径…'
             labels = [menu.entrycget(i, 'label') for i in range(menu.index('end')+1) if menu.type(i) != 'separator']
-            assert labels == ['外部软件与路径…', '使用说明', '运行日志 · Ctrl+L'], labels
-            help_menu = app.nametowidget(menu.entrycget(1, 'menu'))
+            assert labels == ['外部软件与路径…', '分析缓存…', '使用说明', '运行日志 · Ctrl+L'], labels
+            help_menu = app.nametowidget(menu.entrycget(2, 'menu'))
             with patch('workspace_help.messagebox.showinfo') as show_help:
                 help_menu.invoke(0)
                 assert show_help.call_args.args[0] == '白平衡与改机校准'

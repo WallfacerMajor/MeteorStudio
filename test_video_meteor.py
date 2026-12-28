@@ -3,16 +3,18 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from video_meteor import (
+from video_meteor_core import (
     EventSettings,
     EventClip,
     ResidualLayer,
     VideoEvent,
     VideoStroke,
+    _mean_video_frames,
     analyze_video,
     build_residual_layer,
     effect_strength,
@@ -23,6 +25,11 @@ from video_meteor import (
     render_video,
     sample_clip,
     build_stroke_mask,
+    same_screen_frame,
+    same_screen_duration,
+    same_screen_schedule,
+    fixed_video_background,
+    suppressed_source_clips,
 )
 
 
@@ -42,6 +49,107 @@ DEFAULTS = EventSettings(
 
 
 class VideoMeteorTests(unittest.TestCase):
+    def test_uint8_video_background_matches_original_integer_mean(self) -> None:
+        values = np.arange(256, dtype=np.uint8)
+        rows, columns = np.meshgrid(values, values)
+        rng = np.random.default_rng(42)
+        random_colors = rng.integers(0, 256, (256, 256, 2), dtype=np.uint8)
+        before = np.dstack((rows, columns, random_colors[:, :, 0]))
+        after = np.dstack((columns, rows, random_colors[:, :, 1]))
+        expected = ((before.astype(np.uint16) + after.astype(np.uint16)) // 2).astype(np.uint8)
+        np.testing.assert_array_equal(_mean_video_frames(before, after), expected)
+
+    def test_quiet_or_ignored_frames_skip_spatial_line_detection(self) -> None:
+        background = np.zeros((240, 320, 3), dtype=np.uint8)
+        target = background.copy()
+        cv2.line(target, (30, 215), (150, 220), (80, 160, 190), 3)
+        with patch("video_meteor_core.cv2.createLineSegmentDetector") as detector:
+            self.assertEqual(frame_candidates(background, background, 1.0, 0.0), [])
+            self.assertEqual(frame_candidates(target, background, 1.0, 20.0), [])
+            detector.assert_not_called()
+        self.assertTrue(frame_candidates(target, background, 1.0, 0.0))
+
+    def test_same_screen_uses_real_source_frames_and_returns_to_clean_background(self) -> None:
+        background = np.full((24, 32, 3), 16, dtype=np.uint8)
+        settings = DEFAULTS
+        a = ResidualLayer(3, 2, 3, 5, 6, np.full((3, 3, 3), 80, np.float32), settings)
+        b = ResidualLayer(14, 20, 12, 23, 15, np.full((3, 3, 3), 100, np.float32), settings)
+        clips = [EventClip(3, [a], settings), EventClip(14, [b], settings)]
+        schedule = same_screen_schedule(clips)
+        for index in (0, 1, 3, 12):
+            np.testing.assert_array_equal(
+                same_screen_frame(background, clips, index, 12),
+                same_screen_frame(background, clips, index, 12, schedule=schedule))
+        self.assertEqual(int(same_screen_frame(background, clips, 0, 12)[4, 3, 0]), 96)
+        self.assertEqual(int(same_screen_frame(background, clips, 0, 12)[13, 21, 0]), 116)
+        self.assertEqual(int(same_screen_frame(background, clips, 3, 12)[4, 3, 0]), 16)
+        np.testing.assert_array_equal(same_screen_frame(background, clips,
+                              same_screen_duration(clips, 12) - 1, 12), background)
+        next_frame = ResidualLayer(4, 5, 4, 8, 7, np.full((3, 3, 3), 65, np.float32), settings)
+        moving = [EventClip(3, [a, next_frame], settings), EventClip(14, [b], settings)]
+        self.assertEqual(int(same_screen_frame(background, moving, 1, 12)[5, 6, 0]), 81)
+        self.assertEqual(int(same_screen_frame(background, moving, 1, 12)[4, 3, 0]), 16)
+        self.assertEqual(int(same_screen_frame(background, moving, 1, 12)[13, 21, 0]), 16)
+
+    def test_same_screen_actual_export_has_short_overlap_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.avi"
+            writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), 12.0, (64, 48))
+            for index in range(20):
+                frame = np.full((48, 64, 3), 16 + index, dtype=np.uint8)
+                if index == 3:
+                    frame[8:12, 8:12] = 180
+                if index == 14:
+                    frame[30:34, 42:46] = 200
+                if index == 8:
+                    frame[19:23, 49:53] = 210
+                writer.write(frame)
+            writer.release()
+            settings = DEFAULTS
+            events = [
+                VideoEvent(3, 100, strokes=[VideoStroke([[.15, .2]], 8, 0)], accepted=True),
+                VideoEvent(14, 100, strokes=[VideoStroke([[.69, .66]], 8, 0)], accepted=True),
+                VideoEvent(8, 70, strokes=[VideoStroke([[.79, .43]], 8, 0)], accepted=False),
+            ]
+            info, clips = prepare_layers(source, None, events, settings, lambda *_: None)
+            self.assertEqual(len(clips), 2)
+            background = fixed_video_background(source, None, info, clips)
+            output = render_video(source, root / "out.mp4", info, clips, 1.0, False,
+                                  lambda *_: None, same_screen=True, fixed_background=background)
+            capture = cv2.VideoCapture(str(output))
+            frames = []
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                frames.append(frame)
+            capture.release()
+            self.assertEqual(len(frames), same_screen_duration(clips, info.fps))
+            self.assertGreater(int(frames[0][9, 9, 0]), 75)
+            self.assertGreater(int(frames[0][31, 43, 0]), 75)
+            self.assertLess(int(frames[-1][9, 9, 0]), 35)
+            self.assertLess(int(frames[-1][31, 43, 0]), 35)
+            self.assertLess(int(frames[0][22, 25, 0]), 35)
+            suppressed = suppressed_source_clips(source, None, events, settings, info,
+                                                 clips[0], clips, lambda *_: None)
+            self.assertEqual(len(suppressed), 1)
+            moving_output = render_video(source, root / "moving.mp4", info, clips, 1.0, False,
+                                         lambda *_: None, same_screen=True, base_clip_frame=3,
+                                         suppressed_clips=suppressed)
+            capture = cv2.VideoCapture(str(moving_output))
+            moving = []
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                moving.append(frame)
+            capture.release()
+            self.assertGreater(int(moving[3][9, 9, 0]), 75)
+            self.assertGreater(int(moving[3][31, 43, 0]), 75)
+            self.assertGreater(int(moving[8][22, 25, 0]), int(moving[0][22, 25, 0]) + 3)
+            self.assertLess(int(moving[-1][31, 43, 0]), 55)
+            self.assertLess(int(moving[8][20, 50, 0]), 65)
     def test_lsd_output_shape_is_cross_platform(self) -> None:
         expected = np.asarray([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.float32)
         np.testing.assert_array_equal(

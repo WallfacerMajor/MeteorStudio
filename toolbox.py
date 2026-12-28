@@ -23,14 +23,22 @@ class WorkspaceSpec:
     title: str
     description: str
     action: str
+    home_lane: str = "photo"
+    home_detail: str = ""
 
 
 WORKSPACES = (
-    WorkspaceSpec("screening", "流星批量筛选", "时序分析 · RAW 预览 · 候选确认", "open_screening_workspace"),
+    WorkspaceSpec("screening", "流星批量筛选", "时序分析 · RAW 预览 · 候选确认", "open_screening_workspace",
+                  home_detail="整组找候选"),
     WorkspaceSpec("control_points", "Siril + PTGui 控制点", "整组照片匹配 · 已有工程追加 · 有序优先与全局补配", "open_control_points_workspace"),
-    WorkspaceSpec("alignment", "星空对齐", "独立镜头参数 · 16 位图层 · 对齐结果回载", "open_alignment_workspace"),
-    WorkspaceSpec("composite", "流星合成功能", "手绘蒙版 · 逐颗融合 · 原始像素导出", "show_composite_workspace"),
-    WorkspaceSpec("video", "视频动态", "流星慢放 · 时间曲线 · 高质量视频", "open_video_workspace"),
+    WorkspaceSpec("alignment", "星空对齐", "独立镜头参数 · 16 位图层 · 对齐结果回载", "open_alignment_workspace",
+                  home_detail="星点配准"),
+    WorkspaceSpec("composite", "流星合成功能", "手绘蒙版 · 逐颗融合 · 原始像素导出", "show_composite_workspace",
+                  home_detail="逐颗融合"),
+    WorkspaceSpec("video", "延时流星同屏", "单条延时视频 · 流星同屏效果", "open_video_workspace",
+                  home_lane="video", home_detail="延时照片视频"),
+    WorkspaceSpec("video_intervals", "视频流星剪辑", "实拍审核 · 变速剪辑 · 已选流星同屏", "open_video_interval_workspace",
+                  home_lane="video", home_detail="实拍视频"),
 )
 
 
@@ -43,7 +51,7 @@ class ToolGroup:
 
 
 TOOL_MENU = (
-    ToolGroup("meteor", "流星工具", "批量筛选、星空对齐、蒙版合成与视频动态", tuple(item for item in WORKSPACES if item.key != "control_points")),
+    ToolGroup("meteor", "流星工具", "批量筛选、星空对齐、蒙版合成与视频处理", tuple(item for item in WORKSPACES if item.key != "control_points")),
     ToolGroup("control_points", "控制点生成", "连接外部软件，为星野照片自动生成控制点", (WORKSPACES[1],)),
     ToolGroup("color", "色彩工具", "白平衡与中性色校正 · 保留完整像素精度", (
         WorkspaceSpec("white_balance", "白平衡与改机校准", "灰卡取样 · 机身／滤镜预设 · 整组 16 位导出", "open_white_balance_workspace"),
@@ -93,13 +101,14 @@ def tool_menu_button(parent, app):
     return button
 
 
-def settings_menu_button(parent):
-    button = ttk.Menubutton(parent, text="设置")
+def settings_menu_button(parent, label="设置", iconize=True):
+    button = ttk.Menubutton(parent, text=label)
     menu = tk.Menu(button, tearoff=False)
     owner = parent.winfo_toplevel()
     from runtime_log import install_log_access, toggle_runtime_log
-    install_log_access(owner, parent)
+    button._log_access_button = install_log_access(owner, parent)
     menu.add_command(label="外部软件与路径…", command=lambda: show_software_settings(owner))
+    menu.add_command(label="分析缓存…", command=lambda: show_cache_settings(owner))
     from workspace_help import TOPICS, show_help
     help_menu = tk.Menu(menu, tearoff=False)
     for topic in TOPICS:
@@ -109,9 +118,78 @@ def settings_menu_button(parent):
     from error_dialog import show_runtime_log
     menu.add_command(label="运行日志 · Ctrl+L", command=lambda: toggle_runtime_log(owner))
     button.configure(menu=menu)
-    from action_icons import iconize_actions
-    iconize_actions(button)
+    if iconize:
+        from action_icons import iconize_actions
+        iconize_actions(button)
     return button
+
+
+def show_cache_settings(parent):
+    """Manage the same optional cache used by the headless commands."""
+    from persistent_cache import configure, get_cache
+    from error_dialog import show_copyable_error
+    dialog = tk.Toplevel(parent)
+    dialog.title("设置 · 分析缓存")
+    dialog.transient(parent)
+    dialog.resizable(True, False)
+    dialog.geometry("700x320")
+    dialog.minsize(580, 300)
+    body = ttk.Frame(dialog, padding=16)
+    body.pack(fill="both", expand=True)
+    status = tk.StringVar()
+    ttk.Label(body, textvariable=status, wraplength=560, justify="left").pack(anchor="w", fill="x")
+    path = tk.StringVar(value=get_cache().stats()["path"])
+    row = ttk.Frame(body)
+    row.pack(fill="x", pady=(10, 6))
+    ttk.Entry(row, textvariable=path).pack(side="left", fill="x", expand=True)
+    ttk.Button(row, text="选择…", command=lambda: path.set(
+        filedialog.askdirectory(parent=dialog, title="选择缓存目录") or path.get())).pack(side="left", padx=(6, 0))
+    options = ttk.Frame(body)
+    options.pack(fill="x", pady=5)
+    max_mb = tk.StringVar(value=str(get_cache().settings["max_bytes"] // 1024 ** 2))
+    ttk.Label(options, text="额度 MiB").pack(side="left")
+    ttk.Entry(options, textvariable=max_mb, width=7).pack(side="left", padx=(6, 16))
+    disabled = tk.BooleanVar(value=get_cache().settings["disabled"])
+    ttk.Checkbutton(options, text="禁用", variable=disabled).pack(side="left")
+    note = tk.StringVar()
+    ttk.Label(body, textvariable=note, wraplength=560).pack(anchor="w", fill="x")
+
+    def refresh():
+        info = get_cache().stats()
+        mib = 1024 ** 2
+        reasons = {"ready": "可用", "disabled": "已禁用", "low_space": "空间不足，暂停写入",
+                   "low_space_readonly": "空间不足，只读（暂停写入）",
+                   "unsafe_path": "路径含链接", "foreign_directory": "目录含其他文件",
+                   "path_occupied": "路径被占用", "unsafe_database": "数据库路径不安全",
+                   "unavailable": "不可用"}
+        status.set(f"占用：{info['disk_bytes'] / mib:.1f} MiB / {info['budget_bytes'] / mib:.0f} MiB"
+                   f"    可用：{info.get('free_bytes', 0) / 1024 ** 3:.1f} GiB"
+                   f"    保留：{info['min_free_bytes'] / 1024 ** 3:.0f} GiB\n"
+                   f"条目：{info['entries']}    命中：{info['hits']}    跳过：{info['skips']}"
+                   f"    状态：{reasons.get(info['reason'], info['reason'])}\n目录：")
+
+    def save():
+        try:
+            configure(directory=path.get(), max_mb=int(max_mb.get()), disabled=disabled.get())
+            effective = get_cache().settings["max_bytes"] // 1024 ** 2
+            note.set(f"已保存，实际额度 {effective} MiB；系统盘最多 192 MiB。环境变量可覆盖此设置。")
+            refresh()
+        except (OSError, ValueError) as exc:
+            show_copyable_error("分析缓存", str(exc), parent=dialog)
+
+    def clear():
+        result = get_cache().clear()
+        note.set("已清空应用自有分析条目。" if result["cleared"]
+                 else "未能清空；请检查目录权限、缓存状态或切回原缓存目录。")
+        refresh()
+
+    footer = ttk.Frame(body)
+    footer.pack(fill="x", pady=(12, 0))
+    ttk.Button(footer, text="清理", command=clear).pack(side="left")
+    ttk.Button(footer, text="关闭", command=dialog.destroy).pack(side="right")
+    ttk.Button(footer, text="保存", command=save).pack(side="right", padx=6)
+    refresh()
+    return dialog
 
 
 def show_software_settings(parent, keys=None, required=False):
@@ -192,102 +270,9 @@ def require_software(parent, keys):
     return paths if all(paths.values()) else None
 
 
-@dataclass(frozen=True)
-class SoftwareSpec:
-    key: str
-    title: str
-    executables: tuple[str, ...]
-    candidates: tuple[str, ...] = ()
-
-
-SOFTWARE = (
-    SoftwareSpec("siril", "Siril CLI", ("siril-cli",), (r"C:\Program Files\Siril\bin\siril-cli.exe", r"C:\Program Files\Siril\siril-cli.exe", "/Applications/Siril.app/Contents/MacOS/siril-cli")),
-    SoftwareSpec("ptgui", "PTGui", ("PTGui", "ptgui"), (r"C:\Program Files\PTGui\PTGui.exe", "/Applications/PTGui Pro.app/Contents/MacOS/PTGui Pro")),
-    SoftwareSpec("ffmpeg", "FFmpeg", ("ffmpeg",)),
-)
-
-
-def settings_path() -> Path:
-    if sys.platform == "win32":
-        root = Path(os.environ.get("APPDATA", str(Path.home())))
-    elif sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
-    else:
-        root = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-    return root / "MeteorStudio" / "software.json"
-
-
-class SoftwareRegistry:
-    def __init__(self, path: Path | None = None, specs=SOFTWARE):
-        self.path = path or settings_path()
-        self.specs = {spec.key: spec for spec in specs}
-        self.paths = {}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                self.paths = {k: v for k, v in data.items() if isinstance(v, str)}
-        except (OSError, ValueError):
-            pass
-
-    def resolve(self, key: str) -> Path | None:
-        spec = self.specs[key]
-        # An explicit missing selection must be repaired, never silently replaced.
-        if self.paths.get(key):
-            selected = Path(self.paths[key])
-            return selected if selected.is_file() else None
-        bundled = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
-        candidates = [bundled / (name + (".exe" if sys.platform == "win32" else "")) for name in spec.executables]
-        candidates += [Path(p) for p in spec.candidates]
-        candidates += [Path(p) for name in spec.executables if (p := shutil.which(name))]
-        return next((p for p in candidates if p.is_file()), None)
-
-    def save(self, key: str, path: str) -> None:
-        if key not in self.specs:
-            raise ValueError(f"未知软件：{key}")
-        if path and not Path(path).is_file():
-            raise ValueError("请选择有效的程序文件")
-        updated = dict(self.paths, **{key: path})
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(self.path)
-        self.paths = updated
+from software_registry import SOFTWARE, SoftwareSpec, SoftwareRegistry, settings_path
 
 
 def build_home(app, menu_path=()) -> ttk.Frame:
-    """Keep categories visible, with one-click access to every workspace."""
-    home = ttk.Frame(app, padding=24)
-    navigation = ttk.Frame(home)
-    navigation.pack(fill="x", pady=(0, 18))
-    ttk.Label(navigation, text=PRODUCT_NAME, style="Hero.TLabel").pack(side="left")
-    settings_menu_button(navigation).pack(side="right")
-    cards = ttk.Frame(home)
-    cards.pack(fill="x")
-    home.tool_buttons = {}
-    for index, group in enumerate(TOOL_MENU):
-        card = ttk.LabelFrame(cards, text=group.title, padding=14)
-        card.grid(row=index // 2, column=index % 2, sticky="nsew", padx=5, pady=7)
-        for tool_index, (spec, path) in enumerate(iter_tools(group.children, (group.key,))):
-            button = ttk.Button(card, text=spec.title, command=lambda item=spec, category=path: app.navigate_tool(item, category))
-            button.grid(row=0, column=tool_index, padx=6, pady=6)
-            home.tool_buttons[spec.key] = button
-    for col in range(2):
-        cards.columnconfigure(col, weight=1, uniform="tool")
-    home.recent_project_buttons = []
-    recent = app._recent_project_paths()[:4]
-    if recent:
-        section = ttk.LabelFrame(home, text="最近项目", padding=12)
-        section.pack(fill="x", pady=(16, 0))
-        for index, path in enumerate(recent):
-            button = ttk.Button(
-                section, text=f"{path.name}  ·  {path.parent.name}",
-                command=lambda selected=path: app._load_project_path(selected),
-            )
-            button._keep_text_action = True
-            button.grid(row=index // 2, column=index % 2, sticky="ew", padx=5, pady=4)
-            home.recent_project_buttons.append(button)
-        section.columnconfigure(0, weight=1)
-        section.columnconfigure(1, weight=1)
-    from action_icons import iconize_actions
-    iconize_actions(home)
-    return home
+    from home_launcher import build_home as build_launcher
+    return build_launcher(app, TOOL_MENU, settings_menu_button)

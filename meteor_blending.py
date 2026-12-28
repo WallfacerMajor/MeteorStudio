@@ -13,6 +13,12 @@ BLEND_MODES = ('线性减淡（添加）', '滤色')
 def blend_kind(mode):
     if mode in ('滤色', 'screen'):
         return 'screen'
+    # "自然融合" is the current project/UI default. It has always meant an
+    # isolated meteor signal with a gentle screen merge, but falling through to
+    # the historical maximum-lighten branch silently made it a hard paste.
+    # Keep that old behaviour available only under explicit legacy names.
+    if mode in ('自然融合', 'natural'):
+        return 'screen'
     if mode in ('线性减淡（添加）', '线性减淡(添加)', 'add', 'linear_dodge'):
         return 'add'
     return 'legacy'
@@ -43,6 +49,10 @@ def remove_mask_stars(patch, alpha, points, width, strength):
     amount = float(np.clip(strength/100., 0, 1))
     if amount == 0 or min(patch.shape[:2]) < 5 or len(points) < 2:
         return patch
+    # A grayscale/mask ROI is a valid local source too.  Repair internally in
+    # HxWx1 form, then restore its original dimensionality for callers.
+    single_channel = patch.ndim == 2
+    working_patch = patch[..., None] if single_channel else patch
     digest=hashlib.blake2b(digest_size=20)
     for array in (patch,alpha,np.asarray(points,dtype=np.float64)):
         contiguous=np.ascontiguousarray(array)
@@ -55,7 +65,7 @@ def remove_mask_stars(patch, alpha, points, width, strength):
         repaired=_star_repairs.get(key,missing)
         if repaired is not missing:_star_repairs.move_to_end(key)
     if repaired is missing:
-        repaired=_repair_mask_stars(patch,alpha,points,width)
+        repaired=_repair_mask_stars(working_patch,alpha,points,width)
         size=0 if repaired is None else repaired.nbytes
         global _star_repairs_bytes
         if size<=_STAR_REPAIR_BUDGET:
@@ -68,8 +78,9 @@ def remove_mask_stars(patch, alpha, points, width, strength):
                     if removed is not None:_star_repairs_bytes-=removed.nbytes
     if repaired is None:return patch
     maximum=65535. if patch.dtype==np.uint16 else 255.
-    rgb=patch.astype(np.float32)/maximum
-    return np.clip((rgb+(repaired-rgb)*amount)*maximum,0,maximum).astype(patch.dtype)
+    rgb=working_patch.astype(np.float32)/maximum
+    result=np.clip((rgb+(repaired-rgb)*amount)*maximum,0,maximum).astype(patch.dtype)
+    return result[...,0] if single_channel else result
 
 
 def _repair_mask_stars(patch, alpha, points, width):
@@ -116,5 +127,5 @@ def _repair_mask_stars(patch, alpha, points, width):
     if not np.any(stars):
         return None
     repaired = np.stack([cv2.inpaint(rgb[...,c], stars, max(2, radius), cv2.INPAINT_NS)
-                         for c in range(3)], axis=2)
+                         for c in range(rgb.shape[2])], axis=2)
     return repaired

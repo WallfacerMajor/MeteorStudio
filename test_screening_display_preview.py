@@ -1,24 +1,14 @@
-"""Display-only RAW tone and delayed Tk viewport regressions."""
-import json
-import os
-import queue
+"""Display-only RAW tone and decode regressions."""
 import tempfile
-import threading
-import time
-import tkinter as tk
 import unittest
-from collections import OrderedDict
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import cv2
 import numpy as np
 import tifffile
 
-from meteor_screening import (
-    MeteorScreeningWindow, ScreeningResult, match_screening_display_tone,
-    read_screening_display_image, read_screening_image,
+from meteor_screening_core import (
+    match_screening_display_tone, read_screening_display_image, read_screening_image,
 )
 
 
@@ -33,7 +23,7 @@ class ScreeningDisplayToneTests(unittest.TestCase):
                 return np.full((24, 36, 3), 12000 if kwargs['output_bps'] == 16 else 120,
                                np.uint16 if kwargs['output_bps'] == 16 else np.uint8)
         reference = np.full((12, 18, 3), 45, np.uint8)
-        with patch('meteor_screening.rawpy.imread', return_value=Raw()):
+        with patch('meteor_screening_core.rawpy.imread', return_value=Raw()):
             display = read_screening_display_image(Path('frame.arw'), reference)
             analysis = read_screening_image(Path('frame.arw'), None)
         self.assertEqual(display.dtype, np.uint8)
@@ -59,50 +49,6 @@ class ScreeningDisplayToneTests(unittest.TestCase):
             path = Path(folder) / 'meteor.tif'
             tifffile.imwrite(path, np.arange(60 * 90 * 3, dtype=np.uint16).reshape(60, 90, 3))
             np.testing.assert_array_equal(read_screening_display_image(path), read_screening_image(path, None))
-
-    def test_display_cache_does_not_replace_analysis_pixels(self):
-        analysis = np.full((24, 36, 3), 120, np.uint8)
-        camera = np.full((24, 36, 3), 45, np.uint8)
-        window = SimpleNamespace(preview_cache=OrderedDict([('raw', analysis)]),
-                                 preview_cache_bytes=analysis.nbytes, preview_cache_budget=1 << 20,
-                                 display_preview_cache=OrderedDict(), preview_path='raw',
-                                 use_original_preview=SimpleNamespace(get=lambda: False))
-        MeteorScreeningWindow._store_proxy_preview(window, 'raw', camera)
-        self.assertIs(window.preview_cache['raw'], analysis)
-        self.assertIs(MeteorScreeningWindow._source_preview(window), camera)
-
-    def test_full_preview_callback_preserves_zoom_and_pan(self):
-        messages = queue.Queue()
-        image = np.zeros((48, 72, 3), np.uint8)
-        messages.put(('full_preview', 2, 'source', 'frame.arw', image))
-        window = SimpleNamespace(work_queue=messages, analysis_generation=2,
-                                 source_dir=SimpleNamespace(get=lambda: 'source'), files=[Path('frame.arw')],
-                                 full_preview_loading={'frame.arw'}, full_preview_active_path='frame.arw',
-                                 preview_path='frame.arw', use_original_preview=SimpleNamespace(get=lambda: True),
-                                 preview_zoom=2.3, preview_pan_x=31.0, preview_pan_y=-25.0,
-                                 _store_full_preview=MagicMock(), _rebuild_preview_overlay=MagicMock(),
-                                 status=SimpleNamespace(set=MagicMock()), winfo_exists=lambda: False)
-        MeteorScreeningWindow._poll_queue(window)
-        self.assertEqual((window.preview_zoom, window.preview_pan_x, window.preview_pan_y), (2.3, 31.0, -25.0))
-        window._rebuild_preview_overlay.assert_called_once()
-
-    def test_full_decode_failure_keeps_camera_frame_and_viewport(self):
-        output = queue.Queue()
-        output.put(('full_preview_error', 2, 'source', 'frame.arw', 'synthetic failure'))
-        value = {'enabled': True}
-        camera = np.full((24, 36, 3), 45, np.uint8)
-        window = SimpleNamespace(work_queue=output, analysis_generation=2,
-                                 source_dir=SimpleNamespace(get=lambda: 'source'), full_preview_loading={'frame.arw'},
-                                 full_preview_active_path='frame.arw', preview_path='frame.arw',
-                                 use_original_preview=SimpleNamespace(get=lambda: value['enabled'], set=lambda enabled: value.update(enabled=enabled)),
-                                 preview_cache=OrderedDict([('frame.arw', np.full_like(camera, 120))]),
-                                 display_preview_cache=OrderedDict([('frame.arw', camera)]),
-                                 preview_zoom=2.3, preview_pan_x=31.0, preview_pan_y=-25.0,
-                                 _rebuild_preview_overlay=MagicMock(), status=SimpleNamespace(set=MagicMock()), winfo_exists=lambda: False)
-        MeteorScreeningWindow._poll_queue(window)
-        self.assertIs(MeteorScreeningWindow._source_preview(window), camera)
-        self.assertEqual((window.preview_zoom, window.preview_pan_x, window.preview_pan_y), (2.3, 31.0, -25.0))
-
 
 if __name__ == '__main__':
     unittest.main()

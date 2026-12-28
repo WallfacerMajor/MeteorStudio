@@ -26,24 +26,6 @@ def settings(**changes):
 
 
 class LightPollutionTests(unittest.TestCase):
-    def test_real_tk_workflow(self):
-        import gc
-        import tkinter as tk
-        from light_pollution_workspace import LightPollutionWindow
-        from light_pollution_smoke import exercise_light_pollution
-        from toolbox_smoke import pump
-        root = tk.Tk()
-        root.withdraw()
-        window = LightPollutionWindow(root)
-        try:
-            exercise_light_pollution(root, window)
-        finally:
-            window._request_close()
-            pump(root, 1.4)
-            root.destroy()
-            del root, window
-            gc.collect()
-
     def test_gradient_recovery_and_star_signal(self):
         image = fixture()
         model = estimate(image, settings(), Token())

@@ -20,6 +20,7 @@ import threading
 from numpy.typing import DTypeLike, NDArray
 
 import logging
+import time
 from pathlib import Path
 
 BaseMetLog = logging.Logger
@@ -75,7 +76,7 @@ SUPPORTED_INPUT_COLOR_ORDERS = {"rgb", "bgr"}
 
 DEVICE_MAPPING: dict[str, list[str]] = {
     "cpu": ["CPUExecutionProvider"],
-    "dml": ["DmlExecutionProvider"],
+    "dml": ["DmlExecutionProvider", "CPUExecutionProvider"],
     "cuda": ["CUDAExecutionProvider"],
     DEFAULT_STR: ort.get_available_providers(),
     "coreml": ["CoreMLExecutionProvider"]
@@ -113,7 +114,8 @@ def _xyxy_to_tlwh(boxes: NDArray[np.float64]) -> NDArray[np.float64]:
 def _class_aware_nms(boxes_tlwh: NDArray[np.float64],
                      class_scores: NDArray[np.float64],
                      score_threshold: float,
-                     nms_threshold: float) -> NDArray[np.intp]:
+                     nms_threshold: float, *,
+                     empty_scores_checked: bool = False) -> NDArray[np.intp]:
     """Run class-aware OpenCV NMS on top-left xywh boxes."""
     if len(boxes_tlwh) != len(class_scores):
         raise ValueError("boxes_tlwh and class_scores must have the same length")
@@ -121,6 +123,35 @@ def _class_aware_nms(boxes_tlwh: NDArray[np.float64],
         return np.empty(0, dtype=np.intp)
     if class_scores.ndim != 2 or class_scores.shape[1] == 0:
         raise ValueError("class_scores must have shape (n, num_classes)")
+
+    if not empty_scores_checked and _all_scores_below_nms_threshold(class_scores, score_threshold):
+        return np.empty(0, dtype=np.intp)
+
+    # OpenCV 4.12.0 computes a class offset from *all* boxes before NMS.
+    # That offset is always zero for class 0. Only in that case can rows
+    # definitely below its float32 score gate be removed without changing
+    # any surviving box, score order, or overlap. Keep small merged sets on
+    # the original path so the proof checks do not cost more than conversion.
+    if (cv2.__version__ == "4.12.0" and len(boxes_tlwh) >= 128
+            and boxes_tlwh.ndim == 2 and boxes_tlwh.shape[1] == 4
+            and boxes_tlwh.dtype == np.float32
+            and np.isfinite(score_threshold) and 0 <= score_threshold < np.finfo(np.float32).max
+            and np.isfinite(nms_threshold) and nms_threshold >= 0
+            and np.isfinite(class_scores).all() and np.isfinite(boxes_tlwh).all()):
+        lower = np.nextafter(np.float32(score_threshold), np.float32(-np.inf))
+        possible = np.flatnonzero(np.max(class_scores, axis=1) >= lower)
+        if (0 < len(possible) < len(boxes_tlwh)
+                and not np.any(np.argmax(class_scores[possible], axis=1))):
+            possible_scores = np.max(class_scores[possible], axis=1)
+            local_selected = cv2.dnn.NMSBoxesBatched(
+                bboxes=boxes_tlwh[possible].tolist(),
+                scores=possible_scores.tolist(),
+                class_ids=[0] * len(possible),
+                score_threshold=score_threshold,
+                nms_threshold=nms_threshold)
+            local_selected = np.asarray(local_selected, dtype=np.intp).reshape(-1)
+            selected = possible[local_selected]
+            return selected[np.argsort(possible_scores[local_selected])[::-1]]
 
     class_ids = np.argmax(class_scores, axis=1)
     scores = np.max(class_scores, axis=1)
@@ -134,6 +165,19 @@ def _class_aware_nms(boxes_tlwh: NDArray[np.float64],
     return selected[np.argsort(scores[selected])[::-1]]
 
 
+def _all_scores_below_nms_threshold(class_scores: np.ndarray,
+                                    score_threshold: float) -> bool:
+    """Conservatively prove OpenCV's float32 score gate rejects every box."""
+    if class_scores.ndim != 2 or not class_scores.shape[1] or not class_scores.size:
+        return False
+    if not np.isfinite(class_scores).all():
+        return False
+    # OpenCV converts the Python threshold to float32. Leave values on or
+    # close to that boundary to the original NMS call, including NaNs.
+    lower = np.nextafter(np.float32(score_threshold), np.float32(-np.inf))
+    return bool(np.max(class_scores) < lower)
+
+
 class Backend(metaclass=ABCMeta):
 
     @abstractmethod
@@ -142,7 +186,8 @@ class Backend(metaclass=ABCMeta):
                  dtype: DTypeLike,
                  warmup: bool,
                  providers_key: Optional[str] = None,
-                 logger: Optional[BaseMetLog] = None) -> None:
+                 logger: Optional[BaseMetLog] = None, *,
+                 profile_prefix: str | None = None) -> None:
         pass
 
     @property
@@ -171,7 +216,8 @@ class ONNXBackend(Backend):
                  dtype: DTypeLike,
                  warmup: bool,
                  providers_key: Optional[str] = None,
-                 logger: Optional[BaseMetLog] = None) -> None:
+                 logger: Optional[BaseMetLog] = None, *,
+                 profile_prefix: str | None = None) -> None:
         f"""Init a ONNXBackend that use onnxruntime as backend, supporting onnx format weight.
         Args:
             weight_path (str): /path/to/the/weight/file.
@@ -204,8 +250,22 @@ class ONNXBackend(Backend):
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
         options.log_severity_level = 3
+        if profile_prefix is not None:
+            options.enable_profiling = True
+            options.profile_file_prefix = profile_prefix
+        if providers_key == "dml":
+            # DirectML requires sequential execution without ORT's memory
+            # pattern allocator. Configure it here so a native DML model can
+            # be constructed and warmed without first building a CPU model.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.model_session = ort.InferenceSession(self.weight_path, sess_options=options,
                                                   providers=providers)
+        if providers_key == "dml":
+            # The application owns fallback and reports the actual provider.
+            # Keep CPU available for individual ONNX nodes, while surfacing
+            # session failures for the caller to retry.
+            self.model_session.disable_fallback()
         self.shapes: list[list[int]] = [
             x.shape for x in self.model_session.get_inputs()
         ]
@@ -260,6 +320,7 @@ class ONNXBackend(Backend):
                     f"Failed to acquire lock for model {self.weight_path} within {LOCK_TIMEOUT} seconds.")
             return None
         try:
+            started = time.monotonic()
             if self.single_input:
                 return self.model_session.run(None, {self.input_name[0]: x})
 
@@ -268,6 +329,8 @@ class ONNXBackend(Backend):
                 for name, tensor in zip(self.input_name, x)
             })
         finally:
+            self.run_seconds = getattr(self, "run_seconds", 0.0) + time.monotonic() - started
+            self.run_count = getattr(self, "run_count", 0) + 1
             self._global_lock.release()
 
 
@@ -285,7 +348,8 @@ class YOLOModel(object):
                  hw_tolerance: float = 0.2,
                  providers_key: Optional[str] = None,
                  input_color_order: str = "rgb",
-                 logger: BaseMetLog = logger) -> None:
+                 logger: BaseMetLog = logger, *,
+                 profile_prefix: str | None = None) -> None:
         r"""Init a YOLOModel that handles YOLO-like inputs and outputs.
 
         Args:
@@ -348,7 +412,8 @@ class YOLOModel(object):
                                                 self.dtype,
                                                 warmup,
                                                 providers_key,
-                                                logger=self.logger)
+                                                logger=self.logger,
+                                                profile_prefix=profile_prefix)
         self.logger.info(
             f"Sucessfully load {self.weight_path} on device= {self.backend.device} with Warmup={warmup}."
         )
@@ -394,6 +459,7 @@ class YOLOModel(object):
         x = (x.transpose(2, 0, 1))[None, ...]
         raw_output = self.backend.forward(x)
         if raw_output is None:
+            self.last_forward_complete = False
             # backend failed to acquire its lock in time; skip this input
             # instead of crashing, so the caller can keep running.
             self.logger.warning(
@@ -409,9 +475,13 @@ class YOLOModel(object):
         joint_scores: NDArray[np.float64] = np.einsum(
             "ab,a->ab", results[:, 5:], objectness)
         if self.nms:
-            boxes_tlwh = _cxcywh_to_tlwh(results[:, :4])
-            selected = _class_aware_nms(boxes_tlwh, joint_scores,
-                                        self.pos_thre, self.nms_thre)
+            if _all_scores_below_nms_threshold(joint_scores, self.pos_thre):
+                selected = np.empty(0, dtype=np.intp)
+            else:
+                boxes_tlwh = _cxcywh_to_tlwh(results[:, :4])
+                selected = _class_aware_nms(boxes_tlwh, joint_scores,
+                                            self.pos_thre, self.nms_thre,
+                                            empty_scores_checked=True)
             results = results[selected]
             joint_scores = joint_scores[selected]
 
@@ -448,6 +518,7 @@ class YOLOModel(object):
         h, w, c = x.shape
         assert h > 0 and w > 0 and c == self.c, f"input array shapemust be valid, got {x.shape}."
         assert x.dtype == np.uint8, f"input array must be uint8, got {x.dtype}."
+        self.last_forward_complete = True
 
         # Public image inputs follow the project's OpenCV BGR convention.
         # Convert once before any multi-scale partitioning when the model was
@@ -460,7 +531,14 @@ class YOLOModel(object):
 
         # 预处理：转换为dtype并归一化[0,1]范围。
         # TODO: 未兼容INT8场合。
-        x = np.ascontiguousarray(x, dtype=self.dtype) / 255
+        if self.dtype == np.float32:
+            # Conversion always owns a new buffer for uint8 inputs. Normalize
+            # that buffer in place so full-frame multiscale inference does not
+            # keep a second float32 image alive until the next allocation.
+            x = np.ascontiguousarray(x, dtype=np.float32)
+            np.divide(x, 255, out=x)
+        else:
+            x = np.ascontiguousarray(x, dtype=self.dtype) / 255
 
         if self.multiscale_pred == 0:
             result_pos, joint_scores = self._forward(x)
@@ -519,6 +597,7 @@ class YOLOModel(object):
                         result_joint_scores.append(clip_joint_scores)
         except Exception as e:
             # 异常跳过
+            self.last_forward_complete = False
             logger.error(
                 f"Exception {e.__repr__()} encountered with calling {self.__class__.__name__}. "
                 f"Results of this frame could be lost...")

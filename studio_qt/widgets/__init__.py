@@ -1,0 +1,1 @@
+"""Shared Qt workbench widgets."""

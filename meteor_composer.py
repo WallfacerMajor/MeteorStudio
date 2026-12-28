@@ -1,17 +1,37 @@
 from __future__ import annotations
+# PyInstaller's spawn worker must branch before GUI and model imports. This
+# also keeps the packaged SkySeg child from opening another application window.
+import multiprocessing as _meteor_multiprocessing
+_meteor_multiprocessing.freeze_support()
+import os as _meteor_os
+if __name__ == "__mp_main__":
+    # Spawn imports this module before calling the child target. Keep NumPy's
+    # OpenBLAS reservation local to the named SkySeg process.
+    from skyseg_child_env import configure_skyseg_child_openblas
+    configure_skyseg_child_openblas()
+if __name__ == "__main__" and _meteor_os.environ.get("METEOR_SKYSEG_PROCESS_SMOKE_REPORT"):
+    from screening_skyseg_process import run_packaged_smoke
+    raise SystemExit(run_packaged_smoke(
+        _meteor_os.environ["METEOR_SKYSEG_PROCESS_SMOKE_REPORT"],
+        _meteor_os.environ["METEOR_SKYSEG_PROCESS_SMOKE_INPUT"],
+    ))
 from meteor_blending import BLEND_MODES, blend_kind, blend_signal, remove_mask_stars
 from meteor_stroke_groups import connected_components_for_paints, directly_touching_paints, union_group_mask
 
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import uuid
 import time
 import traceback
 import gc
+import tempfile
+import weakref
 from collections import OrderedDict, deque
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dataclasses import dataclass, asdict, replace
@@ -26,8 +46,9 @@ import tifffile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps, ImageTk
+from incremental_parameters import NO_VISIBLE_PIXEL_UPDATE
 from alignment_workspace import open_alignment_workspace
-from meteor_screening import open_screening_workspace, estimate_star_sky_mask
+from meteor_screening import open_screening_workspace
 from video_meteor import open_video_workspace
 from platform_utils import open_folder
 from error_dialog import show_copyable_error, show_runtime_log
@@ -36,6 +57,7 @@ from meteor_detection import (
     ML_FEATURE_NAMES,
     calibrate_secondary_candidate_scores,
     candidate_feature_vector,
+    fixed_position_repeat_ids,
     predict_gradient_boosting,
     prepare_ml_maps,
 )
@@ -47,2416 +69,9 @@ from ui_theme import apply_theme
 
 APP_NAME = PRODUCT_NAME
 APP_VERSION = "0.3.5"
-PROJECT_VERSION = 29
-TIFF_SUFFIXES = {".tif", ".tiff"}
-EDIT_HISTORY_LIMIT = 100
-# OpenCV's LSD backend can throw an opaque C++ exception when many independent
-# detector instances enter it concurrently. Frame preprocessing remains fully
-# parallel; only this native detector is bounded. A semaphore is portable and
-# avoids relying on backend-specific OpenCV thread settings.
-_LSD_DETECT_LIMIT = threading.BoundedSemaphore(4)
-
-
-def preview_memory_budgets() -> tuple[int, int, int]:
-    """Choose bounded caches from currently available RAM, not image count."""
-    available = int(psutil.virtual_memory().available)
-    display = int(np.clip(available * 0.12, 512 << 20, 1536 << 20))
-    precision = int(np.clip(available * 0.07, 384 << 20, 1024 << 20))
-    viewport = int(np.clip(available * 0.02, 96 << 20, 256 << 20))
-    return display, precision, viewport
-
-
-def ordered_prefetch(items: Iterable, loader, workers: int = 2):
-    """Yield in source order while decoding a bounded number of future items."""
-    sequence = iter(items)
-    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="meteor-pipeline") as pool:
-        pending = deque()
-        for _ in range(max(1, workers)):
-            try:
-                item = next(sequence)
-            except StopIteration:
-                break
-            pending.append((item, pool.submit(loader, item)))
-        while pending:
-            item, future = pending.popleft()
-            try:
-                following = next(sequence)
-            except StopIteration:
-                following = None
-            if following is not None:
-                pending.append((following, pool.submit(loader, following)))
-            yield item, future.result()
-
-
-@dataclass
-class Stroke:
-    points: list[tuple[float, float]]
-    width: int
-    feather: int
-    erase: bool = False
-    locked: bool = False
-    auto_score: int | None = None
-    offset_x: float = 0.0
-    offset_y: float = 0.0
-    rotation: float = 0.0
-    length_scale: float = 1.0
-    width_scale: float = 1.0
-    opacity: float = 1.0
-    brightness_override: float | None = None
-    background_cleanup_override: float | None = None
-    saturation_override: float | None = None
-    preserve_brightness_override: bool | None = None
-    match_exposure_override: bool | None = None
-    blend_mode_override: str | None = None
-    auto_blend_enabled: bool = True
-    auto_strength: str = "标准"
-    auto_black_point: float | None = None
-    auto_cleanup: float | None = None
-    auto_brightness: float | None = None
-    auto_feather: int | None = None
-    # A deliberate brush/slider feather wins over automatic mask expansion.
-    # Missing in older projects means keep their existing rendered appearance.
-    feather_manual: bool = False
-    # Pixel source used by this meteor.  Geometry remains independent, so a
-    # meteor extracted from the untouched frame can still be moved onto the
-    # aligned clean-base canvas without forcing its neighbours back to raw.
-    source_mode: str = "aligned"
-    star_removal: float = 0.0
-    mask_choke: float = 0.0
-    black_point_override: float | None = None
-    group_id: str | None = None
-    group_pivot_x: float | None = None
-    group_pivot_y: float | None = None
-    group_axis_angle: float | None = None
-    # A destination-space circular brush becomes an ellipse in source space
-    # when its meteor is stretched.  This optional inverse linear transform
-    # preserves the circular footprint after the group's forward transform.
-    brush_shape: tuple[float, float, float, float] | None = None
-
-
-# New meteors receive modest off-axis star cleanup. Keep Stroke's neutral
-# default and project-load fallback at zero so existing saved work stays exact.
-NEW_METEOR_STAR_REMOVAL = 40.0
-
-
-def alignment_tracks_to_strokes(
-    tracks: list[dict], width: int, height: int, source_mode: str = "aligned",
-) -> list[Stroke]:
-    """Convert screening tracks carried by alignment into locked meteor masks."""
-    result = []
-    mask_width = max(12, round(min(width, height) * 0.004))
-    feather = max(6, round(mask_width * 0.55))
-    for track in tracks:
-        start = track.get("aligned_start_normalized") or track.get("start_normalized")
-        end = track.get("aligned_end_normalized") or track.get("end_normalized")
-        if not (
-            isinstance(start, (list, tuple)) and isinstance(end, (list, tuple))
-            and len(start) == 2 and len(end) == 2
-        ):
-            continue
-        points = [
-            (float(start[0]), float(start[1])),
-            (float(end[0]), float(end[1])),
-        ]
-        result.append(Stroke(
-            points, width=mask_width, feather=feather, locked=True,
-            auto_score=int(track.get("score", 100)), source_mode=source_mode,
-            star_removal=NEW_METEOR_STAR_REMOVAL,
-        ))
-    return result
-
-
-def normalized_source_mode(stroke: Stroke) -> str:
-    return "original" if stroke.source_mode == "original" else "aligned"
-
-
-def stroke_is_transformed(stroke: Stroke, tolerance: float = 1e-4) -> bool:
-    """Return whether a meteor has a non-default geometric transform."""
-    return (
-        abs(float(stroke.offset_x)) > tolerance
-        or abs(float(stroke.offset_y)) > tolerance
-        or abs(float(stroke.rotation)) > tolerance
-        or abs(float(stroke.length_scale) - 1.0) > tolerance
-        or abs(float(stroke.width_scale) - 1.0) > tolerance
-    )
-
-
-def reset_stroke_geometry(stroke: Stroke) -> None:
-    """Restore only geometry; keep mask, opacity, and per-meteor adjustments."""
-    stroke.offset_x = 0.0
-    stroke.offset_y = 0.0
-    stroke.rotation = 0.0
-    stroke.length_scale = 1.0
-    stroke.width_scale = 1.0
-
-
-def scaled_stroke_copy(stroke: Stroke, scale: float) -> Stroke:
-    """Scale pixel-valued mask fields while retaining every object/group field."""
-    return replace(
-        stroke, points=stroke.points.copy(),
-        width=max(1, int(round(stroke.width * scale))),
-        feather=max(0, int(round(stroke.feather * scale))),
-        offset_x=stroke.offset_x * scale, offset_y=stroke.offset_y * scale,
-        auto_feather=(None if stroke.auto_feather is None else
-                      max(1, int(round(stroke.auto_feather * scale)))),
-    )
-
-
-def valid_brush_shape(value) -> tuple[float, float, float, float] | None:
-    """Ignore malformed saved matrices rather than allocating an unbounded ROI."""
-    if value is None:
-        return None
-    try:
-        matrix = np.asarray(value, np.float64).reshape(2, 2)
-        singular = np.linalg.svd(matrix, compute_uv=False)
-        if np.isfinite(matrix).all() and np.all((singular >= 0.05) & (singular <= 20.0)):
-            return tuple(float(v) for v in matrix.flat)
-    except (ValueError, TypeError, np.linalg.LinAlgError):
-        pass
-    return None
-
-
-def brush_shape_extent(stroke: Stroke) -> float:
-    matrix = valid_brush_shape(stroke.brush_shape)
-    return max(1.0, float(np.linalg.norm(np.asarray(matrix).reshape(2, 2), ord=2))) if matrix else 1.0
-
-
-def active_stroke_keys(
-    strokes: dict[str, list[Stroke]], pairs: dict[str, Path],
-) -> list[str]:
-    """Return only marked sources that belong to the current input pairing.
-
-    Autosave intentionally remembers masks from earlier batches.  Those masks
-    must remain recoverable, but they must never leak into preview or export
-    after the user selects a different source set and clean base.
-    """
-    return [key for key, values in strokes.items() if values and key in pairs]
-
-
-def normalize_array(array: np.ndarray) -> np.ndarray:
-    if array.ndim == 2:
-        array = np.repeat(array[..., None], 3, axis=2)
-    if array.ndim == 3 and array.shape[0] in (3, 4) and array.shape[-1] not in (3, 4):
-        array = np.moveaxis(array, 0, -1)
-    if array.ndim != 3 or array.shape[-1] not in (3, 4):
-        raise ValueError(f"不支持的图像数组形状：{array.shape}")
-    return array[..., :3]
-
-
-def read_image(path: Path) -> np.ndarray:
-    if path.suffix.lower() in TIFF_SUFFIXES:
-        try:
-            return normalize_array(tifffile.imread(path))
-        except ValueError as exc:
-            if "requires the 'imagecodecs' package" not in str(exc):
-                raise
-            # OpenCV ships a TIFF decoder for common compressed camera/export
-            # files. Preserve native 16-bit pixels and convert its BGR order to
-            # the RGB order returned by tifffile.
-            decoded = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-            if decoded is None:
-                raise exc
-            if decoded.ndim == 3 and decoded.shape[-1] == 3:
-                decoded = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
-            elif decoded.ndim == 3 and decoded.shape[-1] == 4:
-                decoded = cv2.cvtColor(decoded, cv2.COLOR_BGRA2RGBA)
-            return normalize_array(decoded)
-    with Image.open(path) as image:
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        return np.asarray(image)
-
-
-def to_uint16(array: np.ndarray) -> np.ndarray:
-    if array.dtype == np.uint16:
-        return array.copy()
-    if array.dtype == np.uint8:
-        return array.astype(np.uint16) * 257
-    if np.issubdtype(array.dtype, np.floating):
-        maximum = float(np.nanmax(array))
-        if not np.isfinite(maximum):
-            raise ValueError("图像没有有效像素")
-        normalized_linear = maximum <= 1.5
-        output = np.empty(array.shape, dtype=np.uint16)
-        pixels_per_row = int(np.prod(array.shape[1:])) if array.ndim > 1 else 1
-        rows_per_chunk = max(1, 4_000_000 // max(1, pixels_per_row))
-        # Work in bounded row chunks: a 7952×5304 float TIFF is ~500 MB, and a
-        # whole-frame gamma expression would temporarily allocate several copies.
-        for start in range(0, array.shape[0], rows_per_chunk):
-            stop = min(array.shape[0], start + rows_per_chunk)
-            chunk = np.asarray(array[start:stop], dtype=np.float32).copy()
-            np.nan_to_num(chunk, copy=False, nan=0.0, posinf=1.0 if normalized_linear else 65535.0, neginf=0.0)
-            if normalized_linear:
-                np.clip(chunk, 0.0, 1.0, out=chunk)
-                low = chunk <= 0.0031308
-                chunk[low] *= 12.92
-                high = ~low
-                chunk[high] = 1.055 * np.power(chunk[high], 1.0 / 2.4) - 0.055
-                chunk *= 65535.0
-            else:
-                np.clip(chunk, 0.0, 65535.0, out=chunk)
-            output[start:stop] = chunk.astype(np.uint16)
-        return output
-    result = array.astype(np.float32)
-    return np.nan_to_num(result, nan=0.0, posinf=65535.0, neginf=0.0).clip(0, 65535).astype(np.uint16)
-
-
-def read_uint16_pair(first: Path, second: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Decode two independent layers concurrently without decoding duplicates."""
-    if first == second:
-        image = to_uint16(read_image(first))
-        return image, image
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="meteor-decode") as pool:
-        future_first = pool.submit(lambda: to_uint16(read_image(first)))
-        future_second = pool.submit(lambda: to_uint16(read_image(second)))
-        return future_first.result(), future_second.result()
-
-
-def place_source_on_canvas(image: np.ndarray, target_height: int, target_width: int) -> np.ndarray:
-    """Centre an untouched camera frame on a PTGui canvas without stretching it."""
-    height, width = image.shape[:2]
-    if (height, width) == (target_height, target_width):
-        return image
-    scale = min(1.0, target_width / max(1, width), target_height / max(1, height))
-    if scale < 1.0:
-        placed = cv2.resize(
-            image,
-            (max(1, round(width * scale)), max(1, round(height * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-    else:
-        placed = image
-    canvas = np.zeros((target_height, target_width, *placed.shape[2:]), dtype=placed.dtype)
-    y0 = max(0, (target_height - placed.shape[0]) // 2)
-    x0 = max(0, (target_width - placed.shape[1]) // 2)
-    canvas[y0:y0 + placed.shape[0], x0:x0 + placed.shape[1]] = placed
-    return canvas
-
-
-def image_info(path: Path) -> tuple[int, int, str, int]:
-    if path.suffix.lower() in TIFF_SUFFIXES:
-        with tifffile.TiffFile(path) as tif:
-            page = tif.pages[0]
-            shape = page.shape
-            dtype = np.dtype(page.dtype)
-        if len(shape) == 2:
-            height, width = shape
-            channels = 1
-        elif shape[-1] in (3, 4):
-            height, width, channels = shape
-        elif shape[0] in (3, 4):
-            channels, height, width = shape
-        else:
-            raise ValueError(f"无法识别 TIFF 尺寸：{shape}")
-        return width, height, str(dtype), channels
-    with Image.open(path) as image:
-        image = ImageOps.exif_transpose(image)
-        width, height = image.size
-        return width, height, image.mode, len(image.getbands())
-
-
-def atomic_write_tiff(path: Path, array: np.ndarray) -> None:
-    temp = path.with_name(path.stem + ".writing" + path.suffix)
-    tifffile.imwrite(temp, array, photometric="rgb", compression="deflate")
-    with tifffile.TiffFile(temp) as tif:
-        if tif.pages[0].shape[:2] != array.shape[:2]:
-            raise IOError("TIFF 写入校验失败")
-    os.replace(temp, path)
-
-
-def atomic_write_jpeg(path: Path, array16: np.ndarray, quality: int = 95) -> None:
-    temp = path.with_name(path.stem + ".writing" + path.suffix)
-    array8 = np.right_shift(array16, 8).astype(np.uint8)
-    Image.fromarray(array8, "RGB").save(temp, quality=quality, subsampling=0)
-    with Image.open(temp) as check:
-        check.verify()
-    os.replace(temp, path)
-
-
-def meteor_mask_boxes(mask: np.ndarray, preview_limit: int = 2000) -> list[tuple[int, int, int, int]]:
-    """Return compact full-resolution boxes for disconnected meteor regions."""
-    height, width = mask.shape[:2]
-    scale = min(1.0, preview_limit / max(1, width, height))
-    if scale < 1.0:
-        # OpenCV resize has no float16 implementation. Export masks are kept in
-        # float16 to limit 8K memory use, so promote only this small analysis
-        # input rather than failing on long/transformed meteor footprints.
-        resize_input = mask.astype(np.float32) if mask.dtype == np.float16 else mask
-        preview = cv2.resize(
-            resize_input, (max(1, round(width * scale)), max(1, round(height * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-    else:
-        preview = mask
-    binary = np.where(preview > 0.06, 255, 0).astype(np.uint8)
-    if not np.any(binary):
-        return []
-    kernel_size = max(3, int(round(min(binary.shape[:2]) * 0.003)))
-    if kernel_size % 2 == 0:
-        kernel_size += 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-    contours, _hierarchy = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    inverse = 1.0 / scale
-    boxes = []
-    for contour in contours:
-        x, y, w, h = cv2.boundingRect(contour)
-        if w * h < 4:
-            continue
-        x0 = max(0, int(np.floor(x * inverse)))
-        y0 = max(0, int(np.floor(y * inverse)))
-        x1 = min(width, int(np.ceil((x + w) * inverse)))
-        y1 = min(height, int(np.ceil((y + h) * inverse)))
-        boxes.append((x0, y0, x1, y1))
-    return sorted(boxes, key=lambda box: (box[1], box[0]))
-
-
-def annotate_meteor_sources(
-    image16: np.ndarray, annotations: list[dict], *, origin=(0, 0), full_shape=None
-) -> tuple[np.ndarray, list[dict]]:
-    """Create an 8-bit review copy with source names beside each meteor region."""
-    shown = image16.copy() if image16.dtype==np.uint8 else np.right_shift(to_uint16(image16),8).astype(np.uint8)
-    height,width=full_shape or shown.shape[:2]
-    class Painter:
-        def __getattr__(self,name):
-            function=getattr(cv2,name)
-            def draw(image,*args,**kwargs):
-                args=list(args)
-                positions=(1,) if name=='putText' else (0,1)
-                for index in positions:
-                    point=args[index];args[index]=(int(point[0]-origin[0]),int(point[1]-origin[1]))
-                return function(image,*args,**kwargs)
-            return draw
-    paint=Painter()
-    longest = max(width, height)
-    font_scale = float(np.clip(longest / 3600.0, 0.65, 2.4))
-    thickness = max(1, round(font_scale * 1.6))
-    pad = max(4, round(font_scale * 5))
-    palette = (
-        (255, 190, 45), (80, 220, 255), (255, 105, 190), (120, 255, 120),
-        (195, 135, 255), (255, 145, 80),
-    )
-    label_records = []
-    original_count = sum(
-        len(annotation.get("boxes", []))
-        for annotation in annotations if annotation.get("original_state")
-    )
-    transformed_count = sum(
-        len(annotation.get("boxes", []))
-        for annotation in annotations if annotation.get("transformed")
-    )
-    banner_bottom = 0
-    if original_count:
-        warning = f"WARNING: RED = ORIGINAL / UNALIGNED SOURCE - CHECK POSITION ({original_count})"
-        warning_scale = max(0.55, font_scale * 0.82)
-        warning_thickness = max(1, round(thickness * 0.9))
-        (warning_width, warning_height), warning_baseline = cv2.getTextSize(
-            warning, cv2.FONT_HERSHEY_SIMPLEX, warning_scale, warning_thickness
-        )
-        banner_height = min(height, warning_height + warning_baseline + pad * 3)
-        banner_bottom = banner_height
-        paint.rectangle(shown, (0, 0), (min(width - 1, warning_width + pad * 3), banner_height), (145, 0, 0), -1)
-        paint.putText(
-            shown, warning, (pad, warning_height + pad), cv2.FONT_HERSHEY_SIMPLEX,
-            warning_scale, (255, 235, 80), warning_thickness, cv2.LINE_AA,
-        )
-    if transformed_count:
-        notice = f"ORANGE = MANUALLY TRANSFORMED; CYAN DASH = ORIGINAL POSITION ({transformed_count})"
-        notice_scale = max(0.52, font_scale * 0.75)
-        notice_thickness = max(1, round(thickness * 0.85))
-        (notice_width, notice_height), notice_baseline = cv2.getTextSize(
-            notice, cv2.FONT_HERSHEY_SIMPLEX, notice_scale, notice_thickness
-        )
-        notice_top = min(height - 1, banner_bottom)
-        notice_bottom = min(height, notice_top + notice_height + notice_baseline + pad * 3)
-        if notice_bottom > notice_top:
-            paint.rectangle(
-                shown, (0, notice_top),
-                (min(width - 1, notice_width + pad * 3), notice_bottom), (75, 35, 0), -1,
-            )
-            paint.putText(
-                shown, notice, (pad, min(height - pad, notice_top + notice_height + pad)),
-                cv2.FONT_HERSHEY_SIMPLEX, notice_scale, (255, 190, 45),
-                notice_thickness, cv2.LINE_AA,
-            )
-
-    def dashed_line(start, end, color, line_width):
-        start = np.asarray(start, dtype=np.float32)
-        end = np.asarray(end, dtype=np.float32)
-        distance = float(np.linalg.norm(end - start))
-        if distance < 1.0:
-            return
-        direction = (end - start) / distance
-        position = 0.0
-        dash = max(5.0, line_width * 4.0)
-        while position < distance:
-            segment_end = min(distance, position + dash)
-            a = start + direction * position
-            b = start + direction * segment_end
-            paint.line(
-                shown, tuple(np.rint(a).astype(int)), tuple(np.rint(b).astype(int)),
-                color, line_width,
-            )
-            position += dash * 2.0
-
-    def dashed_rectangle(box, color, line_width):
-        x0, y0, x1, y1 = box
-        x1, y1 = max(x0, x1 - 1), max(y0, y1 - 1)
-        for start, end in (
-            ((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
-            ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0)),
-        ):
-            dashed_line(start, end, color, line_width)
-
-    for source_index, annotation in enumerate(annotations):
-        source_name = str(annotation["source"])
-        boxes = annotation.get("boxes", [])
-        original_state = bool(annotation.get("original_state", False))
-        transformed = bool(annotation.get("transformed", False))
-        original_boxes = annotation.get("original_boxes", [])
-        color = (
-            (255, 45, 45) if original_state
-            else ((255, 145, 35) if transformed else palette[source_index % len(palette)])
-        )
-        for region_index, (x0, y0, x1, y1) in enumerate(boxes, start=1):
-            meteor_index = annotation.get("meteor_index")
-            suffix = (
-                f" #{meteor_index}" if meteor_index is not None
-                else (f" #{region_index}" if len(boxes) > 1 else "")
-            )
-            prefix_parts = []
-            if original_state:
-                prefix_parts.append("!! ORIGINAL / UNALIGNED !!")
-            if transformed:
-                prefix_parts.append("!! TRANSFORMED !!")
-            prefix = (" ".join(prefix_parts) + " ") if prefix_parts else ""
-            label = (prefix + source_name + suffix).encode("ascii", "replace").decode("ascii")
-            paint.rectangle(shown, (x0, y0), (max(x0, x1 - 1), max(y0, y1 - 1)), color, thickness)
-            original_box = original_boxes[region_index - 1] if region_index <= len(original_boxes) else None
-            if transformed and original_box is not None:
-                dashed_rectangle(original_box, (55, 230, 255), max(1, thickness))
-                ox0, oy0, ox1, oy1 = original_box
-                original_center = ((ox0 + ox1) // 2, (oy0 + oy1) // 2)
-                transformed_center = ((x0 + x1) // 2, (y0 + y1) // 2)
-                if original_center != transformed_center:
-                    paint.arrowedLine(
-                        shown, original_center, transformed_center, (55, 230, 255),
-                        max(1, thickness), cv2.LINE_AA, tipLength=0.12,
-                    )
-            if original_state:
-                inset = max(2, thickness * 2)
-                paint.rectangle(
-                    shown, (max(0, x0 - inset), max(0, y0 - inset)),
-                    (min(width - 1, x1 - 1 + inset), min(height - 1, y1 - 1 + inset)),
-                    (255, 230, 40), max(1, thickness),
-                )
-            (text_width, text_height), baseline = cv2.getTextSize(
-                label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
-            )
-            label_x = int(np.clip(x0, 0, max(0, width - text_width - pad * 2)))
-            preferred_y = y0 - pad * 2
-            if preferred_y - text_height - baseline < 0:
-                preferred_y = min(height - baseline - pad, y1 + text_height + pad * 2)
-            text_y = int(np.clip(preferred_y, text_height + pad, height - baseline - pad))
-            paint.rectangle(
-                shown,
-                (label_x, text_y - text_height - pad),
-                (min(width - 1, label_x + text_width + pad * 2), min(height - 1, text_y + baseline + pad)),
-                (10, 10, 10), -1,
-            )
-            paint.putText(
-                shown, label, (label_x + pad, text_y), cv2.FONT_HERSHEY_SIMPLEX,
-                font_scale, color, thickness, cv2.LINE_AA,
-            )
-            paint.line(shown, (x0, y0), (label_x + pad, text_y + baseline), color, thickness)
-            label_records.append({
-                "label": label, "source": source_name, "box": [x0, y0, x1, y1],
-                "original_state": original_state,
-                "transformed": transformed,
-                "original_box": list(original_box) if original_box is not None else None,
-                "transform": annotation.get("transform"),
-                "warning": "original source; verify alignment and position" if original_state else None,
-            })
-    return shown, label_records
-
-
-def unique_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-    counter = 2
-    while True:
-        candidate = path.with_name(f"{path.stem}_v{counter}{path.suffix}")
-        if not candidate.exists():
-            return candidate
-        counter += 1
-
-
-def autosave_file_path() -> Path:
-    if sys.platform == "win32":
-        root = Path(os.environ.get("APPDATA", str(Path.home())))
-    elif sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
-    else:
-        root = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
-    return root / "MeteorComposer" / "autosave.json"
-
-
-def user_model_file_path() -> Path:
-    return autosave_file_path().parent / "models" / "meteor_ranker_user.json"
-
-
-def user_dataset_file_path() -> Path:
-    return autosave_file_path().parent / "models" / "candidate_dataset_user.npz"
-
-
-def bundled_resource_path(name: str) -> Path:
-    bundle_root = getattr(sys, "_MEIPASS", None)
-    if bundle_root:
-        candidate = Path(bundle_root) / name
-        if candidate.is_file():
-            return candidate
-    return Path(__file__).resolve().parent / name
-
-
-def build_mask_crop(
-    strokes: Iterable[Stroke], width: int, height: int
-) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
-    strokes = list(strokes)
-    if not strokes:
-        return None
-    all_points = [(x * (width - 1), y * (height - 1)) for s in strokes for x, y in s.points]
-    if not all_points:
-        return None
-    pad = max((s.width + s.feather * 4) * brush_shape_extent(s) for s in strokes)
-    xs, ys = zip(*all_points)
-    x0 = max(0, int(min(xs) - pad))
-    y0 = max(0, int(min(ys) - pad))
-    x1 = min(width, int(max(xs) + pad + 1))
-    y1 = min(height, int(max(ys) + pad + 1))
-    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-    for stroke in strokes:
-        layer = np.zeros_like(mask)
-        pts = np.array(
-            [[int(x * (width - 1)) - x0, int(y * (height - 1)) - y0] for x, y in stroke.points],
-            dtype=np.int32,
-        )
-        shape = valid_brush_shape(stroke.brush_shape)
-        if shape is not None:
-            inverse_shape = np.linalg.inv(np.asarray(shape, np.float64).reshape(2, 2))
-            float_points = np.asarray([
-                (x * (width - 1) - x0, y * (height - 1) - y0)
-                for x, y in stroke.points
-            ], np.float64)
-            radius = max(0.5, stroke.width * 0.5)
-            sigma = max(0.5, stroke.feather / 2.5) if stroke.feather else 0.0
-            reach = (radius + max(1.0, 3 * sigma)) * brush_shape_extent(stroke) + 2
-            segments = zip(float_points, float_points[1:]) if len(float_points) > 1 else (
-                (float_points[0], float_points[0]),
-            )
-            for start, end in segments:
-                sx0 = max(0, int(np.floor(min(start[0], end[0]) - reach)))
-                sy0 = max(0, int(np.floor(min(start[1], end[1]) - reach)))
-                sx1 = min(layer.shape[1], int(np.ceil(max(start[0], end[0]) + reach + 1)))
-                sy1 = min(layer.shape[0], int(np.ceil(max(start[1], end[1]) + reach + 1)))
-                if sx1 <= sx0 or sy1 <= sy0:
-                    continue
-                yy, xx = np.mgrid[sy0:sy1, sx0:sx1]
-                dx, dy = xx - start[0], yy - start[1]
-                mx = inverse_shape[0, 0] * dx + inverse_shape[0, 1] * dy
-                my = inverse_shape[1, 0] * dx + inverse_shape[1, 1] * dy
-                vector = inverse_shape @ (end - start)
-                length2 = float(vector @ vector)
-                amount = (np.clip((mx * vector[0] + my * vector[1]) / length2, 0, 1)
-                          if length2 > 1e-12 else 0.0)
-                distance = np.hypot(mx - amount * vector[0], my - amount * vector[1])
-                if sigma:
-                    coverage = np.exp(-0.5 * (np.maximum(distance - radius, 0) / sigma) ** 2)
-                else:
-                    coverage = np.clip(radius + 0.5 - distance, 0, 1)
-                np.maximum(layer[sy0:sy1, sx0:sx1], coverage, out=layer[sy0:sy1, sx0:sx1])
-        elif len(pts) == 1:
-            cv2.circle(layer, tuple(pts[0]), max(1, stroke.width // 2), 1.0, -1, cv2.LINE_AA)
-        else:
-            cv2.polylines(layer, [pts], False, 1.0, max(1, stroke.width), cv2.LINE_AA)
-        if stroke.feather > 0 and shape is None:
-            sigma = max(0.5, stroke.feather / 2.5)
-            layer = cv2.GaussianBlur(layer, (0, 0), sigmaX=sigma, sigmaY=sigma)
-        layer = np.clip(layer, 0.0, 1.0)
-        if stroke.erase:
-            mask *= 1.0 - layer
-        else:
-            mask = np.maximum(mask, layer)
-    return np.clip(mask, 0.0, 1.0), (x0, y0, x1, y1)
-
-
-def detection_preview(array: np.ndarray, max_dimension: int = 1600) -> tuple[np.ndarray, float]:
-    rgb16 = to_uint16(array)
-    height, width = rgb16.shape[:2]
-    scale = min(1.0, max_dimension / max(width, height))
-    if scale < 1.0:
-        rgb16 = cv2.resize(rgb16, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_AREA)
-    return np.right_shift(rgb16, 8).astype(np.uint8), scale
-
-
-def expand_trail_segment(
-    start: tuple[int, int], end: tuple[int, int], width: int, height: int,
-    extension_ratio: float = 0.38
-) -> tuple[tuple[int, int], tuple[int, int], float]:
-    """Expand an automatically detected core line to include its head and faint tail."""
-    vector = np.array((end[0] - start[0], end[1] - start[1]), dtype=np.float32)
-    length = float(np.hypot(vector[0], vector[1]))
-    if length < 1.0:
-        return start, end, length
-    direction = vector / length
-    extra = max(6.0, length * extension_ratio)
-    first = np.array(start, dtype=np.float32) - direction * extra
-    second = np.array(end, dtype=np.float32) + direction * extra
-    first[0], first[1] = np.clip(first[0], 0, width - 1), np.clip(first[1], 0, height - 1)
-    second[0], second[1] = np.clip(second[0], 0, width - 1), np.clip(second[1], 0, height - 1)
-    first_point = tuple(int(v) for v in np.rint(first))
-    second_point = tuple(int(v) for v in np.rint(second))
-    return first_point, second_point, length
-
-
-def estimate_trail_mask_geometry(
-    source_preview: np.ndarray, base_preview: np.ndarray,
-    start: tuple[int, int], end: tuple[int, int], source_scale: float,
-) -> tuple[int, int]:
-    """Measure a trail's transverse signal and return full-resolution width/feather.
-
-    Detection lines describe direction and length, not physical thickness.  Sample
-    many cross-sections of the positive source/base residual so a long, thin
-    meteor stays thin while a genuinely broad head or tail receives more room.
-    """
-    source = source_preview.astype(np.float32)
-    base = base_preview.astype(np.float32)
-    if source.shape != base.shape or source.ndim != 3:
-        raise ValueError("流星宽度分析要求原图与底图尺寸一致")
-    source_luma = source[..., 0] * 0.0722 + source[..., 1] * 0.7152 + source[..., 2] * 0.2126
-    base_luma = base[..., 0] * 0.0722 + base[..., 1] * 0.7152 + base[..., 2] * 0.2126
-    residual = source_luma - base_luma
-    vector = np.asarray((end[0] - start[0], end[1] - start[1]), dtype=np.float32)
-    length = float(np.hypot(*vector))
-    scale = max(0.001, float(source_scale))
-    if length < 2.0:
-        return max(12, int(round(7.0 / scale))), max(6, int(round(3.0 / scale)))
-
-    direction = vector / length
-    normal = np.asarray((-direction[1], direction[0]), dtype=np.float32)
-    half_span = int(np.clip(round(length * 0.10), 12, 42))
-    along_count = int(np.clip(round(length / 3.0), 18, 72))
-    along = np.linspace(0.08, 0.92, along_count, dtype=np.float32)
-    centers = np.asarray(start, dtype=np.float32)[None, :] + along[:, None] * vector[None, :]
-    offsets = np.arange(-half_span, half_span + 1, dtype=np.float32)
-    sample_points = centers[:, None, :] + offsets[None, :, None] * normal[None, None, :]
-    map_x = sample_points[..., 0].astype(np.float32)
-    map_y = sample_points[..., 1].astype(np.float32)
-    sampled = cv2.remap(
-        residual, map_x, map_y, cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=-1000.0,
-    )
-    valid = sampled > -999.0
-    outer = np.abs(offsets) >= half_span * 0.66
-    outer_values = sampled[:, outer]
-    outer_valid = valid[:, outer]
-    finite_outer = outer_values[outer_valid]
-    if finite_outer.size < 20:
-        fallback_width = float(np.clip(length * 0.055, 7.0, 20.0))
-        return (
-            int(np.clip(round(fallback_width / scale), 12, 160)),
-            int(np.clip(round(max(3.0, fallback_width * 0.42) / scale), 6, 80)),
-        )
-
-    background = float(np.median(finite_outer))
-    noise = max(0.35, 1.4826 * float(np.median(np.abs(finite_outer - background))))
-    normalized = sampled - background
-    normalized[~valid] = 0.0
-    profile = np.percentile(normalized, 72.0, axis=0).astype(np.float32)
-    profile = cv2.GaussianBlur(profile[None, :], (0, 0), sigmaX=1.15)[0]
-    central = np.abs(offsets) <= half_span * 0.72
-    central_indices = np.flatnonzero(central)
-    peak_index = int(central_indices[np.argmax(profile[central])])
-    peak = max(0.0, float(profile[peak_index]))
-    threshold = max(noise * 2.6, peak * 0.075, 0.8)
-    active = np.isfinite(profile) & (profile >= threshold)
-    active = cv2.morphologyEx(
-        active.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8)
-    )[0] > 0
-    if not active[peak_index] or peak < noise * 2.2:
-        signal_width = float(np.clip(length * 0.045, 5.0, 16.0))
-    else:
-        left = peak_index
-        right = peak_index
-        while left > 0 and active[left - 1]:
-            left -= 1
-        while right + 1 < active.size and active[right + 1]:
-            right += 1
-        signal_width = float(right - left + 1)
-
-    # A small noise-dependent guard preserves faint edge pixels without carrying
-    # the broad rectangular background used by the previous length heuristic.
-    guard = float(np.clip(2.0 + noise * 0.18, 2.0, 5.0))
-    preview_width = float(np.clip(signal_width + guard * 2.0, 7.0, 36.0))
-    preview_feather = float(np.clip(signal_width * 0.38 + guard * 0.55, 3.0, 18.0))
-    return (
-        int(np.clip(round(preview_width / scale), 12, 180)),
-        int(np.clip(round(preview_feather / scale), 6, 90)),
-    )
-
-
-def load_meteor_ranker() -> dict | None:
-    paths = [user_model_file_path(), bundled_resource_path("meteor_ranker.json")]
-    for path in paths:
-        if path.is_file():
-            try:
-                model = json.loads(path.read_text(encoding="utf-8"))
-                if (model.get("format") == "meteor-gradient-boosting-v1"
-                        and model.get("feature_names") == ML_FEATURE_NAMES):
-                    model["_personalized"] = path == user_model_file_path()
-                    return model
-            except (OSError, ValueError, TypeError):
-                pass
-    return None
-
-
-def meteor_model_status(model: dict | None) -> str:
-    from pretrained_detection import configured
-    if configured():
-        return "候选模型：MetDetPy · 天空分割：SkySeg"
-    if not model:
-        return "本地模型：未找到，使用旧评分"
-    metrics = model.get("metrics", {})
-    samples = metrics.get("samples")
-    learned_at = str(metrics.get("learned_at", ""))[:10]
-    kind = "个性化" if model.get("_personalized") else "内置"
-    details = [f"{samples}样本" if samples is not None else ""]
-    if learned_at:
-        details.append(learned_at)
-    suffix = " · ".join(value for value in details if value)
-    return f"本地模型：{kind}" + (f" · {suffix}" if suffix else "")
-
-
-def normalize_lsd_lines(lines: np.ndarray | None) -> np.ndarray:
-    """Normalize OpenCV LSD output across versions to an (N, 4) array."""
-    if lines is None:
-        return np.empty((0, 4), dtype=np.float32)
-    values = np.asarray(lines, dtype=np.float32)
-    if values.size == 0 or values.size % 4:
-        return np.empty((0, 4), dtype=np.float32)
-    return values.reshape(-1, 4)
-
-
-def point_in_padded_bbox(
-    x: float, y: float, bbox: tuple[float, float, float, float] | None, padding: float = 0.0
-) -> bool:
-    if bbox is None:
-        return False
-    x0, y0, x1, y1 = bbox
-    return x0 - padding <= x <= x1 + padding and y0 - padding <= y <= y1 + padding
-
-
-def content_distance_map(image: np.ndarray) -> np.ndarray:
-    """Distance to black projection padding in an aligned source image."""
-    signal = np.max(image.astype(np.float32), axis=2)
-    valid = (signal > 1.0).astype(np.uint8)
-    valid = cv2.morphologyEx(valid, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    return cv2.distanceTransform(valid, cv2.DIST_L2, 5)
-
-
-def line_inside_valid_content(
-    distance: np.ndarray, start: tuple[int, int], end: tuple[int, int]
-) -> bool:
-    """Reject lines running on PTGui's black projection/panorama boundary."""
-    height, width = distance.shape
-    length = max(1.0, float(np.hypot(end[0] - start[0], end[1] - start[1])))
-    samples = max(30, int(length))
-    xs = np.linspace(start[0], end[0], samples).clip(0, width - 1).astype(int)
-    ys = np.linspace(start[1], end[1], samples).clip(0, height - 1).astype(int)
-    # A generous inset is intentional: LSD often finds a second line tens of
-    # pixels inside a resampled PTGui boundary, not just the zero-valued edge.
-    safe_margin = max(8.0, min(height, width) * 0.035)
-    return float(np.mean(distance[ys, xs] >= safe_margin)) >= 0.90
-
-
-def merge_collinear_candidates(candidates: list[tuple]) -> list[tuple]:
-    """Join LSD fragments that describe one continuous physical trail.
-
-    A meteor with a weak middle or a saturated core is commonly returned as
-    several collinear pieces.  Comparing only segment centres leaves those
-    pieces as separate clickable candidates.  This merges their projected
-    intervals while retaining parallel but spatially separate trails.
-    """
-    merged: list[tuple] = []
-    for item in sorted(candidates, reverse=True, key=lambda value: value[0]):
-        score, length, angle, midpoint, start, end = item
-        joined = False
-        for index, kept in enumerate(merged):
-            kept_score, kept_length, kept_angle, _kept_midpoint, kept_start, kept_end = kept
-            delta = angle - kept_angle
-            angle_delta = abs(np.arctan2(np.sin(2 * delta), np.cos(2 * delta))) / 2
-            if angle_delta > np.deg2rad(7.0):
-                continue
-            direction = np.asarray([np.cos(kept_angle), np.sin(kept_angle)], np.float32)
-            normal = np.asarray([-direction[1], direction[0]], np.float32)
-            first = np.asarray([kept_start, kept_end], np.float32)
-            second = np.asarray([start, end], np.float32)
-            first_normal = float(np.mean(first @ normal))
-            second_normal = float(np.mean(second @ normal))
-            perpendicular = abs(first_normal - second_normal)
-            maximum_width = max(9.0, min(18.0, min(kept_length, length) * 0.10))
-            if perpendicular > maximum_width:
-                continue
-            first_interval = np.sort(first @ direction)
-            second_interval = np.sort(second @ direction)
-            axial_gap = max(
-                0.0,
-                float(max(first_interval[0], second_interval[0]) - min(first_interval[1], second_interval[1])),
-            )
-            # Faint tails often disappear for a distance comparable to the
-            # detected bright fragments themselves.  The former 0.55 ratio
-            # left DSC08083 as three separate candidates (roughly 25--39 px
-            # fragments with 27--32 px gaps).  Perpendicular and angle gates
-            # above still keep nearby parallel trails independent.
-            maximum_gap = max(20.0, min(80.0, min(kept_length, length) * 1.40))
-            if axial_gap > maximum_gap:
-                continue
-            points = np.concatenate((first, second), axis=0)
-            projections = points @ direction
-            center_normal = float(np.median(points @ normal))
-            new_start = direction * float(np.min(projections)) + normal * center_normal
-            new_end = direction * float(np.max(projections)) + normal * center_normal
-            new_start_tuple = tuple(int(round(value)) for value in new_start)
-            new_end_tuple = tuple(int(round(value)) for value in new_end)
-            new_length = float(np.linalg.norm(new_end - new_start))
-            new_midpoint = (
-                (new_start_tuple[0] + new_end_tuple[0]) * 0.5,
-                (new_start_tuple[1] + new_end_tuple[1]) * 0.5,
-            )
-            merged[index] = (
-                max(score, kept_score), new_length, kept_angle, new_midpoint,
-                new_start_tuple, new_end_tuple,
-            )
-            joined = True
-            break
-        if not joined:
-            merged.append(item)
-
-    # A fragment can bridge two groups, so repeat until the result is stable.
-    if len(merged) < len(candidates) and len(merged) > 1:
-        second_pass = merge_collinear_candidates(merged)
-        if len(second_pass) < len(merged):
-            return second_pass
-    return sorted(merged, reverse=True, key=lambda value: value[0])
-
-
-def detect_trails(
-    source: np.ndarray, base: np.ndarray, ranked: bool = False,
-    valid_region: np.ndarray | None = None,
-):
-    # A composite base may have a different horizon/projection from this
-    # material. Infer geometry from the material itself, not the shared base.
-    # Screening supplies its registered temporal sky mask explicitly.
-    if valid_region is None:
-        valid_region = estimate_star_sky_mask(source, source)
-    from pretrained_detection import detect_pretrained
-    pretrained = detect_pretrained(source, valid_region)
-    if pretrained is not None:
-        if ranked:
-            return pretrained, 0
-        return [(start, end) for start, end, score in pretrained if score >= 55], 0
-    src = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    dst = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    s2, s98 = np.percentile(src, (2, 98))
-    b2, b98 = np.percentile(dst, (2, 98))
-    gain = float((b98 - b2) / max(5.0, s98 - s2))
-    mapped = (src - s2) * gain + b2
-    difference = mapped - dst
-    sigma = max(12.0, min(src.shape) / 45.0)
-    residual = difference - cv2.GaussianBlur(difference, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    # A meteor adds light. Negative registration/cloud/terrain residuals are
-    # useful model features, but must not propose luminous tracks themselves.
-    magnitude = np.maximum(residual, 0.0)
-    height, width = magnitude.shape
-    region = None
-    if valid_region is not None:
-        if valid_region.shape != magnitude.shape:
-            region = cv2.resize(
-                valid_region.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST,
-            ) > 0
-        else:
-            region = valid_region > 0
-        region = cv2.morphologyEx(
-            region.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8),
-        ) > 0
-    content_distance = content_distance_map(source)
-    detected_parts = []
-    percentile_pairs = ((97.0, 99.90), (93.0, 99.65), (88.0, 99.30), (80.0, 99.00))
-    # One partition pass is substantially cheaper than rescanning the complete
-    # image for each detector band. Values and detection behavior are unchanged.
-    sky_values = magnitude[region]
-    if not sky_values.size:
-        return [], 0
-    percentile_values = np.percentile(sky_values, [value for pair in percentile_pairs for value in pair])
-    with _LSD_DETECT_LIMIT:
-        detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_ADV)
-        for band_index, _pair in enumerate(percentile_pairs):
-            low, high = percentile_values[band_index * 2:band_index * 2 + 2]
-            enhanced = np.clip(
-                (magnitude - low) * 255.0 / max(1.0, high - low), 0, 255,
-            ).astype(np.uint8)
-            enhanced[~region] = 0
-            lines = normalize_lsd_lines(detector.detect(enhanced)[0])
-            if len(lines):
-                detected_parts.append(lines)
-    if not detected_parts:
-        return [], 0
-    detected = np.concatenate(detected_parts, axis=0)
-
-    # At a 1400px RAW screening proxy, short/faint meteors can be only 14–20px
-    # long. The later temporal profile and AI score are safer rejection gates
-    # than discarding them here solely by length.
-    min_length = max(12.0, max(height, width) * 0.010)
-    base_u8 = np.clip(dst, 0, 255).astype(np.uint8)
-    structural_edges = cv2.Canny(base_u8, 35, 90)
-    structural_edges = cv2.dilate(structural_edges, np.ones((5, 5), np.uint8)) > 0
-    bright_limit = float(np.percentile(dst, 97))
-    raw_candidates = []
-    for raw in detected:
-        x1, y1, x2, y2 = (float(v) for v in raw)
-        length = float(np.hypot(x2 - x1, y2 - y1))
-        if length < min_length:
-            continue
-        start, end = (int(round(x1)), int(round(y1))), (int(round(x2)), int(round(y2)))
-        if not line_inside_valid_content(content_distance, start, end):
-            continue
-        samples = max(30, int(length))
-        xs = np.linspace(start[0], end[0], samples).clip(0, width - 1).astype(int)
-        ys = np.linspace(start[1], end[1], samples).clip(0, height - 1).astype(int)
-        sky_fraction = float(np.mean(region[ys, xs]))
-        middle = slice(samples // 4, max(samples // 4 + 1, samples * 3 // 4))
-        if sky_fraction < 0.78 or float(np.mean(region[ys[middle], xs[middle]])) < 0.90:
-            continue
-        edge_fraction = float(np.mean(structural_edges[ys, xs]))
-        bright_fraction = float(np.mean(dst[ys, xs] > bright_limit))
-        if edge_fraction > 0.92 or bright_fraction > 0.24:
-            continue
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        angle = float(np.arctan2(dy, dx))
-        horizontal = abs(np.sin(angle)) < 0.20
-        vertical = abs(np.cos(angle)) < 0.20
-        midpoint = ((start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5)
-        # JPEG borders and broad tone edits often leave short horizontal residuals.
-        if horizontal and (midpoint[0] < width * 0.09 or midpoint[1] < height * 0.055):
-            continue
-        if vertical and (midpoint[0] < width * 0.015 or midpoint[0] > width * 0.985):
-            continue
-        # LSD reports the boundary of a line, which can sit outside its faint
-        # luminous core. Use the same five-pixel cross-track support as the
-        # later temporal profile so weak tail fragments are not discarded.
-        support = []
-        normal_x, normal_y = -dy / max(1.0, length), dx / max(1.0, length)
-        for offset in (-2, -1, 0, 1, 2):
-            support_x = np.clip(np.rint(xs + offset * normal_x), 0, width - 1).astype(int)
-            support_y = np.clip(np.rint(ys + offset * normal_y), 0, height - 1).astype(int)
-            support.append(magnitude[support_y, support_x])
-        line_strength = float(np.percentile(np.max(support, axis=0), 60))
-        # Truly unsupported geometry must not reach relative zero/zero ranking.
-        if not np.isfinite(line_strength) or line_strength <= 0.0:
-            continue
-        altitude_weight = 1.0 - 0.35 * (midpoint[1] / max(1, height)) ** 2
-        score = line_strength * (length ** 2.20) * altitude_weight
-        raw_candidates.append((score, length, angle, midpoint, start, end))
-
-    if not raw_candidates:
-        return [], 0
-    raw_candidates.sort(reverse=True, key=lambda item: item[0])
-
-    # Merge duplicate LSD edges and separated weak/core/tail fragments into one
-    # candidate before classification and user interaction.
-    candidates = merge_collinear_candidates(raw_candidates)
-
-    meteors = []
-    ranked_meteors = []
-    planes = 0
-    best_score = candidates[0][0]
-    global_profile_threshold = float(np.percentile(sky_values, 99.65))
-    if os.environ.get("METEOR_DEBUG"):
-        print("candidates", [(round(c[0], 1), round(c[1], 1), c[4], c[5]) for c in candidates[:10]])
-    for score, length, angle, midpoint, start, end in candidates[:60 if ranked else 20]:
-        direction = np.array([np.cos(angle), np.sin(angle)])
-        normal = np.array([-direction[1], direction[0]])
-        center = np.array(midpoint)
-        span = int(np.hypot(width, height))
-        ts = np.arange(-span, span + 1, dtype=np.float32)
-        points = center[None, :] + ts[:, None] * direction[None, :]
-        inside = ((points[:, 0] >= 0) & (points[:, 0] < width) &
-                  (points[:, 1] >= 0) & (points[:, 1] < height))
-        points = points[inside]
-        profile_parts = []
-        for offset in (-2, -1, 0, 1, 2):
-            shifted = points + normal[None, :] * offset
-            px = shifted[:, 0].clip(0, width - 1).astype(int)
-            py = shifted[:, 1].clip(0, height - 1).astype(int)
-            profile_parts.append(magnitude[py, px])
-        profile = np.max(np.stack(profile_parts), axis=0)
-        profile_median = float(np.median(profile))
-        profile_threshold = max(
-            global_profile_threshold,
-            float(profile_median + 6 * np.median(np.abs(profile - profile_median))),
-        )
-        active = profile > profile_threshold
-        active = cv2.morphologyEx(active.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))[0] > 0
-        padded = np.pad(active.astype(np.int8), (1, 1))
-        starts = np.flatnonzero(np.diff(padded) == 1)
-        ends = np.flatnonzero(np.diff(padded) == -1)
-        runs = [(a, b) for a, b in zip(starts, ends) if b - a >= max(9, int(min_length * 0.40))]
-        # Three separated core/tail pieces are a known real-meteor pattern.
-        # Require at least four pulses before single-frame aircraft rejection;
-        # ambiguous shorter sequences are resolved by temporal motion.
-        if len(runs) >= 4:
-            gaps = np.diff([(a + b) * 0.5 for a, b in runs])
-            regular = len(gaps) >= 2 and float(np.std(gaps) / max(1.0, np.mean(gaps))) < 0.55
-            coverage = sum(b - a for a, b in runs) / max(1, runs[-1][1] - runs[0][0])
-            if regular or coverage < 0.58:
-                if os.environ.get("METEOR_DEBUG"):
-                    print("plane", start, end, "runs", runs, "coverage", round(coverage, 3), "regular", regular)
-                planes += 1
-                continue
-        if ranked:
-            ranked_meteors.append((start, end, score))
-            continue
-        # One strong trail is guaranteed by the selected TIFF folder. A second is
-        # accepted only when it is independently strong, preventing mass false positives.
-        if meteors and score < best_score * 0.58:
-            continue
-        if len(meteors) >= 2:
-            break
-        meteors.append((start, end))
-    if ranked:
-        if not ranked_meteors:
-            return [], planes
-        strongest = max(item[2] for item in ranked_meteors)
-        if not np.isfinite(strongest) or strongest <= 0.0:
-            return [], planes
-        scored = [
-            (start, end, int(np.clip(round(100.0 * (score / strongest) ** 0.35), 1, 100)))
-            for start, end, score in ranked_meteors
-        ]
-        return scored, planes
-    return meteors, planes
-
-
-def locally_match(source: np.ndarray, base: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    hard = (alpha > 0.04).astype(np.uint8)
-    radius = max(9, int(max(source.shape[:2]) * 0.025))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius | 1, radius | 1))
-    ring = (cv2.dilate(hard, kernel) > 0) & (alpha < 0.01)
-    if int(ring.sum()) < 300:
-        ring = alpha < 0.01
-    src = source.astype(np.float32, copy=False)
-    corrected = src.copy()
-    dst = base.astype(np.float32, copy=False)
-    for channel in range(3):
-        s = src[..., channel][ring]
-        b = dst[..., channel][ring]
-        if s.size < 50:
-            continue
-        sm, bm = float(np.median(s)), float(np.median(b))
-        s10, s90 = np.percentile(s, (10, 90))
-        b10, b90 = np.percentile(b, (10, 90))
-        gain = float((b90 - b10) / max(128.0, s90 - s10))
-        gain = float(np.clip(gain, 0.65, 1.55))
-        corrected[..., channel] = (src[..., channel] - sm) * gain + bm
-    # Exposure matching is estimated from the surrounding sky. If it darkens the
-    # patch, restore that lost brightness only where a positive residual against
-    # the clean base identifies the meteor core or tail. The matched sky remains
-    # unchanged while the meteor keeps most of its original intensity and color.
-    src_luminance = src[..., 0] * 0.2126 + src[..., 1] * 0.7152 + src[..., 2] * 0.0722
-    corrected_luminance = (
-        corrected[..., 0] * 0.2126 + corrected[..., 1] * 0.7152 + corrected[..., 2] * 0.0722
-    )
-    base_luminance = dst[..., 0] * 0.2126 + dst[..., 1] * 0.7152 + dst[..., 2] * 0.0722
-    loss = src_luminance - corrected_luminance
-    active = alpha > 0.025
-    signal = corrected_luminance - base_luminance
-    positive = signal[active & (signal > 0)]
-    if positive.size >= 5 and np.any(loss[active] > 0):
-        low, high = (float(value) for value in np.percentile(positive, (12.0, 97.0)))
-        if high - low < max(1e-3, high * 0.015):
-            highlight_weight = (signal > 0).astype(np.float32)
-        else:
-            x = np.clip((signal - low) / (high - low), 0.0, 1.0)
-            highlight_weight = x * x * (3.0 - 2.0 * x)
-            # Square root retains more of a faint, gradually fading meteor tail.
-            highlight_weight = np.sqrt(highlight_weight)
-        darkened = (loss > 0).astype(np.float32)
-        blend = np.clip(highlight_weight * np.sqrt(np.clip(alpha, 0.0, 1.0)) * darkened * 0.90, 0.0, 0.90)
-        corrected = corrected * (1.0 - blend[..., None]) + src * blend[..., None]
-    return np.clip(corrected, 0, 65535)
-
-
-def apply_meteor_curve(
-    source: np.ndarray, alpha: np.ndarray, shadows: float, highlights: float, clip_max: float
-) -> np.ndarray:
-    """Apply a smooth, endpoint-preserving S-curve to the pasted meteor patch."""
-    image = source.astype(np.float32)
-    active = alpha > 0.04
-    if int(active.sum()) < 20:
-        return image
-    luminance = image[..., 0] * 0.2126 + image[..., 1] * 0.7152 + image[..., 2] * 0.0722
-    values = luminance[active]
-    low, high = (float(v) for v in np.percentile(values, (2.0, 99.8)))
-    if high - low < max(2.0, clip_max / 4096.0):
-        return image
-    x = np.clip((luminance - low) / (high - low), 0.0, 1.0)
-    shadow_strength = np.clip(float(shadows) / 100.0, 0.0, 1.0)
-    highlight_strength = np.clip(float(highlights) / 100.0, 0.0, 1.0)
-    curved = x.copy()
-    curved -= shadow_strength * 0.8 * x * (1.0 - x) ** 2
-    curved += highlight_strength * 0.8 * x ** 2 * (1.0 - x)
-    curved = np.clip(curved, 0.0, 1.0)
-    target = low + curved * (high - low)
-    within = (luminance >= low) & (luminance <= high)
-    ratio = np.ones_like(luminance, dtype=np.float32)
-    ratio[within] = target[within] / np.maximum(1.0, luminance[within])
-    ratio = np.clip(ratio, 0.35, 2.5)
-    return np.clip(image * ratio[..., None], 0, clip_max)
-
-
-def transformed_stroke_points(stroke: Stroke, width: int, height: int) -> list[tuple[float, float]]:
-    points = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in stroke.points], dtype=np.float32)
-    if not len(points):
-        return []
-    center = points.mean(axis=0)
-    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
-        center = np.asarray([
-            stroke.group_pivot_x * (width - 1), stroke.group_pivot_y * (height - 1),
-        ], dtype=np.float64)
-    if len(points) > 1:
-        direction = points[-1] - points[0]
-        theta = float(np.arctan2(direction[1], direction[0]))
-    else:
-        theta = 0.0
-    if stroke.group_axis_angle is not None:
-        theta = float(np.deg2rad(stroke.group_axis_angle))
-    def rotation(angle: float) -> np.ndarray:
-        return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float32)
-    axis = rotation(theta)
-    user = rotation(np.deg2rad(stroke.rotation))
-    matrix = user @ axis @ np.diag([max(0.05, stroke.length_scale), max(0.05, stroke.width_scale)]) @ axis.T
-    moved = (points - center) @ matrix.T + center + np.asarray([stroke.offset_x, stroke.offset_y], np.float32)
-    return [(float(x / max(1, width - 1)), float(y / max(1, height - 1))) for x, y in moved]
-
-
-def stroke_for_image_crop(
-    stroke: Stroke, full_width: int, full_height: int,
-    x0: int, y0: int, crop_width: int, crop_height: int,
-) -> Stroke:
-    """Translate normalized geometry into an ROI without changing pixel transforms."""
-    converted = replace(stroke, points=[
-        (
-            (x * max(1, full_width - 1) - x0) / max(1, crop_width - 1),
-            (y * max(1, full_height - 1) - y0) / max(1, crop_height - 1),
-        )
-        for x, y in stroke.points
-    ])
-    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
-        converted.group_pivot_x = (
-            stroke.group_pivot_x * max(1, full_width - 1) - x0
-        ) / max(1, crop_width - 1)
-        converted.group_pivot_y = (
-            stroke.group_pivot_y * max(1, full_height - 1) - y0
-        ) / max(1, crop_height - 1)
-    return converted
-
-
-def strokes_for_composite_crop(
-    strokes: Iterable[Stroke], width: int, height: int, auto_enabled: bool,
-) -> tuple[list[Stroke], tuple[int, int, int, int]] | None:
-    """Limit full-resolution compositing to the union of source and destination ROIs."""
-    ordered = list(strokes)
-    positive = [item for item in ordered if not item.erase and item.points]
-    if not positive:
-        return None
-    boxes: list[tuple[int, int, int, int]] = []
-    for item in positive:
-        prepared = auto_optimized_stroke(item, auto_enabled)
-        destination = stroke_annotation_box(prepared, width, height)
-        if destination is not None:
-            boxes.append(destination)
-        original = replace(prepared, points=prepared.points.copy())
-        reset_stroke_geometry(original)
-        source_box = stroke_annotation_box(original, width, height)
-        if source_box is not None:
-            boxes.append(source_box)
-    if not boxes:
-        return None
-    margin = int(np.ceil(max(
-        (auto_optimized_stroke(item, auto_enabled).width
-         + auto_optimized_stroke(item, auto_enabled).feather * 4)
-        * brush_shape_extent(item)
-        for item in positive
-    ) + 8))
-    x0 = max(0, min(box[0] for box in boxes) - margin)
-    y0 = max(0, min(box[1] for box in boxes) - margin)
-    x1 = min(width, max(box[2] for box in boxes) + margin)
-    y1 = min(height, max(box[3] for box in boxes) + margin)
-    relevant: list[Stroke] = []
-    for item in ordered:
-        if not item.points:
-            continue
-        if item.erase:
-            box = stroke_annotation_box(item, width, height)
-            if box is None:
-                continue
-            ex0, ey0, ex1, ey1 = box
-            if not (ex0 < x1 and ex1 > x0 and ey0 < y1 and ey1 > y0):
-                continue
-        relevant.append(stroke_for_image_crop(
-            item, width, height, x0, y0, x1 - x0, y1 - y0
-        ))
-    return relevant, (x0, y0, x1, y1)
-
-
-def stroke_annotation_box(stroke: Stroke, width: int, height: int) -> tuple[int, int, int, int] | None:
-    points = transformed_stroke_points(stroke, width, height)
-    if not points:
-        return None
-    pixels = np.asarray([
-        (x * max(1, width - 1), y * max(1, height - 1)) for x, y in points
-    ], dtype=np.float32)
-    radius = max(
-        2.0,
-        (stroke.width * max(0.05, stroke.width_scale, stroke.length_scale)
-         + stroke.feather * 2.0)
-        * 0.55 * brush_shape_extent(stroke),
-    )
-    x0 = max(0, int(np.floor(float(pixels[:, 0].min()) - radius)))
-    y0 = max(0, int(np.floor(float(pixels[:, 1].min()) - radius)))
-    x1 = min(width, int(np.ceil(float(pixels[:, 0].max()) + radius)) + 1)
-    y1 = min(height, int(np.ceil(float(pixels[:, 1].max()) + radius)) + 1)
-    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
-
-
-def meteor_source_annotations(
-    source_name: str, strokes: Iterable[Stroke], width: int, height: int,
-    original_state: bool = False, active_mask: np.ndarray | None = None,
-    active_mask_origin: tuple[int, int] = (0, 0),
-) -> list[dict]:
-    """Build per-meteor labels and original references for transformed objects."""
-    annotations = []
-    meteor_index = 0
-    ordered = list(strokes)
-    completed_groups: set[str] = set()
-    for stroke in ordered:
-        if stroke.erase or not stroke.points:
-            continue
-        if stroke.group_id is not None:
-            if stroke.group_id in completed_groups:
-                continue
-            completed_groups.add(stroke.group_id)
-            members = [item for item in ordered if not item.erase and item.points
-                       and item.group_id == stroke.group_id]
-        else:
-            members = [stroke]
-        meteor_index += 1
-        boxes = [box for item in members if (box := stroke_annotation_box(item, width, height)) is not None]
-        if not boxes:
-            continue
-        box = (min(part[0] for part in boxes), min(part[1] for part in boxes),
-               max(part[2] for part in boxes), max(part[3] for part in boxes))
-        x0, y0, x1, y1 = box
-        if active_mask is not None:
-            origin_x, origin_y = active_mask_origin
-            mx0 = max(0, x0 - origin_x)
-            my0 = max(0, y0 - origin_y)
-            mx1 = min(active_mask.shape[1], x1 - origin_x)
-            my1 = min(active_mask.shape[0], y1 - origin_y)
-            if mx1 <= mx0 or my1 <= my0 or not np.any(
-                active_mask[my0:my1, mx0:mx1] > 0.001
-            ):
-                continue
-        transformed = any(stroke_is_transformed(item) for item in members)
-        original_box = None
-        if transformed:
-            original_boxes = []
-            for item in members:
-                original = replace(item, points=item.points.copy())
-                reset_stroke_geometry(original)
-                original_part = stroke_annotation_box(original, width, height)
-                if original_part is not None:
-                    original_boxes.append(original_part)
-            if original_boxes:
-                original_box = (
-                    min(part[0] for part in original_boxes), min(part[1] for part in original_boxes),
-                    max(part[2] for part in original_boxes), max(part[3] for part in original_boxes),
-                )
-        annotations.append({
-            "source": source_name,
-            "boxes": [box],
-            "original_boxes": [original_box] if original_box is not None else [],
-            "original_state": original_state or normalized_source_mode(stroke) == "original",
-            "source_mode": normalized_source_mode(stroke),
-            "transformed": transformed,
-            "meteor_index": meteor_index,
-            "transform": {
-                "offset_x": float(stroke.offset_x), "offset_y": float(stroke.offset_y),
-                "rotation": float(stroke.rotation),
-                "length_scale": float(stroke.length_scale),
-                "width_scale": float(stroke.width_scale),
-            } if transformed else None,
-        })
-    return annotations
-
-
-def scale_source_annotations(
-    annotations: list[dict], scale_x: float, scale_y: float,
-) -> list[dict]:
-    """Scale source-label boxes for a progressively downsampled preview."""
-    scaled = []
-    for annotation in annotations:
-        item = dict(annotation)
-        for field in ("boxes", "original_boxes"):
-            item[field] = [
-                (
-                    int(round(box[0] * scale_x)), int(round(box[1] * scale_y)),
-                    int(round(box[2] * scale_x)), int(round(box[3] * scale_y)),
-                )
-                for box in annotation.get(field, []) if box is not None
-            ]
-        scaled.append(item)
-    return scaled
-
-
-def transformed_object_crop(
-    source: np.ndarray, stroke: Stroke, fast: bool = False, *, bounds_only: bool = False,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, tuple[int, int, int, int]] | None:
-    height, width = source.shape[:2]
-    contraction = 1.0 - float(np.clip(stroke.mask_choke, 0, 80))/100.0 if not stroke.erase else 1.0
-    original = Stroke(stroke.points, max(1, round(stroke.width*contraction)),
-                      round(stroke.feather*contraction), brush_shape=stroke.brush_shape)
-    if not original.points:
-        return None
-    if bounds_only:
-        # Exactly the same padded source rectangle as build_mask_crop, without
-        # allocating/blur-filtering a mask or warping pixels just to query bounds.
-        pad = (original.width + original.feather * 4) * brush_shape_extent(original)
-        xs, ys = zip(*[(x * (width - 1), y * (height - 1)) for x, y in original.points])
-        x0, y0 = max(0, int(min(xs) - pad)), max(0, int(min(ys) - pad))
-        x1, y1 = min(width, int(max(xs) + pad + 1)), min(height, int(max(ys) + pad + 1))
-    else:
-        built = build_mask_crop([original], width, height)
-        if built is None:
-            return None
-        alpha, (x0, y0, x1, y1) = built
-        patch = source[y0:y1, x0:x1]
-        if stroke.star_removal > 0 and not stroke.erase:
-            local_points = [(x*(width-1)-x0, y*(height-1)-y0) for x,y in stroke.points]
-            patch = remove_mask_stars(patch, alpha, local_points, original.width, stroke.star_removal)
-    # Keep affine geometry in double precision so translating an ROI origin
-    # cannot change the resampling phase during local edits or undo/redo.
-    points = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in stroke.points], dtype=np.float64)
-    center = points.mean(axis=0)
-    if stroke.group_pivot_x is not None and stroke.group_pivot_y is not None:
-        center = np.asarray([
-            stroke.group_pivot_x * (width - 1), stroke.group_pivot_y * (height - 1),
-        ], dtype=np.float64)
-    direction = points[-1] - points[0] if len(points) > 1 else np.asarray([1.0, 0.0], np.float64)
-    theta = (
-        np.deg2rad(stroke.group_axis_angle) if stroke.group_axis_angle is not None
-        else float(np.arctan2(direction[1], direction[0]))
-    )
-    def rot(angle: float) -> np.ndarray:
-        return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float64)
-    axis = rot(theta)
-    linear = rot(np.deg2rad(stroke.rotation)) @ axis @ np.diag(
-        [max(0.05, stroke.length_scale), max(0.05, stroke.width_scale)]
-    ) @ axis.T
-    destination_center = center + np.asarray([stroke.offset_x, stroke.offset_y], np.float64)
-    translation = destination_center - linear @ center
-    full_matrix = np.column_stack((linear, translation)).astype(np.float64)
-    corners = np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
-    warped_corners = corners @ linear.T + translation
-    dx0 = max(0, int(np.floor(warped_corners[:, 0].min())) - 2)
-    dy0 = max(0, int(np.floor(warped_corners[:, 1].min())) - 2)
-    dx1 = min(width, int(np.ceil(warped_corners[:, 0].max())) + 2)
-    dy1 = min(height, int(np.ceil(warped_corners[:, 1].max())) + 2)
-    if dx1 <= dx0 or dy1 <= dy0:
-        return None
-    if bounds_only:
-        return None, None, None, (dx0, dy0, dx1, dy1)
-    integer_shift = np.rint(translation).astype(np.int64)
-    if (np.allclose(linear, np.eye(2), rtol=0, atol=1e-10)
-            and np.all(np.abs(translation - integer_shift) < 1e-8)):
-        return _integer_translated_crop(
-            patch, alpha, x0, y0, dx0, dy0, (dx1 - dx0, dy1 - dy0),
-            int(integer_shift[0]), int(integer_shift[1]), stroke.opacity,
-        )
-    local = full_matrix.copy()
-    local[:, 2] += linear @ np.asarray([x0, y0], np.float64)
-    local[:, 2] -= np.asarray([dx0, dy0], np.float64)
-    warped_source = cv2.warpAffine(
-        patch, local, (dx1 - dx0, dy1 - dy0),
-        flags=cv2.INTER_LINEAR if fast else cv2.INTER_LANCZOS4,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
-    )
-    warped_alpha = cv2.warpAffine(
-        alpha, local, (dx1 - dx0, dy1 - dy0), flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
-    )
-    warped_validity = cv2.warpAffine(
-        np.ones(alpha.shape, dtype=np.float32), local, (dx1 - dx0, dy1 - dy0),
-        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
-    )
-    warped_alpha = np.clip(warped_alpha * float(np.clip(stroke.opacity, 0.0, 1.0)), 0.0, 1.0)
-    return warped_source, warped_alpha, warped_validity, (dx0, dy0, dx1, dy1)
-
-
-def _integer_translated_crop(
-    patch: np.ndarray, alpha: np.ndarray, source_x0: int, source_y0: int,
-    dest_x0: int, dest_y0: int, size: tuple[int, int],
-    shift_x: int, shift_y: int, opacity: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
-    """Paste a source ROI at exact integer coordinates without three affine warps."""
-    dest_width, dest_height = size
-    result = np.zeros((dest_height, dest_width, *patch.shape[2:]), dtype=patch.dtype)
-    result_alpha = np.zeros((dest_height, dest_width), np.float32)
-    validity = np.zeros_like(result_alpha)
-    target_x = source_x0 + shift_x - dest_x0
-    target_y = source_y0 + shift_y - dest_y0
-    src_x0, src_y0 = max(0, -target_x), max(0, -target_y)
-    src_x1 = min(patch.shape[1], dest_width - target_x)
-    src_y1 = min(patch.shape[0], dest_height - target_y)
-    if src_x1 > src_x0 and src_y1 > src_y0:
-        x0, y0 = target_x + src_x0, target_y + src_y0
-        x1, y1 = x0 + src_x1 - src_x0, y0 + src_y1 - src_y0
-        result[y0:y1, x0:x1] = patch[src_y0:src_y1, src_x0:src_x1]
-        result_alpha[y0:y1, x0:x1] = alpha[src_y0:src_y1, src_x0:src_x1]
-        validity[y0:y1, x0:x1] = 1.0
-    result_alpha *= float(np.clip(opacity, 0, 1))
-    return result, result_alpha, validity, (
-        dest_x0, dest_y0, dest_x0 + dest_width, dest_y0 + dest_height,
-    )
-
-
-def transformed_group_crop(
-    source: np.ndarray, strokes: list[Stroke], indices: list[int],
-    *, bounds_only: bool = False, auto_optimize: bool = True, fast: bool = False,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, tuple[int, int, int, int]] | None:
-    """Warp one connected meteor's ordered paint/erase union about one pivot."""
-    height, width = source.shape[:2]
-    representative = next((strokes[i] for i in indices if not strokes[i].erase), None)
-    if representative is None:
-        return None
-    prepared = []
-    for item in strokes:
-        item = auto_optimized_stroke(item, auto_optimize)
-        if item.erase:
-            prepared.append(item)
-        else:
-            contraction = 1.0 - float(np.clip(item.mask_choke, 0, 80)) / 100.0
-            prepared.append(replace(
-                item, width=max(1, round(item.width * contraction)),
-                feather=round(item.feather * contraction),
-            ))
-    if bounds_only:
-        source_boxes = []
-        for index in indices:
-            item = prepared[index]
-            if item.erase or not item.points:
-                continue
-            radius = (item.width + item.feather * 4) * brush_shape_extent(item)
-            pixels = [(x * (width - 1), y * (height - 1)) for x, y in item.points]
-            source_boxes.append((
-                max(0, int(min(x for x, _ in pixels) - radius)),
-                max(0, int(min(y for _, y in pixels) - radius)),
-                min(width, int(max(x for x, _ in pixels) + radius + 1)),
-                min(height, int(max(y for _, y in pixels) + radius + 1)),
-            ))
-        if not source_boxes:
-            return None
-        x0, y0 = min(box[0] for box in source_boxes), min(box[1] for box in source_boxes)
-        x1, y1 = max(box[2] for box in source_boxes), max(box[3] for box in source_boxes)
-    else:
-        built = union_group_mask(
-            prepared, indices, width, height,
-            lambda item, w, h: build_mask_crop([item], w, h),
-        )
-        if built is None:
-            return None
-        alpha, (x0, y0, x1, y1) = built
-    all_points = [point for i in indices if not strokes[i].erase for point in strokes[i].points]
-    points = np.asarray([(x * (width - 1), y * (height - 1)) for x, y in all_points], dtype=np.float64)
-    center = np.asarray([
-        representative.group_pivot_x * (width - 1), representative.group_pivot_y * (height - 1),
-    ], dtype=np.float64) if representative.group_pivot_x is not None and representative.group_pivot_y is not None else points.mean(axis=0)
-    direction = points[-1] - points[0] if len(points) > 1 else np.asarray([1.0, 0.0])
-    theta = (np.deg2rad(representative.group_axis_angle)
-             if representative.group_axis_angle is not None else float(np.arctan2(direction[1], direction[0])))
-    def rot(angle: float) -> np.ndarray:
-        return np.asarray([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], np.float64)
-    axis = rot(theta)
-    linear = rot(np.deg2rad(representative.rotation)) @ axis @ np.diag([
-        max(0.05, representative.length_scale), max(0.05, representative.width_scale),
-    ]) @ axis.T
-    translation = center + np.asarray([representative.offset_x, representative.offset_y]) - linear @ center
-    corners = np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
-    warped = corners @ linear.T + translation
-    dx0 = max(0, int(np.floor(warped[:, 0].min())) - 2)
-    dy0 = max(0, int(np.floor(warped[:, 1].min())) - 2)
-    dx1 = min(width, int(np.ceil(warped[:, 0].max())) + 2)
-    dy1 = min(height, int(np.ceil(warped[:, 1].max())) + 2)
-    if dx1 <= dx0 or dy1 <= dy0:
-        return None
-    if bounds_only:
-        return None, None, None, (dx0, dy0, dx1, dy1)
-    patch = source[y0:y1, x0:x1]
-    if representative.star_removal > 0:
-        local_points = [(x * (width - 1) - x0, y * (height - 1) - y0) for x, y in all_points]
-        patch = remove_mask_stars(patch, alpha, local_points, representative.width, representative.star_removal)
-    size = (dx1 - dx0, dy1 - dy0)
-    integer_shift = np.rint(translation).astype(np.int64)
-    if (np.allclose(linear, np.eye(2), rtol=0, atol=1e-10)
-            and np.all(np.abs(translation - integer_shift) < 1e-8)):
-        return _integer_translated_crop(patch, alpha, x0, y0, dx0, dy0, size,
-                                        int(integer_shift[0]), int(integer_shift[1]),
-                                        representative.opacity)
-    local = np.column_stack((linear, translation)).astype(np.float64)
-    local[:, 2] += linear @ np.asarray([x0, y0], np.float64) - np.asarray([dx0, dy0], np.float64)
-    source_patch = cv2.warpAffine(patch, local, size,
-                                  flags=cv2.INTER_LINEAR if fast else cv2.INTER_LANCZOS4,
-                                  borderMode=cv2.BORDER_CONSTANT)
-    warped_alpha = cv2.warpAffine(alpha, local, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    validity = cv2.warpAffine(np.ones(alpha.shape, np.float32), local, size,
-                              flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    warped_alpha = np.clip(warped_alpha * float(np.clip(representative.opacity, 0, 1)), 0, 1)
-    return source_patch, warped_alpha, validity, (dx0, dy0, dx1, dy1)
-
-
-def transformed_mask_crop(
-    source: np.ndarray, strokes: Iterable[Stroke],
-) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
-    """Build only the small affected mask rectangle, preserving paint order."""
-    fragments: list[tuple[Stroke, np.ndarray, tuple[int, int, int, int]]] = []
-    for stroke in strokes:
-        if not stroke.points:
-            continue
-        transformed = transformed_object_crop(source, replace(stroke, star_removal=0), fast=True)
-        if transformed is None:
-            continue
-        _patch, alpha, _validity, box = transformed
-        fragments.append((stroke, alpha, box))
-    if not fragments:
-        return None
-    x0 = min(box[0] for _stroke, _alpha, box in fragments)
-    y0 = min(box[1] for _stroke, _alpha, box in fragments)
-    x1 = max(box[2] for _stroke, _alpha, box in fragments)
-    y1 = max(box[3] for _stroke, _alpha, box in fragments)
-    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-    for stroke, alpha, (fx0, fy0, fx1, fy1) in fragments:
-        target = mask[fy0 - y0:fy1 - y0, fx0 - x0:fx1 - x0]
-        if stroke.erase:
-            target *= 1.0 - alpha
-        else:
-            np.maximum(target, alpha, out=target)
-    return np.clip(mask, 0.0, 1.0), (x0, y0, x1, y1)
-
-
-def auto_optimized_stroke(stroke: Stroke, enabled: bool = True) -> Stroke:
-    """Return a non-destructive mask clone with a safe full-resolution feather."""
-    if not enabled or not stroke.auto_blend_enabled or stroke.erase or stroke.feather_manual:
-        return stroke
-    recommended = (
-        int(stroke.auto_feather) if stroke.auto_feather is not None
-        else max(3, int(round(stroke.width * stroke.width_scale * 0.65)))
-    )
-    if stroke.feather >= recommended:
-        return stroke
-    optimized = replace(stroke, points=stroke.points.copy())
-    optimized.feather = recommended
-    return optimized
-
-
-def remove_local_background_cast(
-    source: np.ndarray, base: np.ndarray, alpha: np.ndarray, strength: float,
-    validity: np.ndarray | None = None,
-) -> np.ndarray:
-    """Remove a smooth RGB sky mismatch estimated outside the meteor mask."""
-    amount = float(np.clip(strength / 100.0, 0.0, 1.0))
-    if amount <= 0.0:
-        return source.astype(np.float32)
-    src = source.astype(np.float32, copy=False)
-    dst = base.astype(np.float32, copy=False)
-    difference = src - dst
-    height, width = alpha.shape
-    valid = np.ones_like(alpha, dtype=bool) if validity is None else validity > 0.98
-    background = (alpha < 0.06) & valid
-    if int(background.sum()) < 24:
-        background = (alpha < 0.20) & valid
-    ys, xs = np.nonzero(background)
-    if len(xs) < 12:
-        return src
-
-    samples = difference[ys, xs]
-    center = np.median(samples, axis=0)
-    residual_size = np.linalg.norm(samples - center, axis=1)
-    cutoff = float(np.percentile(residual_size, 72.0))
-    stable = residual_size <= max(cutoff, 1e-6)
-    xs, ys, samples = xs[stable], ys[stable], samples[stable]
-    if len(xs) < 12:
-        correction = np.broadcast_to(center, difference.shape)
-    else:
-        nx = (xs.astype(np.float32) / max(1, width - 1) - 0.5) * 2.0
-        ny = (ys.astype(np.float32) / max(1, height - 1) - 0.5) * 2.0
-        design = np.column_stack((np.ones_like(nx), nx, ny))
-        correction = np.empty_like(difference)
-        # Solve the same three-channel affine fit from its 3x3 sufficient
-        # statistics. A large ROI previously sent hundreds of thousands of
-        # rows through SVD and allocated a full HxWx3 coordinate grid.
-        design64 = design.astype(np.float64)
-        gram = design64.T @ design64
-        if np.linalg.cond(gram) < 1e8:
-            coefficients = np.linalg.solve(gram, design64.T @ samples.astype(np.float64))
-        else:
-            coefficients, *_ = np.linalg.lstsq(design, samples, rcond=None)
-        grid_x = ((np.arange(width, dtype=np.float32) / max(1, width - 1) - 0.5) * 2.0)[None, :]
-        grid_y = ((np.arange(height, dtype=np.float32) / max(1, height - 1) - 0.5) * 2.0)[:, None]
-        for channel in range(3):
-            predicted = (coefficients[0, channel] + coefficients[1, channel] * grid_x
-                         + coefficients[2, channel] * grid_y)
-            low, high = np.percentile(samples[:, channel], (8.0, 92.0))
-            correction[..., channel] = np.clip(predicted, low, high)
-    return src - correction * amount
-
-
-def analyze_meteor_blend_parameters(
-    source: np.ndarray, base: np.ndarray, stroke: Stroke, strength: str = "标准",
-    group_strokes: list[Stroke] | None = None,
-) -> dict[str, float | int | str]:
-    """Measure one meteor at full resolution and derive non-destructive blend settings."""
-    profiles = {
-        "保守": {"cleanup": 65.0, "feather": 0.82, "noise": 2.1, "peak_cap": 0.07},
-        "标准": {"cleanup": 80.0, "feather": 1.00, "noise": 3.0, "peak_cap": 0.12},
-        "强力": {"cleanup": 92.0, "feather": 1.22, "noise": 4.2, "peak_cap": 0.20},
-    }
-    profile_name = strength if strength in profiles else "标准"
-    profile = profiles[profile_name]
-    measured = replace(stroke, points=stroke.points.copy())
-    measured.auto_blend_enabled = True
-    # Auto-detected strokes already carry a transverse-profile feather. Respect
-    # that measured value instead of expanding it again from total mask width.
-    measured.auto_feather = max(3, int(round(max(3, stroke.feather) * profile["feather"])))
-    if group_strokes and len(group_strokes) > 1:
-        measured_group = [replace(
-            item, points=item.points.copy(), auto_blend_enabled=True,
-            auto_feather=max(3, int(round(max(3, item.feather) * profile["feather"]))),
-        ) for item in group_strokes]
-        transformed = transformed_group_crop(
-            source, measured_group, list(range(len(measured_group))), auto_optimize=True,
-        )
-    else:
-        transformed = transformed_object_crop(source, auto_optimized_stroke(measured, True))
-    if transformed is None:
-        return {
-            "strength": profile_name, "black_point": 0.75,
-            "cleanup": profile["cleanup"], "brightness": 100.0,
-            "feather": measured.auto_feather, "snr": 0.0,
-        }
-    source_patch, alpha, validity, (x0, y0, x1, y1) = transformed
-    base_patch = base[y0:y1, x0:x1]
-    cleaned = remove_local_background_cast(
-        source_patch, base_patch, alpha, profile["cleanup"], validity
-    )
-    positive = np.maximum(cleaned - base_patch.astype(np.float32), 0.0)
-    luma = positive[..., 0] * 0.0722 + positive[..., 1] * 0.7152 + positive[..., 2] * 0.2126
-    ring = (alpha < 0.04) & (validity > 0.98)
-    active = (alpha > 0.10) & (validity > 0.98)
-    noise = luma[ring]
-    signal = luma[active]
-    clip_max = 65535.0 if source.dtype == np.uint16 or base.dtype == np.uint16 else 255.0
-    unit = clip_max / 255.0
-    if noise.size >= 24:
-        center = float(np.median(noise))
-        mad = float(np.median(np.abs(noise - center)))
-    else:
-        center, mad = 0.0, 0.0
-    peak = float(np.percentile(signal, 99.0)) if signal.size else unit
-    noise_sigma = max(unit * 0.35, 1.4826 * mad)
-    snr = max(0.0, (peak - center) / max(noise_sigma, 1e-6))
-    proposed_black = max(unit * 0.75, center + profile["noise"] * noise_sigma)
-    black = min(proposed_black, max(unit * 0.75, peak * profile["peak_cap"]))
-    # Weak meteors receive gentler cleanup and a small compensation for the
-    # adaptive black subtraction; strong meteors can tolerate firmer rejection.
-    weak_factor = float(np.clip((snr - 3.0) / 12.0, 0.0, 1.0))
-    cleanup = profile["cleanup"] - (1.0 - weak_factor) * (10.0 if profile_name != "保守" else 5.0)
-    compensation = float(np.clip(100.0 + black / max(peak, unit) * 55.0, 100.0, 118.0))
-    return {
-        "strength": profile_name,
-        "black_point": round(black / unit, 3),
-        "cleanup": round(cleanup, 1),
-        "brightness": round(compensation, 1),
-        "feather": int(measured.auto_feather),
-        "snr": round(snr, 2),
-    }
-
-
-def dominant_meteor_signal_gate(
-    positive_signal: np.ndarray, alpha: np.ndarray, stroke: Stroke,
-    cleanup_strength: float = 70.0, *, linked_group: bool = False,
-) -> np.ndarray:
-    """Keep the meteor while applying an automatic Lighten/Levels-style cutoff."""
-    luminance = (
-        positive_signal[..., 0] * 0.0722
-        + positive_signal[..., 1] * 0.7152
-        + positive_signal[..., 2] * 0.2126
-    )
-    active = alpha > 0.025
-    values = luminance[active]
-    if values.size < 12 or float(values.max()) <= 0.0:
-        return np.zeros_like(alpha, dtype=np.float32)
-    # Use sky outside the actual mask as the noise reference. This also works
-    # for hard-edged masks with zero feather, where no intermediate-alpha ring
-    # exists at all.
-    ring = alpha < 0.025
-    noise = luminance[ring]
-    if noise.size < 24:
-        noise = values
-    median = float(np.median(noise))
-    mad = float(np.median(np.abs(noise - median)))
-    floor = 1.0 if float(values.max()) <= 255.0 else 64.0
-    active_median = float(np.median(values))
-    active_high = float(np.percentile(values, 97.0))
-    has_distinct_highlight = active_high > active_median + floor * 4.0
-    noise_limit = median + 3.5 * 1.4826 * mad
-    threshold = max(
-        floor, noise_limit,
-        # A broad hand-painted mask usually contains much more sky than meteor.
-        # Treat its median positive luminance as the PS Levels black point so a
-        # weak RGB cast cannot survive merely because one channel is brighter.
-        active_median + floor if has_distinct_highlight else floor,
-        float(np.percentile(values, 72.0)) * 0.85,
-    )
-    seeds = ((luminance > threshold + floor * 0.01) & (alpha > 0.055)).astype(np.uint8)
-    count, labels, stats, _centers = cv2.connectedComponentsWithStats(seeds, connectivity=8)
-    if count <= 1:
-        return np.zeros_like(alpha, dtype=np.float32)
-    best_component: tuple[float, int] | None = None
-    # Most seeds are compact stars. Their maximum possible score is bounded by
-    # their area, the brightest pixel anywhere in the mask, and the maximum
-    # core/shape weights. Once that bound loses to the current best component,
-    # no smaller component can become the meteor. Keep the exact scoring for
-    # every component that can still win.
-    score_ceiling_per_pixel = (
-        max(1.0, np.sqrt(float(values.max()))) * 1.5 * (0.55 + 4.0 * 0.28)
-    )
-    indices = np.argsort(-stats[1:, cv2.CC_STAT_AREA], kind="stable") + 1
-    for index in indices:
-        area = int(stats[index, cv2.CC_STAT_AREA])
-        if area < 3:
-            break
-        if best_component is not None and area * score_ceiling_per_pixel < best_component[0]:
-            break
-        left, top, width, height = map(int, stats[index, :4])
-        region = np.s_[top:top + height, left:left + width]
-        component = labels[region] == index
-        peak = float(np.percentile(luminance[region][component], 90.0))
-        core_overlap = float(np.mean(alpha[region][component]))
-        cy, cx = np.nonzero(component)
-        elongation = 1.0
-        if len(cx) >= 5:
-            coordinates = np.column_stack((cx, cy)).astype(np.float32)
-            covariance = np.cov(coordinates, rowvar=False)
-            eigenvalues = np.linalg.eigvalsh(covariance)
-            if float(eigenvalues[-1]) > 1e-6:
-                elongation = float(np.sqrt(
-                    eigenvalues[-1] / max(float(eigenvalues[0]), 0.25)
-                ))
-        # Meteor signal should form a continuous elongated component. Compact
-        # stars and block fragments are deliberately disadvantaged even when
-        # locally bright.
-        shape_weight = 0.55 + min(4.0, elongation) * 0.28
-        score = (
-            area * max(1.0, np.sqrt(peak)) * (0.5 + core_overlap) * shape_weight,
-            int(index),
-        )
-        if best_component is None or score > best_component:
-            best_component = score
-    if best_component is None:
-        return np.zeros_like(alpha, dtype=np.float32)
-    dominant_index = best_component[1]
-    dominant = (labels == dominant_index).astype(np.uint8)
-    # The bright core and a faint taper can be disconnected at the high seed
-    # threshold even when the user painted one complete meteor.  Starting from
-    # the dominant core, trace a lower-threshold 1-D run along its principal
-    # axis. This protects aligned weak head/tail pixels without admitting
-    # unrelated blocks elsewhere in a broad hand-painted mask.
-    protected = dominant.copy()
-    weak_corridor_weight = None
-    dominant_y, dominant_x = np.nonzero(dominant)
-    if len(stroke.points) >= 2 and len(dominant_x) >= 5:
-        coordinates = np.column_stack((dominant_x, dominant_y)).astype(np.float32)
-        center = coordinates.mean(axis=0)
-        covariance = np.cov(coordinates, rowvar=False)
-        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-        axis = eigenvectors[:, int(np.argmax(eigenvalues))].astype(np.float32)
-        grid_y, grid_x = np.mgrid[0:alpha.shape[0], 0:alpha.shape[1]].astype(np.float32)
-        along = (grid_x - center[0]) * axis[0] + (grid_y - center[1]) * axis[1]
-        across = np.abs(
-            (grid_x - center[0]) * (-axis[1]) + (grid_y - center[1]) * axis[0]
-        )
-        corridor_radius = float(np.clip(
-            stroke.width * max(0.05, stroke.width_scale) * 0.24, 3.0, 14.0
-        ))
-        weak_threshold = max(
-            floor,
-            median + 2.0 * 1.4826 * mad,
-            float(np.percentile(values, 35.0)) * 0.55,
-        )
-        weak_pixels = (
-            (luminance > weak_threshold)
-            & (alpha > 0.055)
-            & (across <= corridor_radius)
-        )
-        if np.any(weak_pixels):
-            weak_projection = np.rint(along[weak_pixels]).astype(np.int32)
-            dominant_projection = np.rint(along[dominant > 0]).astype(np.int32)
-            low_projection = int(min(weak_projection.min(), dominant_projection.min()))
-            high_projection = int(max(weak_projection.max(), dominant_projection.max()))
-            profile = np.zeros(high_projection - low_projection + 1, np.uint8)
-            profile[weak_projection - low_projection] = 1
-            # Bridge small gaps in a fading trail, then discard isolated stars.
-            close_length = int(np.clip(round(
-                stroke.width * max(0.05, stroke.width_scale) * 2.20
-            ), 7, 161)) | 1
-            profile = cv2.morphologyEx(
-                profile[None, :], cv2.MORPH_CLOSE,
-                np.ones((1, close_length), np.uint8),
-            )[0]
-            minimum_run = max(4, int(round(corridor_radius * 0.55)))
-            padded_profile = np.pad(profile.astype(np.int8), (1, 1))
-            run_starts = np.flatnonzero(np.diff(padded_profile) == 1)
-            run_ends = np.flatnonzero(np.diff(padded_profile) == -1)
-            dominant_low = int(dominant_projection.min() - low_projection)
-            dominant_high = int(dominant_projection.max() - low_projection)
-            chosen_run = None
-            chosen_overlap = -1
-            for run_start, run_end in zip(run_starts, run_ends):
-                if run_end - run_start < minimum_run:
-                    continue
-                overlap = max(
-                    0, min(int(run_end), dominant_high + 1)
-                    - max(int(run_start), dominant_low)
-                )
-                if overlap > chosen_overlap:
-                    chosen_overlap = overlap
-                    chosen_run = (int(run_start), int(run_end))
-            if chosen_run is not None and chosen_overlap > 0:
-                projection_index = np.rint(along).astype(np.int32) - low_projection
-                axial_support = (
-                    (projection_index >= chosen_run[0])
-                    & (projection_index < chosen_run[1])
-                )
-                protected |= (weak_pixels & axial_support).astype(np.uint8)
-                if np.any(protected != dominant):
-                    # Only the gain from the weak-tail branch needs this narrow
-                    # corridor. The original bright core keeps its normal soft
-                    # support, including off-axis pixels already accepted there.
-                    trusted_radius = float(np.clip(
-                        stroke.width * max(0.05, stroke.width_scale) * 0.14,
-                        1.5, 3.0,
-                    ))
-                    weak_corridor_weight = np.clip(
-                        trusted_radius + 0.5 - across, 0.0, 1.0,
-                    ).astype(np.float32)
-    radius = int(np.clip(round(max(2.0, stroke.width * stroke.width_scale) * 0.32), 2, 18))
-    kernel_size = radius * 2 + 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    sigma = max(0.8, radius * 0.45)
-    def soft_support(mask: np.ndarray) -> np.ndarray:
-        result = cv2.dilate(mask, kernel).astype(np.float32)
-        result = cv2.GaussianBlur(result, (0, 0), sigmaX=sigma, sigmaY=sigma)
-        peak = float(result.max())
-        if peak > 0:
-            result /= peak
-        return result
-    support = soft_support(dominant)
-    # Reproduce the article's "Lighten + Levels + soft black mask" stage. RGB
-    # channel-wise positive residuals alone retain weak magenta/green blocks;
-    # one luminance gate removes those blocks without changing meteor colour.
-    black = max(
-        floor * 0.5, noise_limit,
-        active_median if has_distinct_highlight else floor * 0.5,
-    )
-    white = max(black + floor, threshold)
-    levels = np.clip((luminance - black) / (white - black), 0.0, 1.0)
-    levels = levels * levels * (3.0 - 2.0 * levels)
-    # Cleanup is intentionally stronger in the dark end than a linear slider.
-    # At the default 70%, only 2.7% of a below-black-point residual survives
-    # (the previous quadratic mapping retained 9%, visible on dark skies).
-    amount = 1.0 - (1.0 - float(np.clip(cleanup_strength / 100.0, 0.0, 1.0))) ** 3
-    # Keep existing projects identical through 100. The extended range tightens
-    # only the residual tone gate, never over-subtracts the fitted RGB sky or
-    # raises the detection threshold that finds the meteor's faint tail.
-    extra = float(np.clip(cleanup_strength / 100.0 - 1.0, 0.0, 2.0))
-    if extra > 0:
-        levels = levels ** (1.0 + extra)
-    tonal_gate = (1.0 - amount) + amount * levels
-    baseline_gate = support * tonal_gate
-    if weak_corridor_weight is not None:
-        support = soft_support(protected)
-        tail_floor = cv2.GaussianBlur(
-            protected.astype(np.float32), (0, 0), sigmaX=1.15
-        )
-        if float(tail_floor.max()) > 0:
-            tail_floor /= float(tail_floor.max())
-        # Aligned weak samples have already passed the noise and continuity
-        # checks above. Do not run them through the 2.7%-at-default dark-end
-        # gate again, or a complete hand-painted trail becomes core-only.
-        tonal_gate = np.maximum(tonal_gate, tail_floor * 0.32)
-        extended_gate = support * tonal_gate
-        if not linked_group:
-            return np.clip(extended_gate, 0.0, 1.0)
-        return np.clip(
-            baseline_gate + np.maximum(extended_gate - baseline_gate, 0.0)
-            * weak_corridor_weight, 0.0, 1.0,
-        )
-    # Alpha is applied later by the compositor. Geometry and tonal rejection
-    # belong here; multiplying alpha again would dim the bright core twice.
-    return np.clip(baseline_gate, 0.0, 1.0)
-
-
-def auto_signal_needs_fallback(
-    positive_signal: np.ndarray, alpha: np.ndarray, clip_max: float,
-) -> bool:
-    """Cheaply identify an auto-optimized mask whose useful signal collapsed."""
-    luminance = (
-        positive_signal[..., 0] * 0.0722
-        + positive_signal[..., 1] * 0.7152
-        + positive_signal[..., 2] * 0.2126
-    )
-    mask_area = int((alpha > 0.01).sum())
-    if mask_area < 24:
-        return False
-    signal_floor = 1.0 if clip_max <= 255.0 else 64.0
-    active = int(((luminance > signal_floor) & (alpha > 0.01)).sum())
-    # Normal trails occupy several percent of a painted/feathered mask.  A
-    # result below 1.5% is suspicious enough to justify the more expensive
-    # conservative extraction and retention comparison.
-    return active < max(24, int(round(mask_area * 0.015)))
-
-
-def adjust_composite_base_exposure(
-    composite: np.ndarray, base: np.ndarray, exposure_ev: float,
-) -> np.ndarray:
-    """Adjust only the clean base while preserving the extracted meteor signal."""
-    if abs(float(exposure_ev)) < 1e-6:
-        # The caller owns the composite. A zero-EV display needs no 8K copy;
-        # write paths that need isolation already allocate their own result.
-        return composite
-    clip_max = 65535.0 if composite.dtype == np.uint16 or base.dtype == np.uint16 else 255.0
-    base_float = base.astype(np.float32)
-    signal = composite.astype(np.float32) - base_float
-    adjusted_base = base_float * float(2.0 ** np.clip(exposure_ev, -4.0, 4.0))
-    return np.clip(adjusted_base + signal, 0.0, clip_max).astype(composite.dtype)
-
-
-def compose_meteor_objects(
-    source: np.ndarray,
-    base: np.ndarray,
-    strokes: Iterable[Stroke],
-    match_exposure: bool,
-    curve_enabled: bool,
-    curve_shadows: float,
-    curve_highlights: float,
-    blend_mode: str = "natural",
-    preserve_brightness: bool = True,
-    meteor_brightness: float = 100.0,
-    background_cleanup: float = 70.0,
-    auto_optimize: bool = True,
-    *, background: np.ndarray | None = None,
-    canvas_origin: tuple[int, int] | None = None,
-    context_base: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    clip_max = 65535.0 if base.dtype == np.uint16 or source.dtype == np.uint16 else 255.0
-    # Keep the full frame in its native dtype. Only small meteor patches become
-    # float32, avoiding a 3–4× full-frame allocation for every source layer.
-    result = base.copy()
-    extraction_base = base if background is None else background
-    height, width = base.shape[:2]
-    union = np.zeros((height, width), np.float16)
-    ordered_strokes = list(strokes)
-    erase_after_cache: dict[tuple[int, ...], tuple[np.ndarray, tuple[int, int, int, int]] | None] = {}
-    completed_groups: set[str] = set()
-    for stroke_index, stroke in enumerate(ordered_strokes):
-        if stroke.erase:
-            continue
-        group_id = stroke.group_id
-        group_indices = (
-            [index for index, item in enumerate(ordered_strokes) if item.group_id == group_id]
-            if group_id is not None else [stroke_index]
-        )
-        grouped = group_id is not None and len(group_indices) > 1
-        linked_group = sum(
-            bool(ordered_strokes[index].points) and not ordered_strokes[index].erase
-            for index in group_indices
-        ) > 1
-        if grouped and group_id in completed_groups:
-            continue
-        if grouped:
-            completed_groups.add(group_id)
-            group_points = [point for index in group_indices if not ordered_strokes[index].erase
-                            for point in ordered_strokes[index].points]
-            composite_stroke = replace(auto_optimized_stroke(stroke, auto_optimize), points=group_points)
-            transformed = transformed_group_crop(
-                source, ordered_strokes, group_indices, auto_optimize=auto_optimize,
-            )
-        else:
-            composite_stroke = auto_optimized_stroke(stroke, auto_optimize)
-            transformed = transformed_object_crop(source, composite_stroke)
-        if transformed is None:
-            continue
-        source_patch, alpha, validity, (x0, y0, x1, y1) = transformed
-        object_blend = blend_mode if stroke.blend_mode_override is None else stroke.blend_mode_override
-        # Local edits write only their changed rectangle, but fitting and
-        # signal gates must see the whole meteor against the clean full base.
-        full_context = (
-            canvas_origin is not None and context_base is not None
-            and blend_kind(object_blend) != 'legacy'
-        )
-        if full_context:
-            origin_x, origin_y = canvas_origin
-            if x1 <= origin_x or y1 <= origin_y or x0 >= origin_x + width or y0 >= origin_y + height:
-                continue
-        elif canvas_origin is not None:
-            origin_x, origin_y = canvas_origin
-            x0, x1 = x0 - origin_x, x1 - origin_x
-            y0, y1 = y0 - origin_y, y1 - origin_y
-            # A long transformed trail may only partly overlap a local write
-            # ROI. Keep the source, alpha and validity windows aligned with the
-            # clipped destination; negative NumPy slices silently wrap instead.
-            cx0, cy0 = max(0, x0), max(0, y0)
-            cx1, cy1 = min(width, x1), min(height, y1)
-            if cx1 <= cx0 or cy1 <= cy0:
-                continue
-            sx0, sy0 = cx0 - x0, cy0 - y0
-            sx1, sy1 = sx0 + cx1 - cx0, sy0 + cy1 - cy0
-            source_patch = source_patch[sy0:sy1, sx0:sx1]
-            alpha = alpha[sy0:sy1, sx0:sx1]
-            validity = validity[sy0:sy1, sx0:sx1]
-            x0, y0, x1, y1 = cx0, cy0, cx1, cy1
-        # Mask edits are chronological, like Photoshop: an eraser affects paint
-        # that existed before it, while a later brush stroke can paint the area
-        # back. The old implementation combined every eraser last, making it
-        # impossible to supplement a mask after any erase operation.
-        later_eraser_indices = tuple(
-            index for index in range(stroke_index + 1, len(ordered_strokes))
-            if ordered_strokes[index].erase and (
-                ordered_strokes[index].group_id is None
-                or (not grouped and ordered_strokes[index].group_id == group_id)
-            )
-        )
-        if later_eraser_indices:
-            cache_key = later_eraser_indices
-            if cache_key not in erase_after_cache:
-                erase_after_cache[cache_key] = build_mask_crop(
-                    [
-                        replace(ordered_strokes[index], erase=False,
-                                points=ordered_strokes[index].points.copy())
-                        for index in later_eraser_indices
-                    ],
-                    source.shape[1] if canvas_origin is not None else width,
-                    source.shape[0] if canvas_origin is not None else height,
-                )
-            erased = erase_after_cache[cache_key]
-            if erased is not None:
-                erase_crop, (ex0, ey0, ex1, ey1) = erased
-                if canvas_origin is not None and not full_context:
-                    ex0, ex1 = ex0 - origin_x, ex1 - origin_x
-                    ey0, ey1 = ey0 - origin_y, ey1 - origin_y
-                ox0, oy0 = max(x0, ex0), max(y0, ey0)
-                ox1, oy1 = min(x1, ex1), min(y1, ey1)
-                if ox1 > ox0 and oy1 > oy0:
-                    alpha[oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0] *= 1.0 - erase_crop[
-                        oy0 - ey0:oy1 - ey0, ox0 - ex0:ox1 - ex0
-                    ]
-        if not np.any(alpha > 0.001):
-            continue
-        # Every meteor must be extracted against the same immutable clean base.
-        # Using ``result`` here made local matching and brightness depend on the
-        # hidden stroke order whenever two transformed masks overlapped.
-        base_patch = (
-            context_base[y0:y1, x0:x1] if full_context else
-            (extraction_base if blend_kind(object_blend) != 'legacy' else base)[y0:y1, x0:x1]
-        )
-        raw_source = source_patch.astype(np.float32)
-        object_cleanup = (
-            stroke.background_cleanup_override
-            if stroke.background_cleanup_override is not None
-            else (
-                stroke.auto_cleanup
-                if auto_optimize and stroke.auto_blend_enabled and stroke.auto_cleanup is not None
-                else background_cleanup
-            )
-        )
-        cleaned_source = remove_local_background_cast(
-            raw_source, base_patch, alpha, object_cleanup, validity
-        )
-        source_float = cleaned_source.copy()
-        object_match = match_exposure if stroke.match_exposure_override is None else stroke.match_exposure_override
-        if object_match:
-            source_float = locally_match(source_float, base_patch, alpha)
-        if curve_enabled:
-            source_float = apply_meteor_curve(source_float, alpha, curve_shadows, curve_highlights, clip_max)
-        # Brightness is applied only to positive meteor signal relative to the
-        # destination, so the surrounding sky is not lifted with the meteor.
-        object_preserve = (
-            preserve_brightness
-            if stroke.preserve_brightness_override is None
-            else stroke.preserve_brightness_override
-        )
-        processed_positive = np.maximum(source_float - base_patch, 0.0)
-        if object_preserve:
-            original_positive = np.maximum(cleaned_source - base_patch, 0.0)
-            positive = np.maximum(processed_positive, original_positive)
-        else:
-            positive = processed_positive
-        object_brightness = (
-            stroke.brightness_override
-            if stroke.brightness_override is not None
-            else (
-                stroke.auto_brightness
-                if auto_optimize and stroke.auto_blend_enabled and stroke.auto_brightness is not None
-                else meteor_brightness
-            )
-        )
-        gain = float(np.clip(object_brightness / 100.0, 0.0, 4.0))
-        scaled_positive = positive if gain == 1.0 else positive * gain
-        object_saturation = 100.0 if stroke.saturation_override is None else stroke.saturation_override
-        saturation = float(np.clip(object_saturation / 100.0, 0.0, 3.0))
-        if saturation != 1.0:
-            signal_luma = (
-                scaled_positive[..., 0] * 0.0722
-                + scaled_positive[..., 1] * 0.7152
-                + scaled_positive[..., 2] * 0.2126
-            )[..., None]
-            scaled_positive = np.clip(
-                signal_luma + (scaled_positive - signal_luma) * saturation, 0.0, clip_max,
-            )
-        elif gain != 1.0:
-            scaled_positive = np.clip(scaled_positive, 0.0, clip_max)
-        signal_gate = dominant_meteor_signal_gate(
-            scaled_positive, alpha, composite_stroke, object_cleanup,
-            linked_group=linked_group,
-        )
-        scaled_positive *= signal_gate[..., None]
-        if auto_optimize or stroke.black_point_override is not None:
-            # Fit-to-window display can hide one-level residuals. Estimate a per-object black point from
-            # the corrected outer sky, then subtract it from luminance while
-            # preserving meteor colour and strong core/tail structure.
-            residual = np.maximum(cleaned_source - base_patch, 0.0)
-            residual_luma = (
-                residual[..., 0] * 0.0722
-                + residual[..., 1] * 0.7152
-                + residual[..., 2] * 0.2126
-            )
-            ring = (alpha < 0.04) & (validity > 0.98)
-            noise = residual_luma[ring]
-            floor = 0.75 if clip_max <= 255.0 else 192.0
-            if stroke.black_point_override is not None:
-                black_point = float(np.clip(stroke.black_point_override, 0.0, 20.0)) * clip_max / 255.0
-            elif (
-                stroke.auto_blend_enabled and stroke.auto_black_point is not None
-            ):
-                black_point = float(stroke.auto_black_point) * clip_max / 255.0
-            elif noise.size >= 24:
-                noise_center = float(np.median(noise))
-                noise_mad = float(np.median(np.abs(noise - noise_center)))
-                black_point = max(floor, noise_center + 3.0 * 1.4826 * noise_mad)
-            else:
-                black_point = floor
-            isolated_luma = (
-                scaled_positive[..., 0] * 0.0722
-                + scaled_positive[..., 1] * 0.7152
-                + scaled_positive[..., 2] * 0.2126
-            )
-            # Soft subtraction is less mechanical than a hard curve cutoff:
-            # pixels just above noise fade in smoothly; strong signal loses only
-            # a negligible constant and keeps its original colour ratios.
-            retained = np.maximum(isolated_luma - black_point, 0.0)
-            signal_scale = retained / np.maximum(isolated_luma, 1e-6)
-            scaled_positive *= signal_scale[..., None]
-        if (
-            auto_optimize and stroke.auto_blend_enabled
-            and auto_signal_needs_fallback(scaled_positive, alpha, clip_max)
-        ):
-            # Automatic cleanup is allowed to remove sky residuals, but it must
-            # never erase the meteor it was asked to protect.  This matters most
-            # after a meteor has been moved: the source sky and destination sky
-            # can differ enough that local matching plus a strong cleanup value
-            # collapses a long trail to only a few bright pixels.  Build a second,
-            # deliberately conservative extraction and use it only when the
-            # optimized result has lost nearly all of that coherent signal.
-            fallback_cleanup = min(float(object_cleanup), 45.0)
-            fallback_cleaned = remove_local_background_cast(
-                raw_source, base_patch, alpha, fallback_cleanup, validity
-            )
-            fallback_source = fallback_cleaned
-            if curve_enabled:
-                fallback_source = apply_meteor_curve(
-                    fallback_source, alpha, curve_shadows, curve_highlights, clip_max
-                )
-            fallback_processed = np.maximum(fallback_source - base_patch, 0.0)
-            if object_preserve:
-                fallback_original = np.maximum(fallback_cleaned - base_patch, 0.0)
-                fallback_positive = np.maximum(fallback_processed, fallback_original)
-            else:
-                fallback_positive = fallback_processed
-            fallback_positive *= gain
-            fallback_luma = (
-                fallback_positive[..., 0] * 0.0722
-                + fallback_positive[..., 1] * 0.7152
-                + fallback_positive[..., 2] * 0.2126
-            )[..., None]
-            fallback_positive = np.clip(
-                fallback_luma + (fallback_positive - fallback_luma) * saturation,
-                0.0, clip_max,
-            )
-            fallback_gate = dominant_meteor_signal_gate(
-                fallback_positive, alpha, composite_stroke, fallback_cleanup,
-                linked_group=linked_group,
-            )
-            fallback_positive *= fallback_gate[..., None]
-            fallback_isolated = (
-                fallback_positive[..., 0] * 0.0722
-                + fallback_positive[..., 1] * 0.7152
-                + fallback_positive[..., 2] * 0.2126
-            )
-            # Keep a small noise floor even in fallback mode.  The fallback is
-            # not a raw paste; it is the conservative end of the same isolated
-            # meteor pipeline.
-            conservative_black = 0.75 if clip_max <= 255.0 else 192.0
-            fallback_retained = np.maximum(fallback_isolated - conservative_black, 0.0)
-            fallback_positive *= (
-                fallback_retained / np.maximum(fallback_isolated, 1e-6)
-            )[..., None]
-
-            optimized_luma = (
-                scaled_positive[..., 0] * 0.0722
-                + scaled_positive[..., 1] * 0.7152
-                + scaled_positive[..., 2] * 0.2126
-            )
-            fallback_luma = (
-                fallback_positive[..., 0] * 0.0722
-                + fallback_positive[..., 1] * 0.7152
-                + fallback_positive[..., 2] * 0.2126
-            )
-            signal_floor = 1.0 if clip_max <= 255.0 else 64.0
-            fallback_active = (fallback_luma > signal_floor) & (alpha > 0.01)
-            optimized_active = (optimized_luma > signal_floor) & (alpha > 0.01)
-            fallback_count = int(fallback_active.sum())
-            optimized_count = int(optimized_active.sum())
-            fallback_energy = float(fallback_luma[fallback_active].sum()) if fallback_count else 0.0
-            optimized_energy = float(optimized_luma[optimized_active].sum()) if optimized_count else 0.0
-            severe_signal_loss = (
-                fallback_count >= 24
-                and (
-                    optimized_count < max(12, int(round(fallback_count * 0.12)))
-                    or optimized_energy < fallback_energy * 0.10
-                )
-            )
-            if severe_signal_loss:
-                scaled_positive = fallback_positive
-        # Never paste the source sky itself. Only the isolated positive meteor
-        # residual is allowed into the clean base, preventing stars, trees and
-        # projection seams inside a broad feather from appearing in the result.
-        source_float = base_patch + scaled_positive
-        if object_blend in {"normal", "普通粘贴"}:
-            candidate = source_float
-        elif object_blend in {"residual", "亮度残差"}:
-            positive = np.maximum(source_float - base_patch, 0.0)
-            candidate = np.clip(base_patch + positive, 0.0, clip_max)
-        else:
-            candidate = np.maximum(base_patch, source_float)
-        effective_alpha = alpha
-        if object_preserve:
-            signal_luminance = (
-                scaled_positive[..., 0] * 0.0722
-                + scaled_positive[..., 1] * 0.7152
-                + scaled_positive[..., 2] * 0.2126
-            )
-            active_signal = signal_luminance[(alpha > 0.01) & (signal_luminance > 0.0)]
-            if active_signal.size >= 5:
-                low, high = (float(v) for v in np.percentile(active_signal, (55.0, 99.5)))
-                if high > low + 1e-6:
-                    highlight = np.clip((signal_luminance - low) / (high - low), 0.0, 1.0)
-                    highlight = highlight * highlight * (3.0 - 2.0 * highlight)
-                else:
-                    highlight = (signal_luminance > 0.0).astype(np.float32)
-                # Preserve the bright core while leaving the feathered edge and
-                # faint tail smooth. This compensates for alpha and resampling loss.
-                opacity_ceiling = float(np.clip(stroke.opacity, 0, 1)) if blend_kind(object_blend) != 'legacy' else 1.0
-                effective_alpha = alpha + (opacity_ceiling - alpha) * highlight
-        if full_context:
-            cx0, cy0 = max(x0, origin_x), max(y0, origin_y)
-            cx1, cy1 = min(x1, origin_x + width), min(y1, origin_y + height)
-            sx0, sy0 = cx0 - x0, cy0 - y0
-            sx1, sy1 = sx0 + cx1 - cx0, sy0 + cy1 - cy0
-            scaled_positive = scaled_positive[sy0:sy1, sx0:sx1]
-            effective_alpha = effective_alpha[sy0:sy1, sx0:sx1]
-            alpha = alpha[sy0:sy1, sx0:sx1]
-            x0, y0, x1, y1 = cx0 - origin_x, cy0 - origin_y, cx1 - origin_x, cy1 - origin_y
-        if blend_kind(object_blend) == 'legacy':
-            a = effective_alpha[..., None]
-            blended = base_patch * (1.0 - a) + candidate * a
-        # New modes accumulate isolated signal with the chosen blend formula;
-        # existing projects retain the original maximum-lighten merge.
-        destination = result[y0:y1, x0:x1]
-        if blend_kind(object_blend) != 'legacy':
-            result[y0:y1, x0:x1] = blend_signal(destination, scaled_positive, effective_alpha, clip_max, object_blend).astype(base.dtype)
-        else:
-            result[y0:y1, x0:x1] = np.maximum(
-                destination, np.clip(blended, 0, clip_max).astype(base.dtype)
-            )
-        union[y0:y1, x0:x1] = np.maximum(
-            union[y0:y1, x0:x1], alpha.astype(np.float16, copy=False)
-        )
-    return result, union
-
-
-def compose_meteor_sources(
-    aligned_source: np.ndarray,
-    original_source: np.ndarray,
-    base: np.ndarray,
-    strokes: Iterable[Stroke],
-    *settings, background: np.ndarray | None = None,
-    canvas_origin: tuple[int, int] | None = None,
-    context_base: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Composite one photograph whose meteors may use different pixel sources.
-
-    The aligned and untouched images share the same canvas dimensions, but each
-    positive stroke is evaluated only against the source selected for that
-    meteor. Erasers are source-local as well, matching what the user saw while
-    painting in either source view.
-    """
-    ordered = list(strokes)
-    result = base.copy()
-    union = np.zeros(base.shape[:2], dtype=np.float16)
-    sources = {"aligned": aligned_source, "original": original_source}
-    global_mode = settings[4] if len(settings) > 4 else 'natural'
-    accumulates = any(blend_kind(global_mode if s.blend_mode_override is None else s.blend_mode_override) != 'legacy' for s in ordered if not s.erase)
-    for mode in ("aligned", "original"):
-        selected = [item for item in ordered if normalized_source_mode(item) == mode]
-        if not any(not item.erase and item.points for item in selected):
-            continue
-        source_result, source_mask = compose_meteor_objects(
-            sources[mode], result if accumulates else base, selected, *settings,
-            background=base if background is None else background,
-            canvas_origin=canvas_origin,
-            context_base=context_base,
-        )
-        result = source_result if accumulates else np.maximum(result, source_result)
-        union = np.maximum(union, source_mask)
-    return result, union
+# Legacy module names stay available to the editor and existing integrations.
+# Pixel algorithms and the Stroke type live in the Tk-free core.
+from meteor_composer_core import *
 
 
 class MeteorComposer(tk.Tk):
@@ -2469,7 +84,7 @@ class MeteorComposer(tk.Tk):
         width = min(1280, int(self.winfo_screenwidth() * .9))
         height = min(820, int(self.winfo_screenheight() * .85))
         self.geometry(f"{width}x{height}+{(self.winfo_screenwidth()-width)//2}+{max(20, (self.winfo_screenheight()-height)//2-20)}")
-        self.minsize(min(1000, width), min(680, height))
+        self.minsize(min(660, width), min(500, height))
 
         self.source_dir = tk.StringVar()
         self.base_dir = tk.StringVar()
@@ -2490,6 +105,13 @@ class MeteorComposer(tk.Tk):
         self.meteor_brightness = tk.IntVar(value=100)
         self.brightness_override = tk.BooleanVar(value=False)
         self.default_background_cleanup = tk.IntVar(value=70)
+        self.batch_brightness = tk.IntVar(value=100)
+        self.batch_cleanup = tk.IntVar(value=70)
+        # A slider gesture has one immutable target set.  Material filters are
+        # deliberately live for navigation, but changing one mid-drag must
+        # never redirect the remainder of that drag to different meteors.
+        self.batch_adjustment_gesture_field: str | None = None
+        self.batch_adjustment_gesture_refs: list[tuple[str, int]] = []
         self.auto_optimize = tk.BooleanVar(value=True)
         self.auto_optimize_strength = tk.StringVar(value="标准")
         self.selected_auto_summary = tk.StringVar(value="自动参数：尚未分析")
@@ -2530,6 +152,11 @@ class MeteorComposer(tk.Tk):
         self.source_state_label = tk.StringVar(value="当前素材：自动对齐图")
         self.blend_preview_label = tk.StringVar(value="显示融合")
         self.source_preview_label = tk.StringVar(value="显示来源")
+        # The material browser is the navigation authority.  This text is
+        # deliberately independent from the source filename: it tells the
+        # user where the current photo sits in the *visible* filtered list.
+        self.canvas_navigation_label = tk.StringVar(value="0 / 0")
+        self.canvas_toolbar_compact = False
         self.show_mask = tk.BooleanVar(value=True)
         self.h_mask_held = False
         self.status = tk.StringVar(value="")
@@ -2541,6 +168,15 @@ class MeteorComposer(tk.Tk):
         self.original_sources: dict[str, Path] = {}
         self.use_original_sources: set[str] = set()
         self.alignment_statuses: dict[str, str] = {}
+        # Presentation-only labels for material navigation. They never gate
+        # compositing or export, and older projects simply start colourless.
+        self.material_color_tags: dict[str, str] = {}
+        # Project-only removals are tombstones, never filesystem operations.
+        # They keep a re-scan from silently reintroducing a deliberately
+        # removed source until the user explicitly restores it with undo.
+        self.removed_materials: set[str] = set()
+        self.project_remove_undo: list[dict] = []
+        self.project_remove_redo: list[dict] = []
         self.strokes: dict[str, list[Stroke]] = {}
         self.candidates: dict[str, list[Stroke]] = {}
         self.candidate_thresholds: dict[str, int] = {}
@@ -2584,7 +220,8 @@ class MeteorComposer(tk.Tk):
         self.full_precision_cache_bytes = 0
         self.full_display_cache_budget = display_budget
         self.full_precision_cache_budget = precision_budget
-        self.full_cache_inflight: dict[tuple[str, str, int, int], threading.Event] = {}
+        self.full_cache_inflight: dict[tuple[str, str, int, int], _FullImageFlight] = {}
+        self.full_decode_inflight: dict[tuple[str, int, int], _FullImageFlight] = {}
         self.full_cache_pinned_paths: set[str] = set()
         self.prefetch_generation = 0
         self.prefetch_active_count = 0
@@ -2593,15 +230,24 @@ class MeteorComposer(tk.Tk):
         self.viewport_cache_budget = viewport_budget
         self.preview_frame_serial = 0
         self.preview_mask_overlay: tuple[np.ndarray, tuple[int, int, int, int]] | None = None
+        # Source-mask editing can contain dozens of strokes spread across an 8K
+        # frame.  Keep only the displayed viewport's alpha here; constructing
+        # one union rectangle for every stroke can otherwise allocate a whole
+        # 8K float mask merely to tint one screen-sized area.
+        self.source_mask_overlay_strokes: tuple[Stroke, ...] = ()
+        self.source_mask_overlay_revision = 0
+        self.source_mask_viewport_cache: tuple[tuple, tuple[np.ndarray, tuple[int, int, int, int]] | None] | None = None
         self.preview_request_id = 0
         self.preview_selection_after_id: str | None = None
         self.tree_blank_pointer_active = False
         self.tree_selection_suppress_until = 0.0
+        self.tree_selection_suppress_iid: str | None = None
         self.preview_display_size: tuple[int, int] | None = None
         self.canvas_zoom = 1.0
         self.canvas_zoom_reason = "initial-default"
         self.canvas_fit_mode = True
         self.canvas_preserve_fit_once = False
+        self.canvas_fit_after_id: str | None = None
         self.canvas_last_allocation: tuple[int, int] | None = None
         self.canvas_center_x = 0.0
         self.canvas_center_y = 0.0
@@ -2619,6 +265,7 @@ class MeteorComposer(tk.Tk):
         self.global_labeled_preview_rgb: np.ndarray | None = None
         self.global_preview_signature: str | None = None
         self.global_preview_loading_signature: str | None = None
+        self.global_preview_failed_signature: str | None = None
         self.global_preview_pending_signature: str | None = None
         self.global_preview_request_after_id: str | None = None
         self.global_preview_generation = 0
@@ -2633,11 +280,14 @@ class MeteorComposer(tk.Tk):
         self.exact_preview_signature: str | None = None
         self.export_running = False
         self.exact_preview_loading_signature: str | None = None
+        self.exact_preview_failed_signature: str | None = None
         self.exact_preview_pending_signature: str | None = None
         self.exact_preview_request_after_id: str | None = None
         self.exact_preview_open_when_ready = False
         self.exact_preview_window: ExactPreviewViewer | None = None
         self.exact_preview_generation = 0
+        self.candidate_batch_active = False
+        self.candidate_batch_start_after_id: str | None = None
         self.current_dims = (1, 1)
         self.display_box = (0, 0, 1, 1)
         self.active_points: list[tuple[float, float]] = []
@@ -2655,6 +305,9 @@ class MeteorComposer(tk.Tk):
         self.last_candidate_hover_time = 0.0
         self.last_candidate_hover_position: tuple[float, float] | None = None
         self.alt_previous_mode: str | None = None
+        self.alt_pressed_keys: set[str] = set()
+        self.alt_focus_after_id: str | None = None
+        self.last_alt_press_time = 0.0
         # Tk's event.state uses a different Alt/Option bit on each windowing
         # system: Windows ALT_MASK, Aqua Mod2, X11 usually Mod1. On Windows
         # 0x0008 is NumLock, not Alt (TkWinGetModifierState).
@@ -2672,6 +325,24 @@ class MeteorComposer(tk.Tk):
         # The first click selects a meteor; later drags edit its mask.  The
         # inspector exposes a separate move tool for deliberate transforms.
         self.selected_canvas_tool = tk.StringVar(value="move")
+        # A final-composite-only rectangle gesture which removes whole logical
+        # meteors only after the user chooses the explicit region-menu action.
+        self.region_clear_start: tuple[float, float] | None = None
+        self.region_clear_selection: tuple[float, float, float, float] | None = None
+        self.region_clear_item: int | None = None
+        # A press in the region tool always starts a marquee.  Remember its
+        # initial object only so a release without a drag can become a normal
+        # single-meteor selection.
+        self.region_clear_press_object: tuple[str, int] | None = None
+        self.region_clear_press_canvas: tuple[float, float] | None = None
+        self.region_clear_dragged = False
+        # Region actions live in the canvas instead of an override-redirect
+        # Toplevel.  On Windows that popup can lose focus before it paints.
+        self.region_clear_menu_items: dict[str, int] = {}
+        self.region_clear_menu_actions: dict[int, str] = {}
+        self.region_clear_roi_queue: list[tuple[tuple[str, int], list[Stroke], list[Stroke]]] = []
+        self.region_clear_roi_scheduling = False
+        self.force_refresh_active = False
         self.active_selected_mask: tuple[str, int] | None = None
         self.object_drag_mode: str | None = None
         self.object_drag_start: tuple[float, float] | None = None
@@ -2705,14 +376,22 @@ class MeteorComposer(tk.Tk):
         self.autosave_path = autosave_file_path()
         self.autosave_after_id: str | None = None
         self.autosave_suspended = True
+        self.active_project_path: Path | None = None
+        self.project_context = tk.StringVar(value="未命名项目 · 自动保存到恢复记录")
         self.video_window = None
+        self.video_interval_window = None
         self.alignment_window = None
         self.screening_window = None
+        self.screening_source_paths: list[str] = []
+        self.screening_reviews: dict[str, dict] = {}
+        self.pending_screening_summary = tk.StringVar(value="")
         self.last_export_path: Path | None = None
 
         self._build_ui()
         from action_icons import iconize_actions
         iconize_actions(self)
+        # Keep the declared minimum usable in physical client pixels at high DPI.
+        self.minsize(660, 500)
         self.composite_workflow.refresh()
         self._bind_shortcuts()
         self._setup_autosave()
@@ -2724,6 +403,14 @@ class MeteorComposer(tk.Tk):
             self._restore_autosave()
 
     def destroy(self) -> None:
+        if getattr(self, "canvas_fit_after_id", None) is not None:
+            try:
+                self.after_cancel(self.canvas_fit_after_id)
+            except tk.TclError:
+                pass
+            self.canvas_fit_after_id = None
+        if getattr(self, "autosave_after_id", None) is not None and not self.autosave_suspended:
+            self._flush_pending_autosave()
         from ui_navigation import cancel_widget_timers
         cancel_widget_timers(self)
         scheduler = getattr(self, "background_tasks", None)
@@ -2740,56 +427,101 @@ class MeteorComposer(tk.Tk):
 
         header = ttk.Frame(root)
         self.header_panel = header
-        header.pack(fill="x", pady=(0, 8))
+        header.pack(fill="x", pady=(0, 4))
         ttk.Button(header, text="← 流星工具", command=lambda: self.show_toolbox(("meteor",))).pack(side="left")
-        tool_menu_button(header, self).pack(side="left", padx=(6, 0))
-        settings_menu_button(header).pack(side="left", padx=6)
-        self.workspace_title_label = ttk.Label(header, text="流星合成工作区")
+        self.tool_menu_button = tool_menu_button(header, self)
+        self.tool_menu_button.pack(side="left", padx=(6, 0))
+        self.settings_button = settings_menu_button(header)
+        self.settings_button.pack(side="left", padx=6)
+        self.workspace_title_label = ttk.Label(header, text="流星合成", style="Heading.TLabel")
         self.workspace_title_label.pack(side="left", padx=12)
-        self.paths_toggle_button = ttk.Button(header, text="收起 1 流星合成功能", command=self._toggle_paths_panel)
-        self.paths_toggle_button.pack(side="right", padx=(0, 6))
+        self.project_context_label = ttk.Label(header, textvariable=self.project_context,
+                                               style="Muted.TLabel")
+        self.project_context_label.pack(side="left", padx=(2, 0))
+        header.bind("<Configure>", lambda event: self._reflow_file_actions(event.width), add=True)
+        header.bind("<Configure>", lambda _event: self.after_idle(self._refresh_project_context), add=True)
+        from action_icons import ActionHint
+        self.project_context_hint = ActionHint(self.project_context_label)
+        self.material_toggle_button = ttk.Button(header, text="隐藏素材栏", command=self._toggle_material_panel)
+        self.material_toggle_button._action_icon_key = "layers"
+        self.inspector_toggle_button = ttk.Button(header, text="隐藏参数栏", command=self._toggle_inspector_panel)
+        self.inspector_toggle_button._action_icon_key = "sliders"
+        self.paths_toggle_button = ttk.Button(header, text="素材与底图", command=self._toggle_paths_panel)
+        self.paths_toggle_button.pack(side="right", padx=(0, 6), before=header.winfo_children()[0])
         from composite_workflow import FileActions
-        self.file_actions = FileActions(header)
-        self.file_actions.pack(side="right", padx=8)
+        file_header = header
+        self.file_actions = FileActions(file_header)
+        self.file_actions.pack(side="right", padx=(4, 6), before=header.winfo_children()[0])
         self.load_project_button = self.file_actions.add("载入项目", self.load_project)
         self.recent_projects_button, self.recent_projects_menu = self.file_actions.add_menu(
             "最近项目", self._populate_recent_projects_menu
         )
+        self.recent_projects_button.pack_forget()
         self.save_project_button = self.file_actions.add("保存项目", self.save_project)
         self.export_button = self.file_actions.add("导出合成结果", self.export)
+        self.export_button.configure(style="Primary.TButton")
+        self.file_more_button = ttk.Menubutton(self.file_actions, text="更多")
+        self.file_more_menu = tk.Menu(self.file_more_button, tearoff=0,
+                                      postcommand=self._refresh_file_menu)
+        self.recent_projects_menu.configure(postcommand=self._populate_recent_projects_menu)
+        self.file_more_menu.add_cascade(label="最近项目", menu=self.recent_projects_menu)
+        self.file_more_menu.add_command(label="打开导出文件夹", command=lambda: self.open_output_button.invoke())
+        self.file_more_menu.add_command(label="查看快捷键（F1）", command=self.show_shortcuts)
+        self.file_more_button.configure(menu=self.file_more_menu)
+        self.file_more_button.pack(side="left")
         self.open_output_button = self.file_actions.add("打开导出文件夹", self._open_output_folder)
-        self.file_actions.add("快捷键 F1", self.show_shortcuts)
+        self.open_output_button.pack_forget()
+        self.file_compact_button = ttk.Menubutton(header, text="项目与导出")
+        compact_menu = tk.Menu(self.file_compact_button, tearoff=0,
+                               postcommand=self._refresh_file_menu)
+        for label, action in (("载入项目", self.load_project_button.invoke), ("保存项目", self.save_project_button.invoke),
+                              ("导出合成结果", self.export_button.invoke), ("打开导出文件夹", self.open_output_button.invoke),
+                              ("查看快捷键（F1）", self.show_shortcuts)):
+            compact_menu.add_command(label=label, command=action)
+        compact_menu.add_cascade(label="最近项目", menu=self.recent_projects_menu)
+        self.file_compact_menu = compact_menu
+        self.file_compact_button.configure(menu=compact_menu)
+        self._refresh_project_context()
 
-        paths = ttk.LabelFrame(root, text="1  流星合成功能", padding=8)
+        paths = ttk.LabelFrame(root, text="素材与输出", padding=6)
         paths.pack(fill="x")
         self.paths_panel = paths
         mode_row = ttk.Frame(paths)
-        mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Label(mode_row, text="最终输出方式", width=18).pack(side="left")
+        mode_row.grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 3))
+        ttk.Label(mode_row, text="输出").pack(side="left", padx=(0, 7))
         ttk.Radiobutton(
-            mode_row, text="拼合到同一张底图（输出一张总图）", variable=self.output_mode,
+            mode_row, text="合到一张底图", variable=self.output_mode,
             value="combined", command=self._output_mode_changed,
         ).pack(side="left")
         ttk.Radiobutton(
-            mode_row, text="分别输出（按同名底图逐张生成）", variable=self.output_mode,
+            mode_row, text="同名分别输出", variable=self.output_mode,
             value="separate", command=self._output_mode_changed,
         ).pack(side="left", padx=(18, 0))
-        self._path_row(paths, 1, "流星/对齐 TIFF 文件夹", self.source_dir, self._browse_source)
-        ttk.Label(paths, text="干净底图", width=18).grid(row=2, column=0, sticky="w", pady=2)
-        ttk.Entry(paths, textvariable=self.base_dir).grid(row=2, column=1, sticky="ew", padx=5)
+        ttk.Button(mode_row, text="银拱合成…", command=self.open_panorama_composite_workspace).pack(side="left", padx=(18, 0))
+        self._path_row(paths, 1, "流星/对齐照片文件夹", self.source_dir, self._browse_source)
+        pending_summary_slot = ttk.Frame(paths, height=38)
+        pending_summary_slot.grid(row=3, column=0, columnspan=7, sticky="ew", pady=(3, 0))
+        pending_summary_slot.pack_propagate(False)
+        self.pending_summary_slot = pending_summary_slot
+        pending_summary_slot.grid_remove()
+        ttk.Label(pending_summary_slot, textvariable=self.pending_screening_summary,
+                  wraplength=790, justify="left").pack(anchor="w")
+        ttk.Label(paths, text="干净底图", width=9).grid(row=1, column=3, sticky="w", pady=2, padx=(14, 0))
+        ttk.Entry(paths, textvariable=self.base_dir).grid(row=1, column=4, sticky="ew", padx=5)
         base_buttons = ttk.Frame(paths)
-        base_buttons.grid(row=2, column=2, sticky="w")
+        base_buttons.grid(row=1, column=5, sticky="w")
         self.base_files_button = ttk.Button(base_buttons, text="选择一张…", command=self._browse_base_files)
         self.base_files_button.pack(side="left")
         self.base_folder_button = ttk.Button(base_buttons, text="选择文件夹…", command=self._browse_base_folder)
         self.base_folder_button.pack(side="left", padx=(4, 0))
-        ttk.Label(paths, textvariable=self.base_selection_summary).grid(row=2, column=4, sticky="w", padx=(4, 0))
-        self._path_row(paths, 3, "输出文件夹（可留空）", self.output_dir, self._browse_output)
-        ttk.Button(paths, text="扫描素材", command=self.scan_inputs).grid(row=1, column=3, rowspan=3, padx=8, sticky="ns")
+        ttk.Label(paths, textvariable=self.base_selection_summary).grid(row=1, column=6, sticky="w", padx=(4, 0))
+        self._path_row(paths, 2, "输出文件夹（可留空）", self.output_dir, self._browse_output)
+        ttk.Button(paths, text="扫描素材", command=self.scan_inputs).grid(row=2, column=5, sticky="ew")
         paths.columnconfigure(1, weight=1)
+        paths.columnconfigure(4, weight=1)
         self._update_output_mode_ui()
 
-        inspector = ttk.Frame(root, width=360)
+        inspector = ttk.Frame(root, width=350)
         self.edit_inspector = inspector
         inspector.pack(side="right", fill="y", padx=(10, 0))
         inspector.pack_propagate(False)
@@ -2797,53 +529,48 @@ class MeteorComposer(tk.Tk):
         self.composite_workflow = CompositeWorkflow(inspector, self)
         self.composite_workflow.pack(fill="x")
         body = ttk.Panedwindow(root, orient="horizontal")
-        body.pack(fill="both", expand=True, pady=(10, 6))
+        self.body_panes = body
+        body.pack(fill="both", expand=True, pady=(5, 4))
 
-        left = ttk.Frame(body, width=310)
+        left = ttk.Frame(body, width=260)
+        self.material_panel = left
+        self.material_panel_visible = True
+        self.inspector_panel_visible = True
+        self._material_panel_user_override = False
+        self._user_moved_material_sash = False
+        self._last_workspace_width = None
         body.add(left, weight=0)
+        body.bind("<ButtonRelease-1>", self._material_sash_released, add=True)
+        body.bind("<Configure>", self._material_body_configured, add=True)
+        root.bind("<Configure>", self._reflow_workspace_columns, add=True)
         from composite_material_list import MaterialList
         self.material_list = MaterialList(left, self)
         self.tree = self.material_list.tree
         self.tree.bind("<ButtonPress-1>", self._tree_pointer_press, add=True)
         self.tree.bind("<ButtonRelease-1>", self._tree_pointer_release, add=True)
         self.tree.bind("<<TreeviewSelect>>", self._tree_selection_changed)
+        self.tree.bind("<Delete>", lambda _event: (self.remove_material_from_project(), "break")[1])
 
         center = ttk.Frame(body)
         body.add(center, weight=1)
-        view_bar = ttk.Frame(center)
-        view_bar.pack(fill="x", pady=(0, 2))
-        for index, (label, value) in enumerate((("素材", "source"), ("干净底图", "base"), (None, "blend"), (None, "labeled"))):
-            options = dict(text=label) if label else dict(textvariable=self.blend_preview_label if value == "blend" else self.source_preview_label)
-            ttk.Radiobutton(view_bar, **options, variable=self.view_mode, value=value, command=self._view_mode_changed).grid(row=0, column=index, sticky="w", padx=(0, 4))
-        view_bar.columnconfigure(0, weight=1)
-        view_bar.columnconfigure(1, weight=1)
-        exact_bar = ttk.Frame(center)
-        exact_bar.pack(fill="x", pady=(0, 4))
         edit_history = ttk.Frame(inspector)
         edit_history.pack(fill="x", pady=4)
-        self.undo_button = ttk.Button(edit_history, text="↶ 撤销", command=self.undo_stroke)
+        self.undo_button = ttk.Button(edit_history, text="撤销", command=self.undo_stroke)
         self.undo_button.pack(side="left", padx=(14, 0))
-        self.redo_button = ttk.Button(edit_history, text="↷ 重做", command=self.redo_stroke)
+        self.redo_button = ttk.Button(edit_history, text="重做", command=self.redo_stroke)
         self.redo_button.pack(side="left", padx=(4, 0))
         self.history_button = ttk.Button(
             edit_history, text="历史记录", command=self._show_history_panel,
         )
         self.history_button.pack(side="left", padx=(4, 0))
-        ttk.Button(exact_bar, text="适合", width=5, command=self._canvas_fit).pack(side="right", padx=(4, 0))
-        ttk.Button(exact_bar, text="1:1", width=4, command=self._canvas_actual_size).pack(side="right", padx=(4, 0))
-        ttk.Button(exact_bar, text="+", width=3, command=lambda: self._canvas_zoom_by(1.25)).pack(side="right", padx=(4, 0))
-        ttk.Button(exact_bar, text="−", width=3, command=lambda: self._canvas_zoom_by(1 / 1.25)).pack(side="right")
-        self.hand_tool_button = ttk.Checkbutton(
-            exact_bar, text="手型平移", variable=self.hand_tool, command=self._hand_tool_changed,
-        )
-        self.hand_tool_button.pack(side="right", padx=(0, 5))
-        ttk.Label(exact_bar, textvariable=self.canvas_zoom_label).pack(side="right", padx=(8, 4))
         canvas_host = ttk.Frame(center)
+        self.canvas_host = canvas_host
         canvas_host.pack(fill="both", expand=True)
         canvas_host.grid_rowconfigure(0, weight=1)
         canvas_host.grid_columnconfigure(0, weight=1)
         self.canvas = tk.Canvas(canvas_host, background="#181818", cursor="none", highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.empty_canvas_button = ttk.Button(self.canvas, text="选择素材和底图…", command=self._choose_initial_materials)
         self.canvas_y_scrollbar = ttk.Scrollbar(
             canvas_host, orient="vertical", command=lambda *args: self._canvas_scroll("y", *args),
         )
@@ -2853,10 +580,149 @@ class MeteorComposer(tk.Tk):
         )
         self.canvas_x_scrollbar.grid(row=1, column=0, sticky="ew")
         ttk.Frame(canvas_host).grid(row=1, column=1, sticky="nsew")
+        # Canvas navigation and view controls belong with the canvas, rather
+        # than competing with project actions at the top of the workspace.
+        # The fixed-height slot keeps a view/tab/status change from altering
+        # the canvas allocation or its normalized visible field.
+        canvas_toolbar = ttk.Frame(center, height=34)
+        self.canvas_toolbar = canvas_toolbar
+        canvas_toolbar.pack(side="bottom", fill="x", pady=(4, 0), before=canvas_host)
+        canvas_toolbar.pack_propagate(False)
+        self.canvas_toolbar_navigation = ttk.Frame(canvas_toolbar)
+        self.canvas_nav_previous_button = ttk.Button(
+            self.canvas_toolbar_navigation, text="◀", width=3,
+            command=lambda: self._select_relative(-1),
+        )
+        self.canvas_nav_previous_button.pack(side="left")
+        self.canvas_nav_count_label = ttk.Label(self.canvas_toolbar_navigation, textvariable=self.canvas_navigation_label, width=7, anchor="center")
+        self.canvas_nav_count_label.pack(side="left", padx=2)
+        self.canvas_nav_next_button = ttk.Button(
+            self.canvas_toolbar_navigation, text="▶", width=3,
+            command=lambda: self._select_relative(1),
+        )
+        self.canvas_nav_next_button.pack(side="left")
+
+        self.canvas_toolbar_views = ttk.Frame(canvas_toolbar)
+        self.canvas_view_labels = {
+            "source": tk.StringVar(value="素材"),
+            "base": tk.StringVar(value="干净底图"),
+            "blend": tk.StringVar(value="显示融合"),
+            "labeled": tk.StringVar(value="显示来源"),
+        }
+        self.canvas_view_buttons: dict[str, ttk.Radiobutton] = {}
+        for value in ("source", "base", "blend", "labeled"):
+            button = ttk.Radiobutton(
+                self.canvas_toolbar_views, textvariable=self.canvas_view_labels[value],
+                variable=self.view_mode, value=value,
+                command=lambda selected=value: self._canvas_toolbar_view_changed(selected),
+            )
+            button.pack(side="left", padx=(0, 3))
+            self.canvas_view_buttons[value] = button
+        self.canvas_current_view_name = tk.StringVar(value="显示融合")
+        self.canvas_toolbar_current_view = ttk.Label(
+            canvas_toolbar, textvariable=self.canvas_current_view_name,
+            width=9, anchor="w", style="Section.TLabel",
+        )
+        self.view_mode.trace_add(
+            "write", lambda *_: self.canvas_current_view_name.set(
+                self.canvas_view_labels.get(self.view_mode.get(), self.canvas_view_labels["blend"]).get()
+            ),
+        )
+
+        self.canvas_toolbar_tools = ttk.Frame(canvas_toolbar)
+        self.canvas_fit_button = ttk.Button(
+            canvas_toolbar, text="适合", width=5, command=self._canvas_fit_with_feedback,
+        )
+        self.canvas_zoom_out_button = ttk.Button(
+            self.canvas_toolbar_tools, text="−", width=3, command=lambda: self._canvas_zoom_with_feedback(1 / 1.25),
+        )
+        self.canvas_zoom_in_button = ttk.Button(
+            self.canvas_toolbar_tools, text="+", width=3, command=lambda: self._canvas_zoom_with_feedback(1.25),
+        )
+        self.canvas_actual_size_button = ttk.Button(
+            self.canvas_toolbar_tools, text="1:1", width=4, command=self._canvas_actual_size_with_feedback,
+        )
+        self.hand_tool_button = ttk.Checkbutton(
+            self.canvas_toolbar_tools, text="手型平移", variable=self.hand_tool, command=self._hand_tool_with_feedback,
+        )
+        self.region_clear_tool_button = ttk.Button(
+            self.canvas_toolbar_tools, text="区域选择", command=self._activate_region_clear_with_feedback, width=3,
+        )
+        self.force_refresh_button = ttk.Button(
+            self.canvas_toolbar_tools, text="刷新完整融合", command=self._force_refresh_with_feedback,
+        )
+        for button in (
+            self.hand_tool_button, self.canvas_zoom_out_button,
+            self.canvas_zoom_in_button, self.canvas_actual_size_button,
+            self.region_clear_tool_button, self.force_refresh_button,
+        ):
+            button.pack(side="left", padx=(0, 3))
+        ttk.Label(self.canvas_toolbar_tools, textvariable=self.canvas_zoom_label, width=5, anchor="e").pack(side="left", padx=(3, 0))
+
+        # At the minimum window size the complete one-row toolbar still has
+        # an accessible overflow menu; it never wraps and never steals a row
+        # from the image canvas.  Normal-size windows show every tool inline.
+        self.canvas_toolbar_more = ttk.Menubutton(canvas_toolbar, text="更多", width=3)
+        self.canvas_toolbar_more._keep_text_action = True
+        self.canvas_toolbar_more_menu = tk.Menu(self.canvas_toolbar_more, tearoff=0)
+        self.canvas_toolbar_more.configure(menu=self.canvas_toolbar_more_menu)
+        self.canvas_current_view_name.trace_add("write", lambda *_: self._refresh_compact_view_label())
+        for label, value in (("素材", "source"), ("干净底图", "base"), ("显示融合", "blend"), ("显示来源", "labeled")):
+            self.canvas_toolbar_more_menu.add_radiobutton(
+                label=label, variable=self.view_mode, value=value,
+                command=lambda selected=value: self._canvas_toolbar_view_changed(selected),
+            )
+        self.canvas_toolbar_more_menu.add_separator()
+        self.canvas_toolbar_more_menu.add_command(label="适合窗口", command=self._canvas_fit_with_feedback)
+        self.canvas_toolbar_more_menu.add_checkbutton(label="手型平移", variable=self.hand_tool, command=self._hand_tool_with_feedback)
+        self.canvas_toolbar_more_menu.add_command(label="缩小", command=lambda: self._canvas_zoom_with_feedback(1 / 1.25))
+        self.canvas_toolbar_more_menu.add_command(label="放大", command=lambda: self._canvas_zoom_with_feedback(1.25))
+        self.canvas_toolbar_more_menu.add_command(label="1:1", command=self._canvas_actual_size_with_feedback)
+        self.canvas_toolbar_more_menu.add_separator()
+        self.canvas_toolbar_more_menu.add_command(label="画笔（B）", command=lambda: self._canvas_toolbar_edit_tool("paint"))
+        self.canvas_toolbar_more_menu.add_command(label="橡皮擦（E）", command=lambda: self._canvas_toolbar_edit_tool("erase"))
+        self.canvas_toolbar_more_menu.add_separator()
+        self.canvas_toolbar_more_menu.add_command(label="区域选择", command=self._activate_region_clear_with_feedback)
+        self.canvas_toolbar_more_menu.add_command(label="刷新完整融合预览（F5）", command=self._force_refresh_with_feedback)
+        self.canvas_toolbar_more_menu.add_separator()
+        self.canvas_toolbar_more_menu.add_command(label="显示/隐藏素材栏", command=self._toggle_material_panel)
+        self.canvas_toolbar_more_menu.add_command(label="显示/隐藏参数栏", command=self._toggle_inspector_panel)
+        self.canvas_toolbar_more_menu.add_command(label="素材与底图", command=self._toggle_paths_panel)
+        from action_icons import ActionHint
+        region_clear_hint = ActionHint(
+            self.region_clear_tool_button,
+            "区域选择（R）：拖出选框后，在框内右键移除相交的整颗流星",
+        )
+        self.region_clear_tool_button.bind("<Enter>", lambda event: region_clear_hint.delay(), add=True)
+        self.region_clear_tool_button.bind("<ButtonPress-1>", lambda event: region_clear_hint.show(), add=True)
+        ActionHint(self.force_refresh_button, "刷新完整融合预览（F5）：从全部有效流星重建预览，不修改项目")
+        ActionHint(self.canvas_toolbar_more, "更多画布工具，含画笔（B）与橡皮擦（E）")
+        self._set_canvas_toolbar_shortcut_hints()
+        canvas_toolbar.bind("<Configure>", self._reflow_canvas_toolbar, add=True)
+        self._reflow_canvas_toolbar()
+        # The initial pack geometry is not available during _build_ui on Tk
+        # Windows, so settle the density once after the toplevel is mapped.
+        self.after_idle(self._reflow_canvas_toolbar)
         self._update_canvas_scrollbars()
         self.canvas.bind("<Configure>", self._canvas_configure)
         self.canvas.bind("<Motion>", self._cursor_motion)
         self.canvas.bind("<Leave>", self._cursor_leave)
+        # A Canvas-local key binding runs before the application-wide binding.
+        # Windows can otherwise send Alt to the menu focus path and skip the
+        # latter for a just-focused canvas.
+        for key in ("Alt_L", "Alt_R", "Option_L", "Option_R"):
+            try:
+                self.canvas.bind(f"<KeyPress-{key}>", self._temporary_alt_press, add=True)
+                self.canvas.bind(f"<KeyRelease-{key}>", self._temporary_alt_release, add=True)
+            except tk.TclError:
+                pass
+        # Some Tk/Windows builds report a synthetic Alt_L as a plain KeyPress
+        # whose specialised `<KeyPress-Alt_L>` pattern is skipped. Keep a
+        # narrow generic canvas fallback; it returns immediately for every
+        # non-Alt key, so ordinary shortcuts retain their existing bindings.
+        self.canvas.bind("<KeyPress>", self._canvas_alt_key_press, add=True)
+        self.canvas.bind("<KeyRelease>", self._canvas_alt_key_release, add=True)
+        self.canvas.bind("<FocusOut>", self._temporary_alt_focus_out, add=True)
         self.canvas.bind("<MouseWheel>", self._canvas_wheel)
         self.canvas.bind("<Button-4>", lambda event: self._canvas_wheel_steps(event, 1))
         self.canvas.bind("<Button-5>", lambda event: self._canvas_wheel_steps(event, -1))
@@ -2885,8 +751,11 @@ class MeteorComposer(tk.Tk):
         self.bind_all("<FocusOut>", self._size_drag_focus_out, add=True)
         self.bind_all("<FocusOut>", self._pan_focus_out, add=True)
         self.bind_all("<FocusOut>", self._mask_hold_focus_out, add=True)
+        self.bind_all("<FocusOut>", self._region_clear_focus_out, add=True)
+        self.bind_all("<FocusOut>", self._canvas_gesture_focus_out, add=True)
         self.bind_all("<KeyPress-space>", self._space_pan_press, add=True)
         self.bind_all("<KeyRelease-space>", self._space_pan_release, add=True)
+        self.canvas.bind("<Escape>", lambda _event: self._cancel_active_stroke(), add=True)
         self.canvas.bind("<Button-3>", self._show_mask_menu)
         self.canvas.bind("<Shift-Button-3>", self._delete_mask_at_event)
         self.mask_menu = tk.Menu(self, tearoff=0)
@@ -2898,7 +767,6 @@ class MeteorComposer(tk.Tk):
         self.object_menu.add_command(label="删除这颗流星", command=self._delete_selected_object)
         self.object_menu.add_command(label="一键恢复原始位置／形态", command=self._reset_selected_object)
         self.object_menu.add_command(label="精确变换参数…", command=self._transform_selected_object)
-
         self.control_notebook = ttk.Notebook(inspector)
         self.control_notebook.pack(fill="both", expand=True, pady=(0, 5))
 
@@ -2913,8 +781,8 @@ class MeteorComposer(tk.Tk):
         self.selected_tools_tab = selected_tools
         self.history_tools_tab = history_tools
         self.control_notebook.add(mask_tools, text="蒙版")
-        self.control_notebook.add(blend_tools, text="融合")
-        self.control_notebook.add(selected_tools, text="所选流星")
+        self.control_notebook.add(blend_tools, text="批量")
+        self.control_notebook.add(selected_tools, text="单颗")
         self.control_notebook.add(history_tools, text="历史")
         self.control_notebook.bind("<<NotebookTabChanged>>", self._control_tab_changed)
 
@@ -2937,89 +805,141 @@ class MeteorComposer(tk.Tk):
         history_scroll.pack(side="right", fill="y")
         self.history_tree.bind("<<TreeviewSelect>>", self._history_selection_changed)
 
-        ttk.Label(mask_tools, text="当前工具", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(mask_tools, text="B ✎ 画笔", variable=self.edit_mode, value="paint", command=self._selected_tool_changed).grid(row=0, column=1, padx=4)
-        ttk.Radiobutton(mask_tools, text="E ▱ 橡皮擦", variable=self.edit_mode, value="erase", command=self._selected_tool_changed).grid(row=0, column=2, padx=(0, 12))
-        ttk.Label(mask_tools, text="画笔宽度").grid(row=0, column=3)
-        ttk.Scale(mask_tools, from_=2, to=100, variable=self.brush_width, orient="horizontal", command=lambda _v: self._tool_settings_changed()).grid(row=0, column=4, sticky="ew", padx=5)
-        ttk.Label(mask_tools, textvariable=self.brush_width, width=4).grid(row=0, column=5)
-        ttk.Label(mask_tools, text="橡皮擦宽度").grid(row=0, column=6, padx=(12, 0))
-        ttk.Scale(mask_tools, from_=2, to=200, variable=self.eraser_width, orient="horizontal", command=lambda _v: self._tool_settings_changed()).grid(row=0, column=7, sticky="ew", padx=5)
-        ttk.Label(mask_tools, textvariable=self.eraser_width, width=4).grid(row=0, column=8)
-        ttk.Label(mask_tools, text="羽化").grid(row=0, column=9, padx=(12, 0))
-        ttk.Scale(mask_tools, from_=0, to=80, variable=self.feather, orient="horizontal", command=lambda _v: self._tool_settings_changed()).grid(row=0, column=10, sticky="ew", padx=5)
-        ttk.Label(mask_tools, textvariable=self.feather, width=4).grid(row=0, column=11)
+        tool_row = ttk.Frame(mask_tools)
+        tool_row.pack(fill="x")
+        ttk.Radiobutton(tool_row, text="画笔（B）", variable=self.edit_mode, value="paint", command=self._selected_tool_changed).pack(side="left")
+        ttk.Radiobutton(tool_row, text="橡皮擦（E）", variable=self.edit_mode, value="erase", command=self._selected_tool_changed).pack(side="left", padx=(8, 0))
 
-        self.detect_current_button = ttk.Button(
-            mask_tools, text="检测当前照片", command=self.detect_current_candidates
+        def mask_slider(label, variable, start, end, command):
+            row = ttk.Frame(mask_tools)
+            row.pack(fill="x", pady=(6, 0))
+            heading = ttk.Frame(row)
+            heading.pack(fill="x")
+            ttk.Label(heading, text=label).pack(side="left")
+            ttk.Label(heading, textvariable=variable, width=4, anchor="e").pack(side="right")
+            scale = ttk.Scale(row, from_=start, to=end, variable=variable,
+                              orient="horizontal", command=command)
+            scale.pack(fill="x")
+            return scale
+
+        mask_slider("画笔宽度", self.brush_width, 2, 100, lambda _v: self._tool_settings_changed())
+        mask_slider("橡皮擦宽度", self.eraser_width, 2, 200, lambda _v: self._tool_settings_changed())
+        mask_slider("羽化", self.feather, 0, 80, lambda _v: self._tool_settings_changed())
+        mask_slider("AI 分数阈值", self.candidate_threshold,
+                    CANDIDATE_SCORE_MIN, CANDIDATE_SCORE_MAX, self._candidate_threshold_changed)
+        ttk.Label(mask_tools, textvariable=self.candidate_summary, wraplength=330).pack(fill="x", pady=(5, 0))
+
+        detection_row = ttk.Frame(mask_tools)
+        detection_row.pack(fill="x", pady=(7, 0))
+        self.detect_current_button = ttk.Button(detection_row, text="检测当前图", command=self.detect_current_candidates, style="Primary.TButton")
+        self.detect_current_button.pack(fill="x")
+        self.auto_detect_button = ttk.Button(detection_row, text="自动找全部流星", command=self.auto_detect_all)
+        self.auto_detect_button.pack(fill="x", pady=(3, 0))
+        mask_actions = ttk.Frame(mask_tools)
+        mask_actions.pack(fill="x", pady=(5, 0))
+        ttk.Button(mask_actions, text="清空本图蒙版", command=self.clear_strokes).pack(fill="x")
+        self.remeasure_masks_button = ttk.Button(mask_actions, text="重算自动蒙版宽度", command=self.remeasure_automatic_masks)
+        self.remeasure_masks_button.pack(fill="x", pady=(3, 0))
+
+        # The ordinary fusion view is deliberately one batch operation at a
+        # time.  Per-meteor choices live in the selected-meteor tab; project
+        # defaults and image-wide corrections are tucked behind ``更多`` so a
+        # user cannot mistake either for the active filtered batch.
+        batch_header = ttk.Frame(blend_tools)
+        batch_header.pack(fill="x")
+        ttk.Label(batch_header, text="批量调整（当前列表）", style="Heading.TLabel").pack(anchor="w")
+        self.batch_scope_summary = tk.StringVar(value="")
+        ttk.Label(batch_header, textvariable=self.batch_scope_summary, foreground="#9aafc5").pack(anchor="w")
+
+        brightness_row = ttk.Frame(blend_tools)
+        brightness_row.pack(fill="x", pady=(7, 0))
+        ttk.Label(brightness_row, text="亮度%").pack(side="left", padx=(8, 3))
+        self.batch_brightness_scale = ttk.Scale(brightness_row, from_=50, to=250, variable=self.batch_brightness, orient="horizontal", command=lambda _v: self._batch_adjustment_changed("brightness_override"))
+        self.batch_brightness_scale.pack(side="left", fill="x", expand=True)
+        ttk.Label(brightness_row, textvariable=self.batch_brightness, width=4).pack(side="left")
+        cleanup_row = ttk.Frame(blend_tools)
+        cleanup_row.pack(fill="x", pady=(5, 0))
+        ttk.Label(cleanup_row, text="背景净化").pack(side="left", padx=(8, 3))
+        self.batch_cleanup_scale = ttk.Scale(cleanup_row, from_=0, to=300, variable=self.batch_cleanup, orient="horizontal", command=lambda _v: self._batch_adjustment_changed("background_cleanup_override"))
+        self.batch_cleanup_scale.pack(side="left", fill="x", expand=True)
+        ttk.Label(cleanup_row, textvariable=self.batch_cleanup, width=4).pack(side="left")
+        for slider, field in (
+            (self.batch_brightness_scale, "brightness_override"),
+            (self.batch_cleanup_scale, "background_cleanup_override"),
+        ):
+            slider.bind("<ButtonPress-1>", lambda _event, f=field: self._begin_batch_adjustment_gesture(f), add=True)
+            slider.bind("<ButtonRelease-1>", lambda _event, f=field: self._end_batch_adjustment_gesture(f), add=True)
+            slider.bind("<Escape>", lambda _event, f=field: self._end_batch_adjustment_gesture(f), add=True)
+            slider.bind("<FocusOut>", lambda _event, f=field: self._end_batch_adjustment_gesture(f), add=True)
+
+        optimize_row = ttk.Frame(blend_tools)
+        optimize_row.pack(fill="x", pady=(7, 0))
+        batch_analyze_button = ttk.Button(optimize_row, text="重新分析流星", command=self.auto_optimize_filtered)
+        batch_analyze_button.pack(fill="x")
+        batch_restore_button = ttk.Button(optimize_row, text="恢复自动融合", command=self.restore_filtered_auto)
+        batch_restore_button.pack(fill="x", pady=(3, 0))
+        self.batch_scope_hint_label = ttk.Label(
+            blend_tools, text="调整开始时确定范围，含已锁定流星。",
+            foreground="#9aafc5", wraplength=190,
         )
-        self.detect_current_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 0))
-        ttk.Label(mask_tools, text="AI分数阈值").grid(row=1, column=2, pady=(7, 0))
-        ttk.Scale(mask_tools, from_=1, to=100, variable=self.candidate_threshold, orient="horizontal", command=self._candidate_threshold_changed).grid(row=1, column=3, columnspan=2, sticky="ew", padx=5, pady=(7, 0))
-        ttk.Label(mask_tools, textvariable=self.candidate_threshold, width=4).grid(row=1, column=5, pady=(7, 0))
-        ttk.Label(mask_tools, textvariable=self.candidate_summary).grid(row=1, column=6, columnspan=3, sticky="w", padx=(12, 0), pady=(7, 0))
+        self.batch_scope_hint_label.pack(fill="x", pady=(3, 0))
 
-        ttk.Button(mask_tools, text="清除此图蒙版", command=self.clear_strokes).grid(row=2, column=1, pady=(7, 0), padx=3, sticky="ew")
-        self.auto_detect_button = ttk.Button(
-            mask_tools, text="自动检测全部", command=self.auto_detect_all
+        self.blend_advanced = ttk.Frame(blend_tools)
+        self.blend_advanced_visible = False
+        self.blend_more_button = ttk.Button(
+            blend_tools, text="更多融合设置", command=self._toggle_blend_advanced,
         )
-        self.auto_detect_button.grid(row=2, column=2, pady=(7, 0), padx=3, sticky="ew")
-        for column in (4, 7, 10):
-            mask_tools.columnconfigure(column, weight=1)
+        self.blend_more_button.pack(fill="x", pady=(8, 0))
+        from action_icons import ActionHint
+        for button, hint_text in (
+            (batch_analyze_button, "按原尺寸重新分析当前筛选的流星"),
+            (batch_restore_button, "仅清除当前列表流星的亮度、净化手动调整；其他单颗设置保持不变"),
+            (self.blend_more_button, "展开全局默认、当前图和底图的少用融合设置"),
+        ):
+            hint = ActionHint(button, hint_text)
+            button.bind("<Enter>", lambda _event, h=hint: h.delay(), add=True)
+            button.bind("<Leave>", lambda _event, h=hint: h.hide(), add=True)
 
-        scope_row = ttk.Frame(blend_tools)
+        scope_row = ttk.Frame(self.blend_advanced)
         scope_row.pack(fill="x")
-        ttk.Label(scope_row, text="全局默认：仅影响未自定项", style="Heading.TLabel").pack(side="left")
-        ttk.Checkbutton(scope_row, text="局部曝光/颜色匹配", variable=self.default_match_exposure, command=self._match_exposure_default_changed).pack(side="left", padx=(8, 0))
-        ttk.Checkbutton(scope_row, text="保持流星亮部", variable=self.default_preserve_brightness, command=self._brightness_default_changed).pack(side="left", padx=(8, 0))
-        ttk.Label(scope_row, text="当前图曝光匹配").pack(side="left", padx=(16, 4))
-        exposure_policy = ttk.Combobox(scope_row, textvariable=self.match_exposure_policy, state="readonly", width=10, values=("跟随全局", "强制启用", "强制关闭"))
+        ttk.Label(scope_row, text="全局默认：仅影响未自定项", style="Heading.TLabel").pack(anchor="w")
+        defaults_row = ttk.Frame(self.blend_advanced)
+        defaults_row.pack(fill="x", pady=(4, 0))
+        ttk.Checkbutton(defaults_row, text="局部曝光/颜色匹配", variable=self.default_match_exposure, command=self._match_exposure_default_changed).pack(side="left")
+        ttk.Checkbutton(defaults_row, text="保持流星亮部", variable=self.default_preserve_brightness, command=self._brightness_default_changed).pack(side="left", padx=(8, 0))
+        exposure_row = ttk.Frame(self.blend_advanced)
+        exposure_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(exposure_row, text="当前图曝光匹配").pack(side="left", padx=(0, 4))
+        exposure_policy = ttk.Combobox(exposure_row, textvariable=self.match_exposure_policy, state="readonly", width=10, values=("跟随全局", "强制启用", "强制关闭"))
         exposure_policy.pack(side="left")
         exposure_policy.bind("<<ComboboxSelected>>", self._match_exposure_policy_changed)
-        ttk.Checkbutton(scope_row, text="导出16位TIFF", variable=self.export_tiff).pack(side="right")
-        blend_combo = ttk.Combobox(scope_row, textvariable=self.blend_mode, state="readonly", width=12, values=BLEND_MODES)
-        blend_combo.pack(side="right", padx=(4, 12))
+        ttk.Checkbutton(exposure_row, text="导出16位TIFF", variable=self.export_tiff).pack(side="right")
+        blend_row = ttk.Frame(self.blend_advanced)
+        blend_row.pack(fill="x", pady=(4, 0))
+        blend_combo = ttk.Combobox(blend_row, textvariable=self.blend_mode, state="readonly", width=12, values=BLEND_MODES)
+        blend_combo.pack(side="right")
         blend_combo.bind("<<ComboboxSelected>>", lambda _event: (
             self._load_selected_object_adjustments(), self._render_preview()))
-        ttk.Label(scope_row, text="合成方式").pack(side="right")
+        ttk.Label(blend_row, text="合成方式").pack(side="left")
 
-        curve_row = ttk.Frame(blend_tools)
+        curve_row = ttk.Frame(self.blend_advanced)
         curve_row.pack(fill="x", pady=(7, 0))
         ttk.Checkbutton(curve_row, text="当前图：启用流星曲线", variable=self.curve_enabled, command=self._render_preview).pack(side="left")
         ttk.Label(curve_row, text="暗部压低").pack(side="left", padx=(16, 4))
         ttk.Scale(curve_row, from_=0, to=100, variable=self.curve_shadows, orient="horizontal", command=lambda _v: self._render_preview()).pack(side="left", fill="x", expand=True)
         ttk.Label(curve_row, textvariable=self.curve_shadows, width=4).pack(side="left")
-        ttk.Label(curve_row, text="亮部提升").pack(side="left", padx=(16, 4))
-        ttk.Scale(curve_row, from_=0, to=100, variable=self.curve_highlights, orient="horizontal", command=lambda _v: self._render_preview()).pack(side="left", fill="x", expand=True)
-        ttk.Label(curve_row, textvariable=self.curve_highlights, width=4).pack(side="left")
+        highlights_row = ttk.Frame(self.blend_advanced)
+        highlights_row.pack(fill="x", pady=(5, 0))
+        ttk.Label(highlights_row, text="亮部提升").pack(side="left")
+        ttk.Scale(highlights_row, from_=0, to=100, variable=self.curve_highlights, orient="horizontal", command=lambda _v: self._render_preview()).pack(side="left", fill="x", expand=True)
+        ttk.Label(highlights_row, textvariable=self.curve_highlights, width=4).pack(side="left")
 
-        brightness_row = ttk.Frame(blend_tools)
-        brightness_row.pack(fill="x", pady=(7, 0))
-        ttk.Label(brightness_row, text="全局流星亮度%").pack(side="left")
-        ttk.Scale(brightness_row, from_=50, to=250, variable=self.default_meteor_brightness, orient="horizontal", command=self._brightness_default_changed).pack(side="left", fill="x", expand=True, padx=5)
-        ttk.Label(brightness_row, textvariable=self.default_meteor_brightness, width=4).pack(side="left")
-        ttk.Checkbutton(brightness_row, text="当前图单独设置", variable=self.brightness_override, command=self._brightness_override_changed).pack(side="left", padx=(16, 4))
-        self.current_brightness_scale = ttk.Scale(brightness_row, from_=50, to=250, variable=self.meteor_brightness, orient="horizontal", state="disabled", command=self._current_brightness_changed)
-        self.current_brightness_scale.pack(side="left", fill="x", expand=True)
-        ttk.Label(brightness_row, textvariable=self.meteor_brightness, width=4).pack(side="left")
-        ttk.Label(brightness_row, text="全局背景净化").pack(side="left", padx=(16, 4))
-        ttk.Scale(brightness_row, from_=0, to=300, variable=self.default_background_cleanup, orient="horizontal", command=self._background_cleanup_default_changed).pack(side="left", fill="x", expand=True)
-        ttk.Label(brightness_row, textvariable=self.default_background_cleanup, width=4).pack(side="left")
-
-        base_row = ttk.Frame(blend_tools)
+        base_row = ttk.Frame(self.blend_advanced)
         base_row.pack(fill="x", pady=(7, 0))
         ttk.Label(base_row, text="底图曝光（只改变底图）").pack(side="left")
         ttk.Scale(base_row, from_=-20, to=20, variable=self.base_exposure_tenths, orient="horizontal", command=self._base_exposure_changed).pack(side="left", fill="x", expand=True, padx=5)
         ttk.Label(base_row, textvariable=self.base_exposure_label, width=8).pack(side="left")
         ttk.Button(base_row, text="重置底图曝光", command=self._reset_base_exposure).pack(side="left", padx=(8, 0))
-
-        optimize_row = ttk.Frame(blend_tools)
-        optimize_row.pack(fill="x", pady=(7, 0))
-        ttk.Checkbutton(optimize_row, text="自动优化每颗流星", variable=self.auto_optimize, command=self._auto_optimize_changed).pack(side="left")
-        ttk.Combobox(optimize_row, textvariable=self.auto_optimize_strength, state="readonly", width=7, values=("保守", "标准", "强力")).pack(side="left", padx=5)
-        ttk.Button(optimize_row, text="自动优化当前流星", command=self.auto_optimize_selected).pack(side="left", padx=3)
-        ttk.Button(optimize_row, text="自动优化全部流星", command=self.auto_optimize_all).pack(side="left", padx=3)
-        ttk.Label(optimize_row, text="按原尺寸逐颗分析，不修改手绘蒙版", foreground="#9aafc5").pack(side="left", padx=(12, 0))
 
         # The inspector is narrow. Keep every per-meteor control in three
         # columns so the feather and restore actions remain inside the tab.
@@ -3029,30 +949,34 @@ class MeteorComposer(tk.Tk):
         )
         self.selected_object_controls = []
         self.reset_selected_button = ttk.Button(
-            selected_body, text="↶ 一键恢复原位", command=self._reset_selected_object,
+            selected_body, text="恢复流星原位", command=self._reset_selected_object,
             state="disabled",
         )
         self.reset_selected_button.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 3))
         selected_mask_tools = ttk.Frame(selected_body)
-        selected_mask_tools.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(8, 2))
-        for label, value in (("移动/变换", "move"), ("B 画笔", "paint"), ("E 橡皮擦", "erase")):
+        selected_mask_tools.grid(row=18, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        for label, value in (("变换", "move"), ("补画", "paint"), ("擦除", "erase")):
             ttk.Radiobutton(
                 selected_mask_tools, text=label, value=value,
                 variable=self.selected_canvas_tool,
                 command=self._selected_canvas_tool_changed,
             ).pack(side="left", padx=(0, 6))
         ttk.Label(selected_body, text="补画须接触本颗有效蒙版；擦除仅作用本颗。",
-                  wraplength=300).grid(row=17, column=0, columnspan=3, sticky="w")
+                  wraplength=190).grid(row=19, column=0, columnspan=3, sticky="w")
         def selected_scale(row: int, label: str, variable, start: int, end: int):
-            ttk.Label(selected_body, textvariable=self.selected_source_labels[label]).grid(row=row, column=0, sticky="w")
+            group = ttk.Frame(selected_body)
+            group.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+            heading = ttk.Frame(group)
+            heading.pack(fill="x")
+            ttk.Label(heading, textvariable=self.selected_source_labels[label]).pack(side="left")
+            value = ttk.Label(heading, textvariable=variable, width=4, anchor="e")
+            value.pack(side="right")
             scale = ttk.Scale(
-                selected_body, from_=start, to=end, variable=variable, orient="horizontal",
-                state="disabled", length=80,
+                group, from_=start, to=end, variable=variable, orient="horizontal",
+                state="disabled", length=65,
                 command=lambda _value, edited=variable: self._selected_adjustment_changed(edited),
             )
-            scale.grid(row=row, column=1, sticky="ew", padx=4, pady=2)
-            value = ttk.Label(selected_body, textvariable=variable, width=4)
-            value.grid(row=row, column=2, sticky="e")
+            scale.pack(fill="x", pady=(1, 2))
             self.selected_object_controls.extend((scale, value))
             if variable in (self.selected_cleanup, self.selected_star_removal, self.selected_mask_choke):
                 from action_icons import ActionHint
@@ -3070,18 +994,22 @@ class MeteorComposer(tk.Tk):
         selected_scale(3, "亮度%", self.selected_brightness, 50, 250)
         selected_scale(4, "背景净化", self.selected_cleanup, 0, 300)
         selected_scale(5, "饱和度%", self.selected_saturation, 0, 200)
-        selected_scale(6, "蒙版内去星%", self.selected_star_removal, 0, 100)
-        selected_scale(7, "蒙版收缩%", self.selected_mask_choke, 0, 80)
-        ttk.Label(selected_body, textvariable=self.selected_source_labels["黑场"]).grid(row=8, column=0, sticky="w")
+        selected_scale(10, "蒙版内去星%", self.selected_star_removal, 0, 100)
+        selected_scale(11, "蒙版收缩%", self.selected_mask_choke, 0, 80)
+        black_group = ttk.Frame(selected_body)
+        black_group.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        black_heading = ttk.Frame(black_group)
+        black_heading.pack(fill="x")
+        ttk.Label(black_heading, textvariable=self.selected_source_labels["黑场"]).pack(side="left")
         black_scale = ttk.Scale(
-            selected_body, from_=0, to=20, variable=self.selected_black_point,
-            orient="horizontal", state="disabled", length=80,
+            black_group, from_=0, to=20, variable=self.selected_black_point,
+            orient="horizontal", state="disabled", length=65,
             command=self._selected_black_point_scale_changed,
         )
-        black_scale.grid(row=8, column=1, sticky="ew", padx=4, pady=2)
-        black_entry = ttk.Entry(selected_body, textvariable=self.selected_black_point_text,
+        black_scale.pack(fill="x", pady=(1, 2))
+        black_entry = ttk.Entry(black_heading, textvariable=self.selected_black_point_text,
                                 width=6, state="disabled")
-        black_entry.grid(row=8, column=2, sticky="e")
+        black_entry.pack(side="right")
         black_entry.bind("<Return>", self._commit_selected_black_point)
         black_entry.bind("<FocusOut>", self._commit_selected_black_point)
         self.selected_object_controls.extend((black_scale, black_entry))
@@ -3094,58 +1022,94 @@ class MeteorComposer(tk.Tk):
             selected_body, textvariable=self.selected_source_labels["保持亮部"], variable=self.selected_preserve,
             state="disabled", command=lambda: self._selected_adjustment_changed(self.selected_preserve),
         )
-        preserve.grid(row=9, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        preserve.grid(row=14, column=0, columnspan=3, sticky="w", pady=(4, 0))
         match = ttk.Checkbutton(
             selected_body, textvariable=self.selected_source_labels["局部曝光/颜色匹配"], variable=self.selected_match,
             state="disabled", command=lambda: self._selected_adjustment_changed(self.selected_match),
         )
-        match.grid(row=10, column=0, columnspan=3, sticky="w")
+        match.grid(row=15, column=0, columnspan=3, sticky="w")
         match_hint = ActionHint(match, "仅匹配所选流星与底图的局部亮度和颜色。")
         match.bind("<Enter>", lambda _event: match_hint.delay(), add=True)
         match.bind("<Leave>", lambda _event: match_hint.hide(), add=True)
-        ttk.Label(selected_body, textvariable=self.selected_source_labels["混合方式"]).grid(row=11, column=0, sticky="w", pady=(3, 0))
+        blend_group = ttk.Frame(selected_body)
+        blend_group.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        ttk.Label(blend_group, textvariable=self.selected_source_labels["混合方式"]).pack(anchor="w")
         selected_blend = ttk.Combobox(
-            selected_body, textvariable=self.selected_blend, state="disabled", width=11,
+            blend_group, textvariable=self.selected_blend, state="disabled", width=16,
             values=BLEND_MODES,
         )
-        selected_blend.grid(row=11, column=1, columnspan=2, sticky="ew", padx=4, pady=(3, 0))
+        selected_blend.pack(fill="x", pady=(2, 0))
         selected_blend.bind(
             "<<ComboboxSelected>>",
             lambda _event: self._selected_adjustment_changed(self.selected_blend),
         )
-        ttk.Label(selected_body, textvariable=self.selected_source_labels["羽化px"]).grid(row=12, column=0, sticky="w", pady=(3, 0))
+        feather_group = ttk.Frame(selected_body)
+        feather_group.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        feather_heading = ttk.Frame(feather_group)
+        feather_heading.pack(fill="x")
+        ttk.Label(feather_heading, textvariable=self.selected_source_labels["羽化px"]).pack(side="left")
         selected_feather = ttk.Scale(
-            selected_body, from_=0, to=120, variable=self.selected_feather,
-            orient="horizontal", state="disabled",
+            feather_group, from_=0, to=120, variable=self.selected_feather,
+            orient="horizontal", state="disabled", length=65,
             command=lambda _value: self._selected_adjustment_changed(self.selected_feather),
         )
-        selected_feather.grid(row=12, column=1, sticky="ew", padx=4, pady=(3, 0))
-        selected_feather_value = ttk.Label(selected_body, textvariable=self.selected_feather, width=4)
-        selected_feather_value.grid(row=12, column=2, sticky="e", pady=(3, 0))
+        selected_feather.pack(fill="x", pady=(1, 2))
+        selected_feather_value = ttk.Label(feather_heading, textvariable=self.selected_feather, width=4, anchor="e")
+        selected_feather_value.pack(side="right")
         self.selected_object_controls.extend((preserve, match, selected_blend, selected_feather, selected_feather_value))
-        ttk.Label(selected_body, textvariable=self.selected_auto_summary, wraplength=305).grid(
-            row=13, column=0, columnspan=3, sticky="w", pady=(5, 0)
+        ttk.Label(selected_body, textvariable=self.selected_auto_summary, wraplength=190).grid(
+            row=16, column=0, columnspan=3, sticky="w", pady=(5, 0)
         )
-        from action_icons import ActionHint, icon_image
+        from action_icons import ActionHint
         restore_row = ttk.Frame(selected_body)
-        restore_row.grid(row=14, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.selected_restore_icons = (
-            ImageTk.PhotoImage(icon_image("spark", 18), master=self),
-            ImageTk.PhotoImage(icon_image("reset", 18), master=self),
-        )
+        restore_row.grid(row=17, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.selected_restore_buttons = []
-        for icon, command, hint_text in (
-            (self.selected_restore_icons[0], self.restore_selected_auto,
-             "恢复自动融合参数；保留手绘蒙版、去星和蒙版收缩"),
-            (self.selected_restore_icons[1], self.restore_selected_original_blend,
-             "关闭当前流星的自动优化，保留手绘蒙版及单项调整"),
+        for label, command, hint_text in (
+            ("恢复自动融合", self.restore_selected_auto,
+             "仅对所选流星清除亮度、背景净化、黑场、羽化的手动覆盖并启用自动优化；保留其他单颗设置与蒙版"),
+            ("恢复原始融合", self.restore_selected_original_blend,
+             "仅对所选流星关闭自动优化并清除黑场覆盖；其他手动单项设置与蒙版保持不变"),
         ):
-            button = ttk.Button(restore_row, image=icon, command=command, width=3)
-            button.pack(side="left", padx=(0, 5))
+            button = ttk.Button(restore_row, text=label, command=command)
+            button.pack(fill="x", pady=(2, 0))
             self.selected_restore_buttons.append(button)
             hint = ActionHint(button, hint_text)
             button.bind("<Enter>", lambda _event, h=hint: h.delay(), add=True)
             button.bind("<Leave>", lambda _event, h=hint: h.hide(), add=True)
+
+        source_group = ttk.Frame(selected_body)
+        source_group.grid(row=8, column=0, columnspan=3, sticky="ew")
+        ttk.Label(source_group, text="来源").pack(anchor="w")
+        selected_source_choice = ttk.Combobox(
+            source_group, textvariable=self.selected_source_mode, state="disabled",
+            values=("对齐图", "原始图"), width=10,
+        )
+        selected_source_choice.pack(fill="x", pady=(2, 0))
+        selected_source_choice.bind("<<ComboboxSelected>>", self._selected_source_mode_changed)
+        self.selected_object_controls.append(selected_source_choice)
+
+        self.selected_advanced_visible = False
+        self.selected_advanced_widgets = [
+            widget for widget in selected_body.grid_slaves()
+            if int(widget.grid_info().get("row", -1)) in {14, 15, 16, 17}
+        ]
+        self.selected_more_button = ttk.Button(
+            selected_body, text="更多单颗设置", command=self._toggle_selected_advanced,
+        )
+        self.selected_more_button.grid(row=13, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        for widget in self.selected_advanced_widgets:
+            widget.grid_remove()
+        self.selected_cleanup_visible = False
+        self.selected_cleanup_widgets = [
+            widget for widget in selected_body.grid_slaves()
+            if int(widget.grid_info().get("row", -1)) in {10, 11, 12}
+        ]
+        self.selected_cleanup_button = ttk.Button(
+            selected_body, text="精细清理", command=self._toggle_selected_cleanup,
+        )
+        self.selected_cleanup_button.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        for widget in self.selected_cleanup_widgets:
+            widget.grid_remove()
 
         bottom = ttk.Frame(root)
         bottom.pack(fill="x")
@@ -3156,11 +1120,132 @@ class MeteorComposer(tk.Tk):
         from workspace_layout import scroll_controls
         for tab in (mask_tools, blend_tools, selected_tools):
             scroll_controls(tab, 330, reflow=tab is not selected_tools)
+        self.batch_scope_hint_label.configure(wraplength=190)
+        # ``scroll_controls`` reflows every Tk child, including intentionally
+        # collapsed sections.  Hide this one again after that one-time layout
+        # pass; _toggle_blend_advanced puts it back into the scrolled content.
+        self.blend_advanced.pack_forget()
         # History is already a vertically scrolling list.
         self.history_tree.column("action", width=220)
         bottom.pack_forget()
         bottom.pack(side="bottom", fill="x", before=inspector)
         self._refresh_history_ui()
+        # Keep the image usable in the initial 1280x800 workspace. The full
+        # material paths remain one click away and open while selecting input.
+        self._set_paths_panel_visible(False)
+
+    def _reflow_file_actions(self, width: int) -> None:
+        if width < 1400:
+            self.tool_menu_button.pack_forget()
+        elif not self.tool_menu_button.winfo_manager():
+            self.tool_menu_button.pack(side="left", padx=(6, 0), after=self.header_panel.winfo_children()[0])
+        if width < 1400:
+            self.project_context_label.pack_forget()
+        elif not self.project_context_label.winfo_manager():
+            self.project_context_label.pack(side="left", padx=(2, 0), after=self.workspace_title_label)
+        if width < 800:
+            self.workspace_title_label.pack_forget()
+        elif not self.workspace_title_label.winfo_manager():
+            self.workspace_title_label.pack(side="left", padx=12, after=self.settings_button)
+        if width < 1050:
+            if self.file_actions.winfo_manager():
+                self.file_actions.pack_forget()
+            if not self.file_compact_button.winfo_manager():
+                self.file_compact_button.pack(side="right", padx=(4, 6), before=self.header_panel.winfo_children()[0])
+        else:
+            if self.file_compact_button.winfo_manager():
+                self.file_compact_button.pack_forget()
+            if not self.file_actions.winfo_manager():
+                self.file_actions.pack(side="right", padx=(4, 6), before=self.header_panel.winfo_children()[0])
+
+    def _refresh_file_menu(self) -> None:
+        self.file_more_menu.entryconfigure(0, state=self.recent_projects_button.cget("state"))
+        self.file_more_menu.entryconfigure(1, state=self.open_output_button.cget("state"))
+        for index, button in ((0, self.load_project_button), (1, self.save_project_button),
+                              (2, self.export_button), (3, self.open_output_button),
+                              (5, self.recent_projects_button)):
+            self.file_compact_menu.entryconfigure(index, state=button.cget("state"))
+
+    def _material_sash_released(self, event) -> None:
+        try:
+            identified = self.body_panes.identify(event.x, event.y)
+            # Windows ttk returns the sash index (0), while some Tk builds
+            # return a string such as "sash 0".
+            if isinstance(identified, int) or "sash" in str(identified):
+                self._user_moved_material_sash = True
+        except tk.TclError:
+            pass
+
+    def _material_body_configured(self, event=None) -> None:
+        """Set the initial sash after Panedwindow has its real dimensions."""
+        if event is not None and event.widget is not self.body_panes:
+            return
+        if not self.material_panel_visible or self._user_moved_material_sash:
+            return
+        self.body_panes.after_idle(self._align_material_sash)
+
+    def _align_material_sash(self) -> None:
+        if not self.body_panes.winfo_exists() or not self.material_panel_visible or self._user_moved_material_sash:
+            return
+        desired = int(self.material_panel.cget("width"))
+        if self.body_panes.winfo_width() < desired + 180:
+            return
+        try:
+            if abs(self.body_panes.sashpos(0) - desired) > 3 or not self.material_panel.winfo_ismapped():
+                self.body_panes.sashpos(0, desired)
+        except tk.TclError:
+            pass
+
+    def _reflow_workspace_columns(self, event=None) -> None:
+        """Reserve image width on a real window resize, never on a tab change."""
+        root = self.composite_panel
+        if event is not None and event.widget is not root:
+            return
+        if not root.winfo_manager():
+            return
+        width = int(event.width if event is not None else root.winfo_width())
+        if width <= 1 or width == self._last_workspace_width:
+            return
+        self._last_workspace_width = width
+        if not self._material_panel_user_override:
+            if width < 1120 and self.material_panel_visible:
+                self.body_panes.forget(self.material_panel)
+                self.material_panel_visible = False
+                self.material_toggle_button.configure(text="显示素材栏")
+            elif width >= 1120 and not self.material_panel_visible:
+                self.body_panes.insert(0, self.material_panel, weight=0)
+                self.material_panel_visible = True
+                self.material_toggle_button.configure(text="隐藏素材栏")
+        inspector_width = 350 if width < 1450 else 370
+        self.edit_inspector.configure(width=inspector_width)
+        left_width = max(260, min(315, round(width * .235)))
+        self.material_panel.configure(width=left_width)
+        if self.material_panel_visible and not self._user_moved_material_sash:
+            self.body_panes.after_idle(self._align_material_sash)
+
+    def _toggle_material_panel(self) -> None:
+        self._material_panel_user_override = True
+        if self.material_panel_visible:
+            self.body_panes.forget(self.material_panel)
+            self.material_panel_visible = False
+        else:
+            self.body_panes.insert(0, self.material_panel, weight=0)
+            self.material_panel_visible = True
+            self._user_moved_material_sash = False
+        self.material_toggle_button.configure(text="隐藏素材栏" if self.material_panel_visible else "显示素材栏")
+        self._last_workspace_width = None
+        self._reflow_workspace_columns()
+
+    def _toggle_inspector_panel(self) -> None:
+        if self.inspector_panel_visible:
+            self.edit_inspector.pack_forget()
+            self.inspector_panel_visible = False
+        else:
+            self.edit_inspector.pack(side="right", fill="y", padx=(10, 0), before=self.body_panes)
+            self.inspector_panel_visible = True
+        self.inspector_toggle_button.configure(text="隐藏参数栏" if self.inspector_panel_visible else "显示参数栏")
+        self._last_workspace_width = None
+        self._reflow_workspace_columns()
 
     def _toggle_paths_panel(self) -> None:
         self._set_paths_panel_visible(not bool(self.paths_panel.winfo_manager()))
@@ -3168,14 +1253,18 @@ class MeteorComposer(tk.Tk):
     def _set_paths_panel_visible(self, visible: bool) -> None:
         if not visible and self.paths_panel.winfo_manager():
             self.paths_panel.pack_forget()
-            self.paths_toggle_button.configure(text="展开 1 流星合成功能")
+            self.paths_toggle_button.configure(text="素材与底图")
         elif visible and not self.paths_panel.winfo_manager():
             self.paths_panel.pack(fill="x", after=self.paths_toggle_button.master)
-            self.paths_toggle_button.configure(text="收起 1 流星合成功能")
+            self.paths_toggle_button.configure(text="收起素材设置")
         # Showing or hiding controls is a layout-only operation. The canvas
         # Configure handler redraws the existing viewport; scheduling a fresh
         # image render here allowed an unrelated later click to flush a delayed
         # frame submission and made the photograph appear to zoom by itself.
+
+    def _choose_initial_materials(self) -> None:
+        self._set_paths_panel_visible(True)
+        self._browse_source()
 
     def show_toolbox(self, menu_path=()) -> None:
         self._toolbox_path = ()
@@ -3191,10 +1280,19 @@ class MeteorComposer(tk.Tk):
             self.toolbox_home.pack_forget()
         self.composite_panel.pack(fill="both", expand=True)
 
+    def open_panorama_composite_workspace(self) -> None:
+        from panorama_composite_workspace import PanoramaCompositeWindow
+        previous = getattr(self, "panorama_composite_window", None)
+        if previous is not None and previous.winfo_exists():
+            previous.lift()
+            return
+        self.panorama_composite_window = PanoramaCompositeWindow(self)
+        self._activate_child_workspace(self.panorama_composite_window, "panorama_composite_window")
+
     def navigate_tool(self, spec, menu_path) -> None:
         # A submenu can be used from any workspace. Honour its close/save and
         # cancellation flow before creating the next one.
-        for attribute in ("alignment_window", "control_points_window", "screening_window", "video_window", "laboratory_window", "white_balance_window", "light_pollution_window"):
+        for attribute in ("alignment_window", "control_points_window", "screening_window", "panorama_composite_window", "video_window", "video_interval_window", "laboratory_window", "white_balance_window", "light_pollution_window"):
             window = getattr(self, attribute, None)
             if window is not None and window.winfo_exists():
                 close = getattr(window, "_request_close", None) or getattr(window, "_close_window", None) or window.destroy
@@ -3269,7 +1367,21 @@ class MeteorComposer(tk.Tk):
         self.video_window = open_video_workspace(self)
         self._activate_child_workspace(self.video_window, "video_window")
 
-    def open_alignment_workspace(self, control_points_only: bool = False) -> None:
+    def open_video_interval_workspace(self) -> None:
+        from video_interval_workspace import VideoIntervalWindow
+        previous = self.video_interval_window
+        if previous is not None and previous.winfo_exists():
+            previous.deiconify()
+            previous.lift()
+            previous.focus_force()
+            return
+        self.video_interval_window = VideoIntervalWindow(self)
+        self._activate_child_workspace(self.video_interval_window, "video_interval_window")
+
+    def open_alignment_workspace(
+        self, control_points_only: bool = False, *,
+        source_paths: list[str] | None = None, screening_handoff: dict | None = None,
+    ) -> None:
         if self.alignment_window is not None:
             try:
                 if self.alignment_window.winfo_exists():
@@ -3278,7 +1390,10 @@ class MeteorComposer(tk.Tk):
                     return
             except tk.TclError:
                 pass
-        self.alignment_window = open_alignment_workspace(self, self._load_alignment_result, control_points_only=control_points_only)
+        self.alignment_window = open_alignment_workspace(
+            self, self._load_alignment_result, control_points_only=control_points_only,
+            source_paths=source_paths, screening_handoff=screening_handoff,
+        )
         self._activate_child_workspace(self.alignment_window, "alignment_window")
 
     def open_screening_workspace(self) -> None:
@@ -3311,11 +1426,75 @@ class MeteorComposer(tk.Tk):
         elif raw_count:
             self.status.set(
                 f"已自动填入筛选导出目录：{folder}（{raw_count} 张 RAW）；"
-                "RAW 需先运行 Siril＋PTGui 星空对齐，生成 TIFF 后再合成"
+                "选择干净底图后即可直接扫描及合成"
             )
         else:
             self.status.set(f"已自动填入筛选导出目录：{folder}")
         self._schedule_autosave()
+
+    def accept_screening_handoff(self, handoff: dict, target: str) -> bool:
+        """Open the exact retained originals while protecting the current project."""
+        if handoff.get("format") != "meteor-screening-handoff-v1":
+            return False
+        paths = [os.path.abspath(path) for path in handoff.get("source_paths", [])]
+        if not paths or len(paths) != len(set(paths)):
+            self.status.set("筛选交接的原始照片列表为空或重复")
+            return False
+        if len({str(Path(p).parent) for p in paths}) != 1:
+            self.status.set("筛选交接包含多个原始目录")
+            return False
+        try:
+            # A separate snapshot protects an unnamed recovery as well as a
+            # named project from the next workspace's automatic saves.
+            if self.files or self.strokes or self.active_project_path:
+                snapshot_dir = self.autosave_path.parent / "handoff_snapshots"
+                snapshot = snapshot_dir / ("composite_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".json")
+                self._write_project_atomic(snapshot, self._project_data())
+                if self.autosave_path.is_file():
+                    shutil.copy2(self.autosave_path, snapshot.with_name(snapshot.stem + "_recovery.json"))
+            if self.autosave_after_id is not None:
+                self.after_cancel(self.autosave_after_id)
+                self.autosave_after_id = None
+        except Exception as exc:
+            self.status.set(f"保存当前合成快照失败：{exc}")
+            return False
+        same_set = paths == self.screening_source_paths
+        self.active_project_path = None
+        self.screening_source_paths = paths
+        self.screening_reviews = dict(handoff.get("reviews", {}))
+        names = "、".join(Path(path).name for path in paths[:6])
+        if len(paths) > 6:
+            names += "…"
+        self.pending_screening_summary.set(
+            f"已带入 {len(paths)} 张（含自动保留）：{names}。选择干净底图后扫描。"
+        )
+        self.pending_summary_slot.grid()
+        if not same_set:
+            self.output_dir.set("")
+            self.removed_materials.clear()
+            self.files = []
+            self.pairs = {}
+            self.current_path = None
+            self.preview_source = None
+            self.preview_base = None
+            self._restrict_project_to_active_keys(())
+            if hasattr(self, "material_list"):
+                self.material_list.reset()
+        self.source_dir.set(str(Path(paths[0]).parent))
+        if hasattr(self, "material_list"):
+            self.material_list.refresh()
+        if target == "alignment":
+            self.open_alignment_workspace(source_paths=paths, screening_handoff=handoff)
+        else:
+            self.show_composite_workspace()
+            self._set_paths_panel_visible(True)
+            base = Path(self.base_dir.get().strip()).expanduser()
+            if base.is_file() or (self.output_mode.get() != "combined" and base.is_dir()):
+                self.scan_inputs()
+            else:
+                self.status.set(f"已接收 {len(paths)} 张保留照片；选择干净底图即可扫描")
+        self._schedule_autosave()
+        return True
 
     def _activate_child_workspace(self, window: tk.Toplevel, attribute: str) -> None:
         """Present a tool workspace as a replacement for the main workspace."""
@@ -3383,13 +1562,28 @@ class MeteorComposer(tk.Tk):
         self.alignment_statuses = {
             str(Path(item.output_layer)): item.status for item in result.items if item.output_layer
         }
+        self._normalize_unaligned_source_modes()
         MeteorComposer._restrict_project_to_active_keys(self, self.pairs)
+        prior_reviews = self.screening_reviews
+        self.screening_source_paths = [str(path) for path in exported]
+        self.pending_screening_summary.set(f"已载入 {len(exported)} 张对齐素材及筛选判断。")
+        self.pending_summary_slot.grid()
+        self.screening_reviews = {**prior_reviews, **{
+            str(Path(item.output_layer)): (
+                getattr(item, "aligned_review", None)
+                or prior_reviews.get(str(Path(item.source).resolve()), {})
+            )
+            for item in result.items if item.output_layer
+        }}
         inherited_tracks = 0
         for item in result.items:
             if not item.output_layer:
                 continue
             output_path = Path(item.output_layer)
-            source_mode = "original" if output_path == Path(item.source) else "aligned"
+            source_mode = (
+                "original" if alignment_status_requires_original(item.status)
+                or output_path == Path(item.source) else "aligned"
+            )
             inherited = (
                 list(getattr(item, "confirmed_tracks", []))
                 if source_mode == "original"
@@ -3428,10 +1622,12 @@ class MeteorComposer(tk.Tk):
             "<KeyPress-bracketright>": lambda: self._change_tool_width(2),
             "<Shift-KeyPress-bracketleft>": lambda: self._change_feather(-2),
             "<Shift-KeyPress-bracketright>": lambda: self._change_feather(2),
-            "<KeyPress-1>": lambda: self._set_view_mode("source"),
-            "<KeyPress-2>": lambda: self._set_view_mode("base"),
-            "<KeyPress-3>": lambda: self._set_view_mode("blend"),
-            "<KeyPress-4>": lambda: self._set_view_mode("labeled"),
+            "<KeyPress-Prior>": lambda: self._select_relative(-1),
+            "<KeyPress-Next>": lambda: self._select_relative(1),
+            "<KeyPress-f>": self._canvas_fit_with_feedback,
+            "<KeyPress-p>": self._toggle_hand_tool_with_feedback,
+            "<KeyPress-r>": self._activate_region_clear_with_feedback,
+            "<KeyPress-1>": self._canvas_actual_size_with_feedback,
             "<KeyPress-Left>": lambda: self._arrow_action(-1, 0, 1),
             "<KeyPress-Right>": lambda: self._arrow_action(1, 0, 1),
             "<KeyPress-Up>": lambda: self._arrow_action(0, -1, 1),
@@ -3440,12 +1636,15 @@ class MeteorComposer(tk.Tk):
             "<Shift-KeyPress-Right>": lambda: self._arrow_action(1, 0, 10),
             "<Shift-KeyPress-Up>": lambda: self._arrow_action(0, -1, 10),
             "<Shift-KeyPress-Down>": lambda: self._arrow_action(0, 1, 10),
-            "<KeyPress-plus>": lambda: self._canvas_zoom_by(1.25),
-            "<KeyPress-equal>": lambda: self._canvas_zoom_by(1.25),
-            "<KeyPress-minus>": lambda: self._canvas_zoom_by(1 / 1.25),
+            "<KeyPress-plus>": lambda: self._canvas_zoom_with_feedback(1.25),
+            "<KeyPress-equal>": lambda: self._canvas_zoom_with_feedback(1.25),
+            "<KeyPress-minus>": lambda: self._canvas_zoom_with_feedback(1 / 1.25),
         }
         for sequence, callback in plain.items():
             self.bind_all(sequence, lambda event, fn=callback: self._run_plain_shortcut(event, fn))
+        # Tk exposes function keys as the short ``<F5>`` sequence on some
+        # Windows builds even though its symbolic event is KeyPress-F5.
+        self.bind_all("<F5>", lambda event: self._run_plain_shortcut(event, self._force_refresh_with_feedback))
         self.bind_all("<Escape>", lambda _e: self._cancel_active_stroke())
         self.bind_all("<Delete>", self._delete_selected_shortcut)
         self.bind_all("<BackSpace>", self._delete_selected_shortcut)
@@ -3469,12 +1668,14 @@ class MeteorComposer(tk.Tk):
                 # Numeric details are ambiguous in Tk: <Control-1> can mean
                 # Control + mouse Button-1. State the keyboard event type so a
                 # click anywhere in the UI can never invoke a preview zoom.
-                f"<{modifier}-KeyPress-0>": self._canvas_fit,
-                f"<{modifier}-KeyPress-1>": self._canvas_actual_size,
+                f"<{modifier}-KeyPress-1>": lambda: self._set_canvas_view_mode_with_feedback("source"),
+                f"<{modifier}-KeyPress-2>": lambda: self._set_canvas_view_mode_with_feedback("base"),
+                f"<{modifier}-KeyPress-3>": lambda: self._set_canvas_view_mode_with_feedback("blend"),
+                f"<{modifier}-KeyPress-4>": lambda: self._set_canvas_view_mode_with_feedback("labeled"),
             }
             for sequence, callback in bindings.items():
                 try:
-                    self.bind_all(sequence, lambda _event, fn=callback: (fn(), "break")[1])
+                    self.bind_all(sequence, lambda event, fn=callback: self._run_plain_shortcut(event, fn))
                 except tk.TclError:
                     pass
 
@@ -3486,16 +1687,23 @@ class MeteorComposer(tk.Tk):
         return "break"
 
     def _set_edit_mode(self, mode: str) -> None:
+        self._cancel_region_clear(clear_selection=True)
         self._canvas_pan_end_event()
         self.space_pan_held = False
         self.hand_tool.set(False)
         self._finish_size_drag()
         self.alt_previous_mode = None
+        self.alt_pressed_keys.clear()
         self.edit_mode.set(mode)
         if self.view_mode.get() in {"blend", "labeled"} and self.selected_object is not None:
             self.selected_canvas_tool.set(mode)
         self._tool_settings_changed()
         self.status.set("已切换到画笔（B）" if mode == "paint" else "已切换到橡皮擦（E）")
+
+    def _canvas_toolbar_edit_tool(self, mode: str) -> None:
+        if self.view_mode.get() in {"blend", "labeled"} and self.selected_object is None:
+            self._set_view_mode("source")
+        self._set_edit_mode(mode)
 
     def _selected_tool_changed(self) -> None:
         self._canvas_pan_end_event()
@@ -3503,19 +1711,35 @@ class MeteorComposer(tk.Tk):
         self.hand_tool.set(False)
         self._finish_size_drag()
         self.alt_previous_mode = None
+        self.alt_pressed_keys.clear()
         if self.view_mode.get() in {"blend", "labeled"} and self.selected_object is not None:
             self.selected_canvas_tool.set(self.edit_mode.get())
         self._tool_settings_changed()
 
+    def _activate_region_clear_tool(self) -> None:
+        self._cancel_deferred_full_preview_work()
+        self.selected_canvas_tool.set("region_clear")
+        self._selected_canvas_tool_changed()
+
+    def _activate_region_clear_with_feedback(self) -> None:
+        self._activate_region_clear_tool()
+        self.status.set("区域选择（R）：在融合画布拖出矩形")
+
     def _selected_canvas_tool_changed(self) -> None:
         mode = self.selected_canvas_tool.get()
+        if mode != "region_clear":
+            self._cancel_region_clear(clear_selection=True)
         if mode in {"paint", "erase"}:
             self.edit_mode.set(mode)
         self._update_brush_cursor()
-        self.status.set("已选择移动/变换" if mode == "move" else
-                        ("已选择当前流星画笔" if mode == "paint" else "已选择当前流星橡皮擦"))
+        self.status.set(
+            "区域清理：在显示融合或显示来源画布拖出矩形" if mode == "region_clear" else
+            "已选择移动/变换" if mode == "move" else
+            ("已选择当前流星画笔" if mode == "paint" else "已选择当前流星橡皮擦")
+        )
 
     def _hand_tool_changed(self) -> None:
+        self._cancel_region_clear(clear_selection=True)
         if self.size_drag is not None:
             self.hand_tool.set(False)
             return
@@ -3524,23 +1748,59 @@ class MeteorComposer(tk.Tk):
         self._clear_candidate_hover()
         self._update_brush_cursor()
 
+    def _hand_tool_with_feedback(self) -> None:
+        self._hand_tool_changed()
+        self.status.set("手型平移（P）" if self.hand_tool.get() else "已关闭手型平移（P）")
+
+    def _toggle_hand_tool_with_feedback(self) -> None:
+        self.hand_tool.set(not self.hand_tool.get())
+        self._hand_tool_with_feedback()
+
+    def _set_canvas_view_mode_with_feedback(self, mode: str) -> None:
+        self.view_mode.set(mode)
+        self._canvas_toolbar_view_changed(mode)
+
     def _temporary_alt_press(self, event):
         widget_class = event.widget.winfo_class() if event.widget else ""
         if widget_class in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"}:
             return None
+        # ``focus_set`` and the next native key event may arrive before a
+        # stale Canvas FocusOut idle callback has been dispatched.  That
+        # callback belongs to the previous focus transition; cancelling it
+        # here prevents it from undoing the just-pressed temporary tool.
+        self._cancel_pending_alt_focus_restore()
+        key = str(getattr(event, "keysym", "Alt"))
+        self.last_alt_press_time = time.monotonic()
+        self.alt_pressed_keys.add(key)
         if self.size_drag is not None:
             return "break"
         if self.canvas_pan_start is not None or self.space_pan_held:
             return "break"
+        self._activate_temporary_alt_tool()
+        return "break"
+
+    @staticmethod
+    def _is_alt_key_event(event) -> bool:
+        return str(getattr(event, "keysym", "")) in {"Alt_L", "Alt_R", "Option_L", "Option_R"}
+
+    def _canvas_alt_key_press(self, event):
+        return self._temporary_alt_press(event) if self._is_alt_key_event(event) else None
+
+    def _canvas_alt_key_release(self, event):
+        return self._temporary_alt_release(event) if self._is_alt_key_event(event) else None
+
+    def _activate_temporary_alt_tool(self) -> None:
         if self.alt_previous_mode is None and not self.active_points:
             self.alt_previous_mode = self.edit_mode.get()
             self.edit_mode.set("erase" if self.alt_previous_mode == "paint" else "paint")
             self._tool_settings_changed()
-        return "break"
 
-    def _temporary_alt_release(self, _event=None):
+    def _temporary_alt_release(self, event=None):
+        key = str(getattr(event, "keysym", "Alt")) if event is not None else "Alt"
+        self.alt_pressed_keys.discard(key)
         self._finish_size_drag()
-        self._restore_alt_tool()
+        if not self.alt_pressed_keys:
+            self._restore_alt_tool()
         return "break"
 
     def _restore_alt_tool(self) -> None:
@@ -3549,6 +1809,45 @@ class MeteorComposer(tk.Tk):
             self.alt_previous_mode = None
             self._tool_settings_changed()
 
+    def _cancel_pending_alt_focus_restore(self) -> None:
+        if self.alt_focus_after_id is not None:
+            try:
+                self.after_cancel(self.alt_focus_after_id)
+            except tk.TclError:
+                pass
+            self.alt_focus_after_id = None
+
+    def _temporary_alt_focus_out(self, _event=None) -> None:
+        """Restore on a real focus loss, after Tk settles its focus queue."""
+        self._cancel_pending_alt_focus_restore()
+        self.alt_focus_after_id = self.after_idle(self._restore_alt_after_focus_loss)
+
+    def _restore_alt_after_focus_loss(self) -> None:
+        self.alt_focus_after_id = None
+        focus = self.focus_get()
+        if focus is self.canvas:
+            return
+        # Some Windows/Tk runs emit Canvas FocusOut while a just-created,
+        # off-screen window still reports no focus owner.  It is a transient
+        # activation event, not a real switch to another control.  Give a
+        # newly delivered physical Alt press one short turn to settle; an
+        # actual focus switch has a concrete target and restores immediately.
+        if (focus is None and self.alt_pressed_keys
+                and time.monotonic() - self.last_alt_press_time < 0.20):
+            self.alt_focus_after_id = self.after(120, self._restore_alt_after_focus_loss)
+            return
+        self.alt_pressed_keys.clear()
+        self._finish_size_drag()
+        self._restore_alt_tool()
+
+    def _sync_temporary_alt_from_pointer(self, event) -> None:
+        """Recover when Windows delivered Alt to its menu instead of Tk."""
+        if self._alt_held(event):
+            self._activate_temporary_alt_tool()
+        elif self.alt_previous_mode is not None:
+            self.alt_pressed_keys.clear()
+            self._restore_alt_tool()
+
     def _mode_width_variable(self, mode: str) -> tk.IntVar:
         return self.eraser_width if mode == "erase" else self.brush_width
 
@@ -3556,9 +1855,21 @@ class MeteorComposer(tk.Tk):
         return bool(int(getattr(event, "state", 0)) & self.alt_state_mask)
 
     def _size_drag_right_press(self, event):
-        if not self._alt_held(event):
-            return None  # Ordinary right-click still opens the context menu.
-        return self._start_size_drag(event, button=3)
+        if self._alt_held(event):
+            # Alt/Option+right-drag is reserved for brush sizing.  It is the
+            # only right-click gesture allowed to consume this press before
+            # the ordinary canvas context action sees it.
+            return self._start_size_drag(event, button=3)
+        if int(getattr(event, "state", 0)) & 0x0001:
+            # Preserve the widget's more specific Shift+right-click binding
+            # for immediate whole-meteor deletion.
+            return None
+        # This bindtag sits before the Canvas widget bindtag.  On Windows/Tk
+        # a normal ButtonPress-3 can otherwise stop here when a modifier is
+        # present, even though returning None appears to allow the widget's
+        # <Button-3> binding to run.  Dispatch ordinary right-clicks here so
+        # the action is reached through the same real event path every time.
+        return self._show_mask_menu(event)
 
     def _size_drag_right_move(self, event):
         if self.size_drag is None:
@@ -3677,6 +1988,10 @@ class MeteorComposer(tk.Tk):
         self._view_mode_changed()
 
     def _view_mode_changed(self) -> None:
+        if self.view_mode.get() not in {"blend", "labeled"}:
+            self._cancel_region_clear(clear_selection=True)
+            if self.selected_canvas_tool.get() == "region_clear":
+                self.selected_canvas_tool.set("move")
         self._canvas_pan_end_event()
         self.space_pan_held = False
         mode = self.view_mode.get()
@@ -3719,7 +2034,8 @@ class MeteorComposer(tk.Tk):
             self._record_object_transform(before)
             if incremental is not None:
                 self._commit_incremental_global_preview(
-                    incremental, validate=False, dirty_box=self.last_incremental_box
+                    incremental, validate=False, realtime=self.view_mode.get() == "blend",
+                    dirty_box=self.last_incremental_box
                 )
             else:
                 self._invalidate_global_preview()
@@ -3752,15 +2068,27 @@ class MeteorComposer(tk.Tk):
 
     def _select_relative(self, delta: int) -> None:
         if not self.files:
+            self._refresh_canvas_navigation()
             return
         if hasattr(self, "material_list"):
-            rows = list(self.tree.get_children())
-            if not rows:
+            keys = self.filtered_keys()
+            if not keys:
+                self._refresh_canvas_navigation()
                 return
-            current = str(self.files.index(self.current_path)) if self.current_path in self.files else None
-            index = rows.index(current) if current in rows else (-1 if delta > 0 else len(rows))
-            iid = rows[max(0, min(len(rows)-1, index+delta))]
-            MeteorComposer._select_tree_item(self, iid, load=True, focus=True)
+            selected = self.tree.selection()
+            current_key = None
+            if selected:
+                try:
+                    candidate = str(self.files[int(selected[0])])
+                    if candidate in keys:
+                        current_key = candidate
+                except (IndexError, ValueError):
+                    pass
+            if current_key is None and self.current_path is not None and str(self.current_path) in keys:
+                current_key = str(self.current_path)
+            index = keys.index(current_key) if current_key in keys else (-1 if delta > 0 else len(keys))
+            target = keys[max(0, min(len(keys) - 1, index + delta))]
+            MeteorComposer._select_tree_item(self, str(self.files.index(Path(target))), load=True, focus=True)
             return
         if self.current_path in self.files:
             index = self.files.index(self.current_path)
@@ -3769,6 +2097,170 @@ class MeteorComposer(tk.Tk):
             index = int(selection[0]) if selection else 0
         index = int(np.clip(index + delta, 0, len(self.files) - 1))
         MeteorComposer._select_tree_item(self, str(index), load=True, focus=True)
+
+    def _set_canvas_toolbar_shortcut_hints(self) -> None:
+        """Keep compact icons discoverable without duplicating text labels."""
+        hints = {
+            self.canvas_nav_previous_button: "上一张（PageUp）",
+            self.canvas_nav_next_button: "下一张（PageDown）",
+            self.canvas_fit_button: "适合窗口（F）",
+            self.hand_tool_button: "手型平移（P）",
+            self.canvas_zoom_out_button: "缩小（-）",
+            self.canvas_zoom_in_button: "放大（+）",
+            self.canvas_actual_size_button: "1:1 原始大小（1）",
+            self.region_clear_tool_button: "区域选择（R）",
+            self.force_refresh_button: "刷新完整融合预览（F5）",
+            self.canvas_toolbar_more: "更多画布工具",
+        }
+        for widget, text in hints.items():
+            widget._action_hint_text = text
+        from action_icons import ActionHint
+        for value, text in {
+            "source": "素材（Ctrl/Command+1）",
+            "base": "干净底图（Ctrl/Command+2）",
+            "blend": "显示融合（Ctrl/Command+3）",
+            "labeled": "显示来源（Ctrl/Command+4）",
+        }.items():
+            self.canvas_view_buttons[value]._canvas_toolbar_hint = ActionHint(
+                self.canvas_view_buttons[value], text,
+            )
+
+    def _set_canvas_toolbar_labels(self, compact: bool) -> None:
+        labels = {"source": "素材", "base": "干净底图", "blend": "显示融合", "labeled": "显示来源"}
+        for value, text in labels.items():
+            self.canvas_view_labels[value].set(text)
+        self.canvas_current_view_name.set(labels.get(self.view_mode.get(), "显示融合"))
+
+    def _reflow_canvas_toolbar(self, event=None) -> None:
+        """Use one stable row; compact/overflow before the canvas loses height."""
+        toolbar = getattr(self, "canvas_toolbar", None)
+        if toolbar is None:
+            return
+        width = max(1, int(getattr(event, "width", toolbar.winfo_width())))
+        compact = width < 650
+        minimal = width < 390
+        inline_tools = width >= 780
+        self.canvas_toolbar_compact = compact
+        if minimal:
+            self.canvas_nav_count_label.pack_forget()
+        elif not self.canvas_nav_count_label.winfo_manager():
+            self.canvas_nav_count_label.pack(side="left", padx=2, before=self.canvas_nav_next_button)
+        self.canvas_toolbar_more.configure(
+            text=self.canvas_current_view_name.get() if minimal else "更多", width=0,
+        )
+        self._set_canvas_toolbar_labels(compact)
+        for widget in (
+            self.canvas_toolbar_navigation, self.canvas_toolbar_views,
+            self.canvas_fit_button, self.canvas_toolbar_tools, self.canvas_toolbar_more,
+            self.canvas_toolbar_current_view,
+        ):
+            widget.pack_forget()
+        self.canvas_toolbar_navigation.pack(side="left", padx=(0, 6), pady=3)
+        if compact and not minimal:
+            self.canvas_toolbar_current_view.pack(side="left", padx=(0, 6), pady=3)
+        elif not minimal:
+            self.canvas_toolbar_views.pack(side="left", padx=(0, 6), pady=3)
+        if not minimal:
+            self.canvas_fit_button.pack(side="left", padx=(0, 3), pady=3)
+        if inline_tools:
+            self.canvas_toolbar_tools.pack(side="left", pady=3)
+        else:
+            self.canvas_toolbar_more.pack(side="left", pady=3)
+
+    def _refresh_compact_view_label(self) -> None:
+        if getattr(self, "canvas_toolbar_more", None) is not None and self.canvas_toolbar.winfo_width() < 390:
+            self.canvas_toolbar_more.configure(text=self.canvas_current_view_name.get(), width=0)
+
+    def _canvas_toolbar_view_changed(self, mode: str) -> None:
+        self._set_view_mode(mode)
+        labels = {
+            "source": "素材（Ctrl/Command+1）",
+            "base": "干净底图（Ctrl/Command+2）",
+            "blend": "显示融合（Ctrl/Command+3）",
+            "labeled": "显示来源（Ctrl/Command+4）",
+        }
+        self.status.set(f"已切换到{labels[mode]}")
+
+    def _refresh_canvas_navigation(
+        self, ensure_visible: bool = False, visible_keys: list[str] | None = None,
+    ) -> None:
+        """Reflect the material filter only in navigation, never export scope."""
+        if not hasattr(self, "canvas_navigation_label"):
+            return
+        keys = (visible_keys if visible_keys is not None else
+                self.filtered_keys() if hasattr(self, "material_list") else
+                [str(path) for path in self.files])
+        if not keys:
+            self.canvas_navigation_label.set("0 / 0")
+            for button in (getattr(self, "canvas_nav_previous_button", None), getattr(self, "canvas_nav_next_button", None)):
+                if button is not None:
+                    button.state(["disabled"])
+            return
+        selected_key = None
+        selection = self.tree.selection() if hasattr(self, "tree") else ()
+        if selection:
+            try:
+                candidate = str(self.files[int(selection[0])])
+                if candidate in keys:
+                    selected_key = candidate
+            except (IndexError, ValueError):
+                pass
+        if selected_key is None and self.current_path is not None and str(self.current_path) in keys:
+            selected_key = str(self.current_path)
+            if ensure_visible and len(keys) < len(self.files):
+                # A filter can detach a just-selected row while its preview
+                # request is still in flight. Keep already displayed current
+                # pixels and retire only a request for a different row. A
+                # label alone leaves the Treeview empty and lets the hidden
+                # preview arrive later.
+                iid = str(self.files.index(self.current_path))
+                loaded = self.preview_source is not None and self.preview_base is not None
+                if loaded:
+                    pending = self.pending_batch_source
+                    if pending is None or pending[1] != selected_key:
+                        self.preview_request_id += 1
+                        self.pending_batch_source = None
+                        current = self.current_path
+                        pinned = {selected_key, str(self._effective_source_path(current)),
+                                  str(self.original_sources.get(selected_key, current))}
+                        base = self.pairs.get(selected_key)
+                        if base is not None:
+                            pinned.add(str(base))
+                        self.full_cache_pinned_paths = pinned
+                        if self.status.get().startswith("正在加载 "):
+                            self.status.set(f"已显示 {current.name}")
+                MeteorComposer._select_tree_item(
+                    self, iid, load=not loaded, focus=True, visible_keys=keys,
+                )
+        if selected_key is None and ensure_visible and self.files:
+            positions = {str(path): index for index, path in enumerate(self.files)}
+            anchor = positions.get(str(self.current_path), 0)
+            selected_key = min(
+                keys, key=lambda key: (abs(positions[key] - anchor), positions[key])
+            )
+            MeteorComposer._select_tree_item(
+                self, str(positions[selected_key]), load=True, focus=True,
+                visible_keys=keys,
+            )
+        if selected_key is None:
+            self.canvas_navigation_label.set(f"0 / {len(keys)}")
+            for button in (getattr(self, "canvas_nav_previous_button", None), getattr(self, "canvas_nav_next_button", None)):
+                if button is not None:
+                    button.state(["disabled"])
+            return
+        # A row detached by a filter can retain Treeview's keyboard focus
+        # even after another visible row is selected. Arrow keys then start
+        # from that hidden row and do not advance through visible materials.
+        if ensure_visible and self.tree.focus() not in self.tree.get_children():
+            self.tree.focus(str(self.files.index(Path(selected_key))))
+        index = keys.index(selected_key)
+        self.canvas_navigation_label.set(f"{index + 1} / {len(keys)}")
+        previous = getattr(self, "canvas_nav_previous_button", None)
+        following = getattr(self, "canvas_nav_next_button", None)
+        if previous is not None:
+            previous.state(["disabled"] if index == 0 else ["!disabled"])
+        if following is not None:
+            following.state(["disabled"] if index == len(keys) - 1 else ["!disabled"])
 
     def show_shortcuts(self) -> None:
         messagebox.showinfo(APP_NAME + " — 快捷键", """工具
@@ -3799,17 +2291,18 @@ Delete/Backspace：删除所选流星；方向键微移，Shift+方向键移动 
 右键所选流星：删除、重置或输入精确变换参数
 
 单张候选
-点击“检测当前照片”，再拖动候选评分阈值；阈值越低，加入的候选越多
+点击“检测当前图”，再调整候选数量；候选更多时会显示较弱的轨迹
 鼠标靠近候选轨迹：点击“＋”加入并锁定
 红色蒙版及候选分数默认显示；按住 H 可临时隐藏
 
 查看与文件
-1：流星素材图    2：干净底图    3：最终融合    4：来源标注
-鼠标滚轮或 +/-：以光标为中心缩放；中键拖动或按住空格+左键拖动：平移
-Ctrl/Command+0：适合窗口    Ctrl/Command+1：100% 原图像素
+PageUp / PageDown：上一张 / 下一张（按左侧当前筛选顺序）
+Ctrl/Command+1/2/3/4：素材图／干净底图／显示融合／显示来源
+F：适合窗口    P：手型平移    R：区域选择
+1：1:1 原始大小    - / +：缩小／放大
+鼠标滚轮：以光标为中心缩放；中键拖动或按住空格+左键拖动：平移
 拼合到同一张底图：第 3/4 模式汇总全部流星；分别输出：只预览当前图片对
 红色蒙版默认显示；按住 H：临时隐藏，松开恢复
-← / →：上一张 / 下一张
 Ctrl/Command+S：保存项目
 Ctrl/Command+O：载入项目
 Ctrl/Command+Enter：导出合成结果
@@ -3905,6 +2398,8 @@ F1：显示本快捷键表""")
     def _update_blend_preview_label(self) -> None:
         self.blend_preview_label.set("显示融合")
         self.source_preview_label.set("显示来源")
+        if hasattr(self, "canvas_view_labels"):
+            self._set_canvas_toolbar_labels(getattr(self, "canvas_toolbar_compact", False))
 
     def _base_selection_signature(self) -> str:
         """Identify the clean-base selection represented by the active pair table."""
@@ -3991,10 +2486,10 @@ F1：显示本快捷键表""")
             base_input = Path(base_text).expanduser() if base_text else None
             combined = self.output_mode.get() == "combined"
             if not source.is_dir():
-                raise ValueError("请选择有效的 TIFF 文件夹")
+                raise ValueError("请选择有效的照片文件夹")
             output_text = self.output_dir.get().strip()
             if not output_text:
-                output = source / "MeteorStudio_Output"
+                output = source.parent / "MeteorStudio_Output"
                 self.output_dir.set(str(output))
             else:
                 output = Path(output_text).expanduser()
@@ -4026,9 +2521,59 @@ F1：显示本快捷键表""")
                 raise ValueError("“分别输出”模式请选择一张/多张底图，或包含同名底图的文件夹")
             if not base_files:
                 raise ValueError("没有找到可用的干净底图")
-            source_files = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in TIFF_SUFFIXES)
+            if combined:
+                bw, bh, depth, channels = image_info(base_files[0])
+                if (base_files[0].suffix.lower() in TIFF_SUFFIXES
+                        and depth == "uint16" and bw * bh * channels * 2 > 1_200_000_000):
+                    raise ValueError(
+                        f"底图为 {bw}×{bh}、16 位 {channels} 通道，请使用上方‘银拱合成…’的分块 16 位流程。"
+                    )
+            explicit_sources = (
+                bool(getattr(self, 'explicit_source_paths', False))
+                and getattr(self, 'explicit_source_root', '') == str(source)
+            )
+            if self.screening_source_paths and (
+                all(Path(p).parent == source for p in self.screening_source_paths)
+                or explicit_sources
+            ):
+                source_files = [Path(p) for p in self.screening_source_paths
+                                if Path(p).is_file() and p not in self.removed_materials]
+            else:
+                if self.screening_source_paths:
+                    self.screening_reviews = {}
+                self.screening_source_paths = []
+                discovered = sorted(
+                    p for p in source.iterdir()
+                    if p.is_file() and p.suffix.lower() in SOURCE_SUFFIXES
+                    and str(p) not in self.removed_materials
+                )
+                by_stem = {}
+                for path in discovered:
+                    stem = path.stem.casefold()
+                    previous = by_stem.get(stem)
+                    if previous is None or (path.suffix.lower() in TIFF_SUFFIXES
+                                            and previous.suffix.lower() not in TIFF_SUFFIXES):
+                        by_stem[stem] = path
+                source_files = sorted(by_stem.values())
             if not source_files:
-                raise ValueError("原图文件夹中没有 TIFF 文件")
+                raise ValueError("原图文件夹中没有可用的 TIFF/RAW 文件")
+            if not self.screening_source_paths and not self.screening_reviews:
+                report_path = source / "screening_report.json"
+                if report_path.is_file():
+                    try:
+                        report = json.loads(report_path.read_text(encoding="utf-8"))
+                        for item in report.get("items", []):
+                            copied = item.get("copied_to")
+                            if copied and Path(copied).parent == source:
+                                self.screening_reviews[str(Path(copied))] = {
+                                    "decision": "accept",
+                                    "decision_source": item.get("decision_source", "automatic"),
+                                    "candidates": item.get("candidates", []),
+                                    "analysis_width": item.get("analysis_width", 0),
+                                    "analysis_height": item.get("analysis_height", 0),
+                                }
+                    except (OSError, ValueError, TypeError):
+                        pass
             base_by_stem: dict[str, Path] = {}
             duplicates = set()
             for path in base_files:
@@ -4068,8 +2613,36 @@ F1：显示本快捷键表""")
                     adapted.append(f"{path.name}: {sw}×{sh} → 底图画布 {bw}×{bh}")
             self.files = valid
             self.pairs = pairs
-            MeteorComposer._discover_alignment_sources(self, source, valid)
+            if self.screening_source_paths:
+                self.pending_screening_summary.set(
+                    f"已带入 {len(self.screening_source_paths)} 张（含自动保留），扫描配对 {len(valid)} 张。"
+                )
+            else:
+                self.pending_screening_summary.set("")
+                self.pending_summary_slot.grid_remove()
+            if not self.screening_source_paths:
+                MeteorComposer._discover_alignment_sources(self, source, valid)
             MeteorComposer._restrict_project_to_active_keys(self, pairs)
+            for path in valid:
+                if path.suffix.lower() in RAW_SUFFIXES:
+                    key = str(path)
+                    self.original_sources[key] = path
+                    self.alignment_statuses[key] = "原始状态/未对齐"
+                    self.use_original_sources.add(key)
+            if self.screening_reviews:
+                from meteor_screening import confirmed_track_item
+                for path in valid:
+                    review = self.screening_reviews.get(str(path), {})
+                    if not review:
+                        continue
+                    track_item = confirmed_track_item(
+                        path, path.name, {**review, "path": str(path)},
+                    )
+                    if track_item:
+                        self._import_alignment_tracks(
+                            str(path), path, track_item["tracks"], "original"
+                            if path.suffix.lower() in RAW_SUFFIXES else "aligned",
+                        )
             self.pairing_signature = self._base_selection_signature()
             self._update_blend_preview_label()
             if hasattr(self, "material_list"):
@@ -4082,7 +2655,7 @@ F1：显示本快捷键表""")
             if hasattr(self, "material_list"):
                 self.material_list.refresh()
             base_label = "单张共享底图" if combined else f"同名底图 {len(base_files)} 张"
-            message = f"TIFF {len(source_files)} 张，{base_label}；成功配对 {len(valid)} 对"
+            message = f"素材 {len(source_files)} 张，{base_label}；成功配对 {len(valid)} 对"
             if missing:
                 message += f"；缺少同名 JPG {len(missing)} 张"
             if adapted:
@@ -4122,7 +2695,7 @@ F1：显示本快捷键表""")
         active = {str(key) for key in keys}
         for name in (
             "strokes", "candidates", "candidate_thresholds", "image_adjustments",
-            "original_sources", "alignment_statuses", "edit_history", "edit_redo",
+            "original_sources", "alignment_statuses", "material_color_tags", "edit_history", "edit_redo",
             "shift_anchors",
         ):
             values = getattr(self, name, {})
@@ -4131,6 +2704,138 @@ F1：显示本快捷键表""")
         selected = getattr(self, "selected_object", None)
         if selected is not None and selected[0] not in active:
             self._clear_object_selection()
+
+    def filtered_keys(self) -> list[str]:
+        """Stable list/navigation and batch-target API; export never calls this."""
+        if hasattr(self, "material_list"):
+            return self.material_list.filtered_keys()
+        return [str(path) for path in self.files]
+
+    def filtered_meteor_references(self, keys: Iterable[str] | None = None) -> list[tuple[str, int]]:
+        """Snapshot logical meteors in the visible materials, once per group."""
+        wanted = set(self.filtered_keys() if keys is None else keys)
+        result: list[tuple[str, int]] = []
+        seen: set[tuple[str, str | int]] = set()
+        for key in (str(path) for path in self.files):
+            if key not in wanted:
+                continue
+            for index, stroke in enumerate(self.strokes.get(key, [])):
+                if stroke.erase or not stroke.points:
+                    continue
+                identity = (key, stroke.group_id or index)
+                if identity not in seen:
+                    seen.add(identity); result.append((key, index))
+        return result
+
+    def set_material_color_tag(self, key: str, color: str) -> None:
+        allowed = {"none", "red", "orange", "yellow", "green", "blue", "purple"}
+        if key not in {str(path) for path in self.files} or color not in allowed:
+            return
+        if color == "none":
+            self.material_color_tags.pop(key, None)
+        else:
+            self.material_color_tags[key] = color
+        if hasattr(self, "material_list"):
+            self.material_list.refresh(key)
+        self._schedule_autosave()
+        self.status.set("已更新照片颜色标签")
+
+    def _rebuild_material_tree(self, select_key: str | None = None) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for index, path in enumerate(self.files):
+            self.tree.insert("", "end", iid=str(index), text=path.name)
+        if hasattr(self, "material_list"):
+            self.material_list.refresh()
+        if select_key is not None and select_key in {str(path) for path in self.files}:
+            self._select_tree_item(str(self.files.index(Path(select_key))), load=True)
+        else:
+            self._refresh_canvas_navigation(ensure_visible=bool(self.files))
+
+    def _material_removal_snapshot(self, key: str) -> dict:
+        path = Path(key)
+        fields = (
+            "strokes", "candidates", "candidate_thresholds", "image_adjustments",
+            "original_sources", "alignment_statuses", "material_color_tags", "edit_history", "edit_redo",
+        )
+        snapshot = {"key": key, "path": path, "index": self.files.index(path), "pair": self.pairs.get(key),
+                    "used_original": key in self.use_original_sources, "fields": {}}
+        for field in fields:
+            values = getattr(self, field)
+            if key in values:
+                value = values[key]
+                snapshot["fields"][field] = (
+                    self._clone_strokes(value) if field in {"strokes", "candidates"} else value
+                )
+        return snapshot
+
+    def _apply_material_removal(self, snapshot: dict, removed: bool) -> None:
+        key, path = snapshot["key"], Path(snapshot["path"])
+        if removed:
+            self.files = [item for item in self.files if str(item) != key]
+            self.pairs.pop(key, None)
+            self.use_original_sources.discard(key)
+            for field in snapshot["fields"]:
+                getattr(self, field).pop(key, None)
+            self.removed_materials.add(key)
+            if self.current_path is not None and str(self.current_path) == key:
+                self.current_path = None
+                self.preview_source = self.preview_base = self.preview_rgb = None
+        else:
+            if path not in self.files:
+                self.files.insert(min(int(snapshot["index"]), len(self.files)), path)
+            if snapshot.get("pair") is not None:
+                self.pairs[key] = snapshot["pair"]
+            for field, value in snapshot["fields"].items():
+                getattr(self, field)[key] = self._clone_strokes(value) if field in {"strokes", "candidates"} else value
+            if snapshot.get("used_original"):
+                self.use_original_sources.add(key)
+            self.removed_materials.discard(key)
+        self.pairing_signature = self._base_selection_signature() if self.files else None
+
+    def remove_material_from_project(self, key: str | None = None) -> bool:
+        if key is None:
+            selection = self.tree.selection()
+            if not selection:
+                return False
+            try:
+                key = str(self.files[int(selection[0])])
+            except (IndexError, ValueError):
+                return False
+        if key not in {str(path) for path in self.files}:
+            return False
+        snapshot = self._material_removal_snapshot(key)
+        remaining = [str(path) for path in self.files if str(path) != key]
+        select_key = min(remaining, key=lambda item: abs(self.files.index(Path(item)) - snapshot["index"])) if remaining else None
+        self._clear_object_selection()
+        self._apply_material_removal(snapshot, removed=True)
+        self.project_remove_undo.append(snapshot)
+        self.project_remove_redo.clear()
+        self._rebuild_material_tree(select_key)
+        self.status.set("已从当前项目移除素材（Delete）；原始文件未修改，可撤销")
+        self._schedule_autosave()
+        return True
+
+    def _undo_project_material_removal(self) -> bool:
+        if not self.project_remove_undo:
+            return False
+        snapshot = self.project_remove_undo.pop()
+        self._apply_material_removal(snapshot, removed=False)
+        self.project_remove_redo.append(snapshot)
+        self._rebuild_material_tree(snapshot["key"])
+        self.status.set("已恢复项目素材（Ctrl/Command+Z）；原始文件未修改")
+        self._schedule_autosave()
+        return True
+
+    def _redo_project_material_removal(self) -> bool:
+        if not self.project_remove_redo:
+            return False
+        snapshot = self.project_remove_redo.pop()
+        self._apply_material_removal(snapshot, removed=True)
+        self.project_remove_undo.append(snapshot)
+        self._rebuild_material_tree()
+        self.status.set("已再次从当前项目移除素材（Ctrl/Command+Y）")
+        self._schedule_autosave()
+        return True
 
     def _discover_alignment_sources(self, source_dir: Path, valid: list[Path]) -> None:
         """Recover original-image links when an aligned folder is opened directly."""
@@ -4154,7 +2859,10 @@ F1：显示本快捷键表""")
                 if original.is_file() and original.resolve() != path.resolve():
                     self.original_sources[str(path)] = original
                     self.alignment_statuses[str(path)] = str(item.get("status", ""))
-                source_mode = "original" if path.resolve() == original.resolve() else "aligned"
+                source_mode = (
+                    "original" if alignment_status_requires_original(item.get("status", ""))
+                    or path.resolve() == original.resolve() else "aligned"
+                )
                 tracks = (
                     item.get("confirmed_tracks", [])
                     if source_mode == "original"
@@ -4164,6 +2872,7 @@ F1：显示本快捷键表""")
             self.use_original_sources.intersection_update(
                 set(self.original_sources) | (set(self.use_original_sources) - active_keys)
             )
+            self._normalize_unaligned_source_modes()
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             # A hand-edited/older manifest must never prevent ordinary scanning.
             return
@@ -4193,34 +2902,56 @@ F1：显示本快捷键表""")
 
     def _tree_selection_changed(self, _event=None) -> None:
         """Load a row after a short debounce so held arrow keys stay responsive."""
+        selection = self.tree.selection()
+        if (
+            time.monotonic() < self.tree_selection_suppress_until
+            and selection == (self.tree_selection_suppress_iid,)
+        ):
+            # Ignore only the virtual event from our own selection_set. A
+            # different row chosen by the user during this window is real.
+            return
         if self.preview_selection_after_id is not None:
             try:
                 self.after_cancel(self.preview_selection_after_id)
             except tk.TclError:
                 pass
             self.preview_selection_after_id = None
-        if time.monotonic() < getattr(self, "tree_selection_suppress_until", 0.0):
-            return
         # Clicking below the last TIFF row can emit TreeviewSelect with an
         # empty selection on some Tk/Windows builds. It is not a navigation
         # request and must not enqueue any preview or viewport work.
-        if not self.tree.selection():
+        if not selection:
+            self._refresh_canvas_navigation()
             return
         if self.view_mode.get() == "blend" and self.preview_rgb is not None:
             self._refresh_blend_mask_overlay()
             self._redraw_canvas_only()
-        keep_tree_row_in_navigation_runway(self.tree, self.tree.selection()[0])
+        keep_tree_row_in_navigation_runway(self.tree, selection[0])
+        self._refresh_canvas_navigation()
         self.preview_selection_after_id = self.after(55, self.load_selected)
 
-    def _select_tree_item(self, iid: str, load: bool, focus: bool = False) -> None:
+    def _select_tree_item(
+        self, iid: str, load: bool, focus: bool = False,
+        visible_keys: list[str] | None = None,
+    ) -> None:
         """Select from program code without also handling its virtual event."""
+        if self.preview_selection_after_id is not None:
+            try:
+                self.after_cancel(self.preview_selection_after_id)
+            except tk.TclError:
+                pass
+            self.preview_selection_after_id = None
         self.tree_selection_suppress_until = time.monotonic() + 0.2
+        self.tree_selection_suppress_iid = iid
         self.tree.selection_set(iid)
         if focus:
             self.tree.focus(iid)
         keep_tree_row_in_navigation_runway(self.tree, iid)
+        self._refresh_canvas_navigation(visible_keys=visible_keys)
         if load:
-            self.load_selected()
+            if visible_keys is None:
+                self.load_selected()
+            else:
+                self.load_selected(visible_keys=visible_keys)
 
     def _tree_pointer_press(self, event) -> str | None:
         row = self.tree.identify_row(int(event.y))
@@ -4238,7 +2969,9 @@ F1：显示本快捷键表""")
         self.tree_blank_pointer_active = False
         return "break"
 
-    def load_selected(self, *, error_kind: str = "error") -> None:
+    def load_selected(
+        self, *, error_kind: str = "error", visible_keys: list[str] | None = None,
+    ) -> None:
         self.preview_selection_after_id = None
         self.pending_batch_source = None
         selection = self.tree.selection()
@@ -4248,7 +2981,16 @@ F1：显示本快捷键表""")
         if not (0 <= index < len(self.files)):
             return
         path = self.files[index]
+        self._refresh_canvas_navigation(visible_keys=visible_keys)
         if path != self.current_path:
+            # A different photo now owns the next preview. Do not let its
+            # predecessor queue more speculative neighbor TIFF reads while
+            # the selected source/base are being loaded. Already-running
+            # decodes remain shareable through the per-file cache flight.
+            self.prefetch_generation += 1
+            scheduler = getattr(self, "background_tasks", None)
+            if scheduler is not None:
+                scheduler.cancel("neighbor_prefetch")
             self._canvas_pan_end_event()
             self.space_pan_held = False
             self._finish_size_drag()
@@ -4258,7 +3000,7 @@ F1：显示本快捷键表""")
             str(path), str(image_path), str(self.original_sources.get(str(path), path)),
             str(self.pairs[str(path)]),
         }
-        mode = "查看原始图" if str(path) in self.use_original_sources else "查看自动对齐图"
+        mode = "查看原始图" if self._current_source_mode(path) == "original" else "查看自动对齐图"
         self.preview_request_id += 1
         request_id = self.preview_request_id
         self.status.set(f"正在加载 {path.name}（{mode}）…")
@@ -4271,13 +3013,53 @@ F1：显示本快捷键表""")
 
     def _effective_source_path(self, path: Path) -> Path:
         key = str(path)
-        if key in self.use_original_sources:
+        if self._alignment_requires_original(key) or key in self.use_original_sources:
             return self.original_sources.get(key, path)
         return path
 
     def _current_source_mode(self, path: Path | None = None) -> str:
         target = path or self.current_path
-        return "original" if target is not None and str(target) in self.use_original_sources else "aligned"
+        return "original" if target is not None and (
+            self._alignment_requires_original(str(target))
+            or str(target) in self.use_original_sources
+        ) else "aligned"
+
+    def _alignment_requires_original(self, key: str) -> bool:
+        return alignment_status_requires_original(self.alignment_statuses.get(key, ""))
+
+    def _normalize_unaligned_source_modes(self) -> None:
+        """Migrate copied-raw alignment results in memory; originals stay untouched."""
+        migrated_automatic = 0
+        for key in set(self.strokes) | set(self.candidates) | set(self.alignment_statuses):
+            if not self._alignment_requires_original(key):
+                continue
+            if key in self.original_sources:
+                self.use_original_sources.add(key)
+            for collection in (self.strokes, self.candidates):
+                for stroke in collection.get(key, []):
+                    # Eraser records are ordered mask operations, not a source
+                    # layer.  An already-raw object must not be reset on every
+                    # restore either.
+                    if stroke.erase or normalized_source_mode(stroke) == "original":
+                        continue
+                    stroke.source_mode = "original"
+                    if stroke.auto_score is None:
+                        continue
+                    # The old automatic analysis was measured against a layer
+                    # incorrectly treated as aligned.  Keep user overrides and
+                    # geometry, while replacing only derived source settings.
+                    stroke.auto_strength = "标准"
+                    stroke.auto_black_point = 0.75
+                    stroke.auto_cleanup = 45.0
+                    stroke.auto_brightness = 100.0
+                    stroke.star_removal = 0.0
+                    if not stroke.feather_manual:
+                        stroke.auto_feather = automatic_feather_target(stroke)
+                    migrated_automatic += 1
+        if migrated_automatic:
+            self.unaligned_migrated_auto_count = (
+                int(getattr(self, "unaligned_migrated_auto_count", 0)) + migrated_automatic
+            )
 
     def switch_photo_source(self, iid: str) -> None:
         """Switch one photo and every committed mask through its list action cell."""
@@ -4286,6 +3068,9 @@ F1：显示本快捷键表""")
         except (IndexError, ValueError):
             return
         key = str(path)
+        if self._alignment_requires_original(key):
+            self.status.set("这张图尚未对齐；流星会使用原始状态素材")
+            return
         original = self.original_sources.get(key)
         if original is None or not original.is_file():
             self.status.set("这张照片没有可切换的独立原始图")
@@ -4347,6 +3132,9 @@ F1：显示本快捷键表""")
         index = int(selection[0])
         path = self.files[index]
         key = str(path)
+        if self._alignment_requires_original(key):
+            self.status.set("这张图尚未对齐；流星会保持使用原始状态素材")
+            return
         if key not in self.original_sources:
             self.status.set("这张图目前就是原始状态，没有可切换的对齐版")
             return
@@ -4369,6 +3157,9 @@ F1：显示本快捷键表""")
             return
         path = self.files[int(selection[0])]
         key = str(path)
+        if mode == "aligned" and self._alignment_requires_original(key):
+            self.status.set("这张图尚未对齐，不能把原始状态当作对齐图")
+            return
         if (key in self.use_original_sources) == (mode == "original"):
             return
         self.shift_anchors.pop(key, None)
@@ -4389,7 +3180,8 @@ F1：显示本快捷键表""")
             return
         key = str(path)
         original_available = key in self.original_sources and self.original_sources[key].is_file()
-        original_active = key in self.use_original_sources and original_available
+        forced_original = self._alignment_requires_original(key)
+        original_active = forced_original or (key in self.use_original_sources and original_available)
         self.source_state_label.set(
             "当前素材：原始状态图（未对齐）" if original_active else "当前素材：自动对齐图"
         )
@@ -4397,7 +3189,7 @@ F1：显示本快捷键表""")
             self.material_list.refresh(key)
         if hasattr(self, "original_source_button"):
             self.original_source_button.configure(state="normal" if original_available else "disabled")
-            self.aligned_source_button.configure(state="normal")
+            self.aligned_source_button.configure(state="disabled" if forced_original else "normal")
 
     def _current_adjustment_values(self) -> dict:
         return {
@@ -4494,6 +3286,247 @@ F1：显示本快捷键表""")
             if key in self.pairs and not stroke.erase and stroke.points
         ]
         self._auto_optimize_references(references)
+
+    def auto_optimize_filtered(self) -> None:
+        references = self.filtered_meteor_references()
+        if not references:
+            self.status.set("当前筛选没有可重新分析的流星")
+            return
+        self._auto_optimize_references(references)
+
+    def _begin_batch_adjustment_gesture(self, field: str) -> None:
+        """Freeze the logical meteor list before a batch slider begins moving."""
+        if self.loading_adjustments:
+            return
+        # A multitouch/touchpad transition can begin the other slider without
+        # sending a release first.  Its old snapshot must not leak across
+        # fields.
+        self.batch_adjustment_gesture_field = field
+        self.batch_adjustment_gesture_refs = list(self.filtered_meteor_references())
+
+    def _end_batch_adjustment_gesture(self, field: str) -> None:
+        """End a slider transaction; the next gesture captures filters anew."""
+        if self.batch_adjustment_gesture_field == field:
+            self.batch_adjustment_gesture_field = None
+            self.batch_adjustment_gesture_refs = []
+
+    def _batch_adjustment_references(self, field: str) -> list[tuple[str, int]]:
+        """Return this gesture's stable targets, or a one-shot filter snapshot."""
+        if self.batch_adjustment_gesture_field == field:
+            return list(self.batch_adjustment_gesture_refs)
+        # Keyboard/programmatic adjustment has no drag lifetime.  It is still
+        # a single atomic operation, so take exactly one snapshot and do not
+        # retain it for the next operation.
+        return list(self.filtered_meteor_references())
+
+    def _record_batch_adjustment(self, states: dict[str, dict[str, list[Stroke]]], field: str) -> None:
+        if not states:
+            return
+        anchor = self.last_edit_key or (str(self.current_path) if self.current_path else next(iter(states)))
+        payload = {"states": states, "field": field}
+        history = self.edit_history.get(anchor, [])
+        if (self.batch_adjustment_gesture_field == field and history
+                and not self.edit_redo.get(anchor) and history[-1][0] == "batch_adjust"
+                and history[-1][2].get("field") == field):
+            prior = history[-1][2]["states"]
+            merged = {key: dict(value) for key, value in prior.items()}
+            for key, state in states.items():
+                if key in merged:
+                    merged[key]["after_strokes"] = state["after_strokes"]
+                else:
+                    merged[key] = state
+            history[-1] = ("batch_adjust", 0, {"states": merged, "field": field})
+            self.last_edit_key = anchor
+            self._refresh_history_ui(anchor)
+            self._schedule_autosave()
+        else:
+            self._record_edit(anchor, ("batch_adjust", 0, payload))
+        for key in states:
+            if key != anchor:
+                self.edit_redo.pop(key, None)
+            self._update_tree_status_for_key(key)
+        self._cancel_deferred_full_preview_work()
+        self._commit_batch_adjustment_rois(states)
+        self._schedule_autosave()
+
+    def _commit_batch_adjustment_rois(self, states: dict[str, dict[str, list[Stroke]]]) -> None:
+        """Replay only changed logical meteors on the currently visible canvas.
+
+        Other photo layers are intentionally left as dirty cached state: the
+        export set is unchanged and no global/exact worker is allowed here.
+        """
+        if self.current_path is None:
+            return
+        key = str(self.current_path)
+        state = states.get(key)
+        if state is None:
+            return
+        before, after = state["before_strokes"], state["after_strokes"]
+        handled: set[str | int] = set()
+        for index, old in enumerate(before):
+            if old.erase or not old.points or index >= len(after) or old == after[index]:
+                continue
+            identity = old.group_id or index
+            if identity in handled:
+                continue
+            handled.add(identity)
+            members = [i for i, item in enumerate(before) if (item.group_id or i) == identity]
+            old_items = [before[i] for i in members if not before[i].erase]
+            new_items = [after[i] for i in members if not after[i].erase]
+            image = self._incremental_recomposed_object_image(
+                (key, index), old, include_selected=True,
+                before_strokes=old_items, after_strokes=new_items,
+                changed_pixels_only=True,
+            )
+            if image is not None:
+                self._commit_incremental_global_preview(
+                    image, validate=False, realtime=True, dirty_box=self.last_incremental_box,
+                )
+
+    def _batch_adjustment_changed(self, field: str) -> None:
+        """Apply one explicit field to a frozen current-filter meteor set."""
+        if self.loading_adjustments:
+            return
+        value = float(self.batch_brightness.get() if field == "brightness_override" else self.batch_cleanup.get())
+        states: dict[str, dict[str, list[Stroke]]] = {}
+        references = self._batch_adjustment_references(field)
+        for key, index in references:
+            values = self.strokes.get(key, [])
+            if not (0 <= index < len(values)):
+                continue
+            members = self._group_member_indices((key, index))
+            if key not in states:
+                states[key] = {"before_strokes": self._clone_strokes(values)}
+            for member_index in members:
+                member = values[member_index]
+                if not member.erase:
+                    setattr(member, field, value)
+        for key, state in tuple(states.items()):
+            state["after_strokes"] = self._clone_strokes(self.strokes[key])
+            if state["before_strokes"] == state["after_strokes"]:
+                states.pop(key)
+        self._record_batch_adjustment(states, field)
+        if states:
+            count = len({(key, self.strokes[key][index].group_id or index)
+                         for key, index in references
+                         if key in states and 0 <= index < len(self.strokes.get(key, []))})
+            self.status.set(f"批量调整已写入 {count} 颗流星；不改变全局默认")
+
+    def restore_filtered_auto(self) -> None:
+        states: dict[str, dict[str, list[Stroke]]] = {}
+        fields = ("brightness_override", "background_cleanup_override")
+        # Restore is one button operation: snapshot once before it starts so
+        # callbacks/redraws cannot observe a changing filter result.
+        references = list(self.filtered_meteor_references())
+        for key, index in references:
+            values = self.strokes.get(key, [])
+            if key not in states:
+                states[key] = {"before_strokes": self._clone_strokes(values)}
+            for member_index in self._group_member_indices((key, index)):
+                member = values[member_index]
+                if not member.erase:
+                    for field in fields:
+                        setattr(member, field, None)
+        for key, state in tuple(states.items()):
+            state["after_strokes"] = self._clone_strokes(self.strokes[key])
+            if state["before_strokes"] == state["after_strokes"]:
+                states.pop(key)
+        self._record_batch_adjustment(states, "restore_auto")
+        if states:
+            self.status.set("当前筛选流星已恢复亮度和净化自动值")
+
+    @staticmethod
+    def _is_remeasurable_automatic_mask(stroke: Stroke) -> bool:
+        """Only automatic, untouched candidate masks may be geometrically reset."""
+        return bool(
+            stroke.auto_score is not None
+            and not stroke.erase
+            and not stroke.locked
+            and not stroke.feather_manual
+            and stroke.group_id is None
+            and not stroke_is_transformed(stroke)
+            and len(stroke.points) >= 2
+        )
+
+    def remeasure_automatic_masks(self) -> None:
+        """Re-read existing automatic candidates without detecting or re-adding any."""
+        tasks: list[tuple[str, int, Stroke]] = []
+        for key, values in self.strokes.items():
+            if key not in self.pairs:
+                continue
+            for index, stroke in enumerate(values):
+                if self._is_remeasurable_automatic_mask(stroke):
+                    tasks.append((key, index, replace(stroke, points=stroke.points.copy())))
+        if not tasks:
+            self.status.set("没有可重新测量的未锁定自动蒙版")
+            return
+        self.remeasure_masks_button.configure(state="disabled")
+        self.progress["value"] = 0
+        self.status.set(f"正在按现有流星位置重新测量 {len(tasks)} 个自动蒙版…")
+        self._run_worker(
+            self._remeasure_automatic_masks_worker, tasks,
+            error_kind="mask_remeasure_failed",
+        )
+
+    def _remeasure_automatic_masks_worker(
+        self, tasks: list[tuple[str, int, Stroke]],
+    ):
+        """Measure only supplied snapshots; never read candidates or create strokes."""
+        by_key: dict[str, list[tuple[int, Stroke]]] = {}
+        for key, index, snapshot in tasks:
+            by_key.setdefault(key, []).append((index, snapshot))
+        results: list[tuple[str, int, Stroke, list[tuple[float, float, float, float, bool]], int, int]] = []
+        completed = 0
+        total = len(tasks)
+        for key, entries in by_key.items():
+            source_path = Path(key)
+            base_path = self.pairs.get(key)
+            if base_path is None:
+                continue
+            # Re-measurement is an explicit user action.  Work from the
+            # already-cached original pixels so centreline corrections are not
+            # quantised to the 1600px display preview; refine_auto_trail_support
+            # itself samples only a narrow ROI.
+            base_preview = self._cached_full_image(base_path, False)
+            base_scale = 1.0
+            source_cache: dict[str, np.ndarray] = {}
+            for index, snapshot in entries:
+                mode = normalized_source_mode(snapshot)
+                if mode not in source_cache:
+                    actual_source = self.original_sources.get(key, source_path) if mode == "original" else source_path
+                    source_preview = self._cached_full_image(actual_source, False)
+                    if source_preview.shape != base_preview.shape:
+                        source_preview = place_source_on_canvas(
+                            source_preview, base_preview.shape[0], base_preview.shape[1]
+                        )
+                    source_cache[mode] = source_preview
+                source_preview = source_cache[mode]
+                height, width = source_preview.shape[:2]
+                points = transformed_stroke_points(snapshot, width, height)
+                if len(points) < 2:
+                    continue
+                # transformed_stroke_points deliberately returns normalized
+                # coordinates.  The old remeasure path accidentally treated
+                # them as preview pixels, measuring around (0, 0) regardless
+                # of the selected meteor.
+                start = (
+                    int(round(points[0][0] * max(1, width - 1))),
+                    int(round(points[0][1] * max(1, height - 1))),
+                )
+                end = (
+                    int(round(points[-1][0] * max(1, width - 1))),
+                    int(round(points[-1][1] * max(1, height - 1))),
+                )
+                profile, measured_width, measured_feather = refine_auto_trail_support(
+                    source_preview, base_preview, start, end, base_scale,
+                )
+                results.append((key, index, snapshot, profile, measured_width, measured_feather))
+                completed += 1
+                self.work_queue.put((
+                    "progress", completed / max(1, total) * 95,
+                    f"重算自动蒙版宽度 {completed}/{total}：{source_path.name}",
+                ))
+        return "masks_remeasured", results, total
 
     def _auto_optimize_worker(
         self, tasks: list[tuple[str, int, list[tuple[int, Stroke]]]], strength: str,
@@ -4654,7 +3687,10 @@ F1：显示本快捷键表""")
             from live_preview import submit
             base = self.preview_base
             raw = base if mode == "base" else self.global_preview_rgb
-            if raw is None or (mode != "base" and self.global_preview_signature != self._global_preview_state_signature()):
+            if (raw is None or (mode != "base" and (
+                    self.global_preview_signature != self._global_preview_state_signature()
+                    or (not self._uses_shared_base() and not self._has_separate_raw_preview(raw))
+            ))):
                 self._render_preview()
                 return
             # Exposure changes only the base layer. Reuse the committed meteor
@@ -4662,7 +3698,12 @@ F1：显示本快捷键表""")
             self._cancel_deferred_full_preview_work()
             composition_revision = getattr(self, "local_preview_revision", 0)
             composition_signature = self._global_preview_state_signature()
-            key = (id(base), id(raw), mode, ev, composition_revision, composition_signature)
+            source_path = None if self._uses_shared_base() else str(self.current_path)
+            self.base_exposure_generation = getattr(self, "base_exposure_generation", 0) + 1
+            key = (
+                self.base_exposure_generation, id(base), id(raw), mode, ev,
+                composition_revision, composition_signature,
+            )
             self.base_exposure_pending_revision = composition_revision
             self.base_exposure_pending_key = key
             annotations = self._global_annotations_from_state() if mode == "labeled" else None
@@ -4681,11 +3722,17 @@ F1：显示本快捷键表""")
                     return
                 self.base_exposure_pending_revision = None
                 self.base_exposure_pending_key = None
+                if self.exact_preview_signature != self._exact_preview_state_signature():
+                    self.after_idle(self._render_preview)
 
             def done(result):
                 try:
+                    if getattr(self, "base_exposure_pending_key", None) != key:
+                        return
                     plain, frame = result
                     if self.preview_base is not base or self.view_mode.get() != mode:
+                        return
+                    if source_path is not None and str(self.current_path) != source_path:
                         return
                     current = self.base_exposure_tenths.get() / 10.0 == ev
                     if not current:
@@ -4698,11 +3745,24 @@ F1：显示本快捷键表""")
                         # The global exposure frame is correct outside newer local
                         # commits. Repair only those ROIs instead of either showing
                         # stale fast pixels or restarting a full exposure worker.
-                        if raw is not self.global_preview_rgb or not changes or changes[0][0] != composition_revision + 1 or any(box is None for _generation, box in changes):
+                        if (not changes or changes[0][0] != composition_revision + 1
+                                or any(box is None for _generation, box in changes)):
+                            return
+                        exposed_local = (
+                            source_path is not None and self.global_preview_rgb is None
+                            and self.exact_preview_full_rgb is not None
+                            and self.exact_preview_full_rgb.shape == plain.shape
+                        )
+                        if raw is not self.global_preview_rgb and not exposed_local:
                             return
                         for _generation, box in changes:
                             x0, y0, x1, y1 = box
-                            plain[y0:y1, x0:x1] = adjust_composite_base_exposure(raw[y0:y1, x0:x1], base[y0:y1, x0:x1], ev)
+                            plain[y0:y1, x0:x1] = (
+                                self.exact_preview_full_rgb[y0:y1, x0:x1]
+                                if exposed_local else adjust_composite_base_exposure(
+                                    raw[y0:y1, x0:x1], base[y0:y1, x0:x1], ev
+                                )
+                            )
                         frame = plain
                         if mode == "labeled":
                             frame, _records = annotate_meteor_sources(plain, self._global_annotations_from_state())
@@ -4831,9 +3891,10 @@ F1：显示本快捷键表""")
             self.default_background_cleanup.set(int(self.adjustment_defaults["background_cleanup"]))
             self.brightness_override.set(explicit_brightness is not None)
             self.meteor_brightness.set(int(values["meteor_brightness"]))
-            self.current_brightness_scale.configure(
-                state="normal" if explicit_brightness is not None else "disabled"
-            )
+            if hasattr(self, "current_brightness_scale"):
+                self.current_brightness_scale.configure(
+                    state="normal" if explicit_brightness is not None else "disabled"
+                )
         finally:
             self.loading_adjustments = False
 
@@ -4850,11 +3911,58 @@ F1：显示本快捷键表""")
         self.detect_current_button.configure(state="disabled")
         read_paths = {str(path): self._effective_source_path(path) for path in self.files}
         source_modes = {str(path): self._current_source_mode(path) for path in self.files}
-        self._run_scheduled_worker(
-            "candidate_batch",
-            self._auto_detect_worker, self.files.copy(), self.pairs.copy(), read_paths,
-            source_modes,
+        self.candidate_batch_active = True
+        self._invalidate_global_preview()
+        self.prefetch_generation += 1
+        self.background_tasks.cancel("neighbor_prefetch")
+        if self.global_preview_request_after_id is not None:
+            self.after_cancel(self.global_preview_request_after_id)
+            self.global_preview_request_after_id = None
+        if self.exact_preview_request_after_id is not None:
+            self.after_cancel(self.exact_preview_request_after_id)
+            self.exact_preview_request_after_id = None
+        self.global_preview_pending_signature = None
+        self.exact_preview_pending_signature = None
+        self._start_detection_when_preview_workers_stop(
+            (self.files.copy(), self.pairs.copy(), read_paths, source_modes)
         )
+
+    def _start_detection_when_preview_workers_stop(self, args: tuple, attempt: int = 0) -> None:
+        self.candidate_batch_start_after_id = None
+        if not self.candidate_batch_active:
+            return
+        if (self.background_tasks.active_count("global_preview_task")
+                or self.background_tasks.active_count("exact_preview_task")
+                or self.background_tasks.active_count("neighbor_prefetch")
+                or self.prefetch_active_count):
+            if attempt < 300:
+                self.status.set("正在等待后台预览停止，然后开始检测全部…")
+                self.candidate_batch_start_after_id = self.after(
+                    100, self._start_detection_when_preview_workers_stop, args, attempt + 1
+                )
+                return
+            self.candidate_batch_active = False
+            self.auto_detect_button.configure(state="normal", text="自动找全部流星")
+            self.detect_current_button.configure(state="normal")
+            self.status.set("预览未能及时停止；检测全部尚未开始")
+            self._render_preview()
+            return
+        # The cancelled workers have released their local arrays. The canvas
+        # remains available through preview_base while detection owns memory.
+        with self.preview_cache_lock:
+            self.full_precision_cache.clear()
+            self.full_precision_cache_bytes = 0
+            self.full_display_cache.clear()
+            self.full_display_cache_bytes = 0
+        self.exact_preview_full_rgb = None
+        self.exact_labeled_preview_full_rgb = None
+        self.exact_preview_rgb = None
+        self.exact_labeled_preview_rgb = None
+        self.global_preview_rgb = None
+        self.global_labeled_preview_rgb = None
+        gc.collect()
+        self.status.set("正在用内置 AI 自动检测并排序流星候选…")
+        self._run_scheduled_worker("candidate_batch", self._auto_detect_worker, *args)
 
     def detect_current_candidates(self) -> None:
         if not self.current_path or str(self.current_path) not in self.pairs:
@@ -4883,33 +3991,10 @@ F1：显示本快捷键表""")
             source_preview = place_source_on_canvas(
                 source_preview, base_preview.shape[0], base_preview.shape[1]
             )
-        trails, planes = detect_trails(source_preview, base_preview, ranked=True)
-        height, width = source_preview.shape[:2]
-        candidates = []
-        from pretrained_detection import PretrainedTrails
-        pretrained = isinstance(trails, PretrainedTrails)
-        maps = prepare_ml_maps(source_preview, base_preview) if self.ranker_model and not pretrained else None
-        scored_trails = []
-        for start, end, legacy_score in trails:
-            score = int(round(100 * predict_gradient_boosting(
-                candidate_feature_vector(maps, start, end, legacy_score), self.ranker_model
-            ))) if self.ranker_model and not pretrained else legacy_score
-            scored_trails.append((int(score), start, end, float(legacy_score)))
-        ranked_candidates = scored_trails if pretrained else calibrate_secondary_candidate_scores(scored_trails)
-        for score, start, end, legacy_score in ranked_candidates:
-            full_width, full_feather = estimate_trail_mask_geometry(
-                source_preview, base_preview, start, end, base_scale
-            )
-            start, end, core_length = expand_trail_segment(start, end, width, height)
-            points = [
-                (start[0] / max(1, width - 1), start[1] / max(1, height - 1)),
-                (end[0] / max(1, width - 1), end[1] / max(1, height - 1)),
-            ]
-            candidates.append(Stroke(
-                points, full_width, full_feather, False, False, int(score),
-                source_mode=source_mode, star_removal=NEW_METEOR_STAR_REMOVAL,
-            ))
-        candidates.sort(key=lambda item: item.auto_score or 0, reverse=True)
+        candidates, planes = analyze_composite_candidates(
+            source_preview, base_preview, base_scale, self.ranker_model, source_mode,
+            detector=detect_trails,
+        )
         return "candidates", path, candidates, planes, source_mode
 
     def _candidate_threshold_changed(self, _value=None) -> None:
@@ -4940,23 +4025,44 @@ F1：显示本快捷键表""")
 
     def _apply_candidate_threshold(self, key: str) -> None:
         threshold = self.candidate_thresholds.get(key, int(self.candidate_threshold.get()))
-        existing = self.strokes.get(key, [])
-        # Locked candidates remain even if a new analysis no longer finds them.
-        retained = [stroke for stroke in existing if stroke.auto_score is None or stroke.locked]
-        selected = [
-            stroke for stroke in self.candidates.get(key, [])
-            if (stroke.locked or (stroke.auto_score or 0) >= threshold)
-            and not any(
-                kept.auto_score == stroke.auto_score and kept.points == stroke.points
-                and normalized_source_mode(kept) == normalized_source_mode(stroke)
-                for kept in retained
-            )
-        ]
-        # Never reorder manual paint/eraser history. Its order is semantic:
-        # paint -> erase -> later paint must keep the later restoration. Automatic
-        # candidates go first so existing erasers can still correct them.
-        self.strokes[key] = selected + retained
+        self.strokes[key] = select_candidate_strokes(
+            self.strokes.get(key, []), self.candidates.get(key, []), threshold,
+            getattr(self, 'screening_reviews', {}).get(key, {}),
+        )
         self._update_candidate_summary(key)
+
+    @staticmethod
+    def _initialize_detected_auto_parameters(strokes: Iterable[Stroke]) -> None:
+        """Use a safe display profile until the full-resolution worker returns."""
+        for stroke in strokes:
+            if stroke.erase or stroke.locked or not stroke.points:
+                continue
+            stroke.auto_blend_enabled = True
+            stroke.auto_strength = "标准"
+            stroke.auto_black_point = 0.75
+            stroke.auto_cleanup = 45.0
+            stroke.auto_brightness = 100.0
+            # New proposals may come from an unaligned/raw source.  Do not
+            # inpaint stars until a per-meteor analysis explicitly recommends
+            # it; the constructor default is intentionally non-zero for older
+            # inherited alignment tracks only.
+            stroke.star_removal = 0.0
+            if not stroke.feather_manual:
+                stroke.auto_feather = automatic_feather_target(stroke)
+
+    def _queue_detected_auto_optimization(self, references: list[tuple[str, int]]) -> None:
+        """Analyze only fresh automatic meteors after returning control to Tk."""
+        eligible = []
+        for key, index in references:
+            values = self.strokes.get(key, [])
+            if not (0 <= index < len(values)):
+                continue
+            stroke = values[index]
+            if stroke.erase or stroke.locked or stroke.auto_score is None or not stroke.points:
+                continue
+            eligible.append((key, index))
+        if eligible:
+            self.after_idle(lambda: self._auto_optimize_references(eligible))
 
     def _update_candidate_summary(self, key: str | None = None) -> None:
         if key is None:
@@ -5009,22 +4115,24 @@ F1：显示本快捷键表""")
                 selected = selected[:4]
             strokes = []
             for score, start, end, _legacy_score in selected:
-                full_width, full_feather = estimate_trail_mask_geometry(
+                start, end, core_length = expand_trail_segment(start, end, width, height)
+                profile, full_width, full_feather = refine_auto_trail_support(
                     source_preview, base_preview, start, end, base_scale
                 )
-                start, end, core_length = expand_trail_segment(start, end, width, height)
                 points = [(start[0] / max(1, width - 1), start[1] / max(1, height - 1)),
                           (end[0] / max(1, width - 1), end[1] / max(1, height - 1))]
                 strokes.append(Stroke(
                     points, width=full_width, feather=full_feather, auto_score=int(score),
                     source_mode=source_modes.get(str(path), "aligned"),
                     star_removal=NEW_METEOR_STAR_REMOVAL,
+                    auto_profile=profile or None,
                 ))
             return str(path), strokes, planes
 
         found: dict[str, list[Stroke]] = {}
         plane_count = 0
-        workers = min(max(1, (os.cpu_count() or 4) // 3), 4, max(1, len(files)))
+        workers = (1 if available_preview_memory() < (3 << 30) else
+                   min(max(1, (os.cpu_count() or 4) // 3), 4, max(1, len(files))))
         for index, (path, result) in enumerate(
             ordered_prefetch(files, analyze, workers), start=1
         ):
@@ -5038,17 +4146,22 @@ F1：显示本快捷键表""")
                 "scheduled_progress", token, index / len(files) * 100,
                 f"并行自动检测 {index}/{len(files)}：{path.name}",
             ))
-        return "autodetected", found, plane_count, source_modes
+        fixed_count = drop_fixed_position_candidate_strokes(found, files)
+        return "autodetected", found, plane_count, source_modes, fixed_count
 
     def _cancel_detection_tasks(self) -> None:
+        self.candidate_batch_active = False
+        if self.candidate_batch_start_after_id is not None:
+            self.after_cancel(self.candidate_batch_start_after_id)
+            self.candidate_batch_start_after_id = None
         scheduler = getattr(self, "background_tasks", None)
         if scheduler is not None:
             scheduler.cancel("candidate_batch")
             scheduler.cancel("candidate_current")
         if hasattr(self, "auto_detect_button"):
-            self.auto_detect_button.configure(state="normal", text="自动检测全部")
+            self.auto_detect_button.configure(state="normal", text="自动找全部流星")
         if hasattr(self, "detect_current_button"):
-            self.detect_current_button.configure(state="normal", text="检测当前照片")
+            self.detect_current_button.configure(state="normal", text="检测当前图")
 
     @staticmethod
     def _file_identity(path: Path) -> tuple[str, int, int]:
@@ -5092,8 +4205,8 @@ F1：显示本快捷键表""")
     def _cached_full_image(self, path: Path, precision: bool = False) -> np.ndarray:
         """Decode once, share between workers, and evict by bytes rather than file count."""
         if not hasattr(self, "full_display_cache") or not hasattr(self, "preview_cache_lock"):
-            decoded16 = to_uint16(read_image(path))
-            return decoded16 if precision else np.right_shift(decoded16, 8).astype(np.uint8)
+            decoded16 = to_uint16(read_image_for_preview(path))
+            return decoded16 if precision else display_from_uint16(decoded16)
         identity = MeteorComposer._file_identity(path)
         cache = self.full_precision_cache if precision else self.full_display_cache
         inflight_key = (("16" if precision else "8"), *identity)
@@ -5102,45 +4215,95 @@ F1：显示本快捷键表""")
             if cached is not None:
                 cache.move_to_end(identity)
                 return cached
-            event = self.full_cache_inflight.get(inflight_key)
-            owner = event is None
+            variant_flight = self.full_cache_inflight.get(inflight_key)
+            owner = variant_flight is None
+            decode_flight = None
+            decode_owner = False
+            ready_precision = None
             if owner:
-                event = threading.Event()
-                self.full_cache_inflight[inflight_key] = event
+                variant_flight = _FullImageFlight()
+                self.full_cache_inflight[inflight_key] = variant_flight
+                if not precision:
+                    ready_precision = self.full_precision_cache.get(identity)
+                    if ready_precision is not None:
+                        self.full_precision_cache.move_to_end(identity)
+                if ready_precision is None:
+                    if not hasattr(self, "full_decode_inflight"):
+                        self.full_decode_inflight = {}
+                    decode_flight = self.full_decode_inflight.get(identity)
+                    decode_owner = decode_flight is None
+                    if decode_owner:
+                        decode_flight = _FullImageFlight()
+                        self.full_decode_inflight[identity] = decode_flight
+                    decode_flight.owners += 1
         if not owner:
-            event.wait()
+            variant_flight.event.wait()
+            if variant_flight.error is not None:
+                raise variant_flight.error
+            if variant_flight.value is None:
+                raise RuntimeError("完整图像缓存任务未返回像素")
             with self.preview_cache_lock:
                 cached = cache.get(identity)
-                if cached is not None:
+                if cached is variant_flight.value:
                     cache.move_to_end(identity)
-                    return cached
-            return self._cached_full_image(path, precision)
+            return variant_flight.value
         try:
-            decoded16 = to_uint16(read_image(path))
-            decoded = decoded16 if precision else np.right_shift(decoded16, 8).astype(np.uint8)
+            if ready_precision is not None:
+                decoded16 = ready_precision
+            elif decode_owner:
+                try:
+                    decode_flight.value = to_uint16(read_image_for_preview(path))
+                except BaseException as exc:
+                    decode_flight.error = exc
+                finally:
+                    decode_flight.event.set()
+                if decode_flight.error is not None:
+                    raise decode_flight.error
+                decoded16 = decode_flight.value
+            else:
+                decode_flight.event.wait()
+                if decode_flight.error is not None:
+                    raise decode_flight.error
+                decoded16 = decode_flight.value
+            if decoded16 is None:
+                raise RuntimeError("完整图像解码任务未返回像素")
+            decoded = decoded16 if precision else display_from_uint16(decoded16)
             with self.preview_cache_lock:
-                cache[identity] = decoded
-                cache.move_to_end(identity)
-                byte_name = "full_precision_cache_bytes" if precision else "full_display_cache_bytes"
-                budget = self.full_precision_cache_budget if precision else self.full_display_cache_budget
-                setattr(self, byte_name, getattr(self, byte_name) + int(decoded.nbytes))
-                # Never evict the currently displayed source/base. Prefetch is
-                # opportunistic and gives way to the active working set.
-                protected_paths = self.full_cache_pinned_paths
-                while getattr(self, byte_name) > budget and len(cache) > 1:
-                    victim = next(
-                        (key for key in cache if key[0] not in protected_paths), None
-                    )
-                    if victim is None:
-                        break
-                    removed = cache.pop(victim)
-                    setattr(self, byte_name, getattr(self, byte_name) - int(removed.nbytes))
+                existing = cache.get(identity)
+                if existing is not None:
+                    cache.move_to_end(identity)
+                    decoded = existing
+                else:
+                    cache[identity] = decoded
+                    cache.move_to_end(identity)
+                    byte_name = "full_precision_cache_bytes" if precision else "full_display_cache_bytes"
+                    budget = self.full_precision_cache_budget if precision else self.full_display_cache_budget
+                    setattr(self, byte_name, getattr(self, byte_name) + int(decoded.nbytes))
+                    # Never evict the currently displayed source/base. Prefetch is
+                    # opportunistic and gives way to the active working set.
+                    protected_paths = self.full_cache_pinned_paths
+                    while getattr(self, byte_name) > budget and len(cache) > 1:
+                        victim = next(
+                            (key for key in cache if key[0] not in protected_paths), None
+                        )
+                        if victim is None:
+                            break
+                        removed = cache.pop(victim)
+                        setattr(self, byte_name, getattr(self, byte_name) - int(removed.nbytes))
+            variant_flight.value = decoded
             return decoded
+        except BaseException as exc:
+            variant_flight.error = exc
+            raise
         finally:
             with self.preview_cache_lock:
-                finished = self.full_cache_inflight.pop(inflight_key, None)
-                if finished is not None:
-                    finished.set()
+                if decode_flight is not None:
+                    decode_flight.owners -= 1
+                    if decode_flight.owners == 0 and self.full_decode_inflight.get(identity) is decode_flight:
+                        del self.full_decode_inflight[identity]
+                if self.full_cache_inflight.get(inflight_key) is variant_flight:
+                    del self.full_cache_inflight[inflight_key]
+            variant_flight.event.set()
 
     def _cached_display_with_precision(self, path: Path) -> np.ndarray:
         """Decode the active image once and retain both 16-bit and display forms."""
@@ -5158,7 +4321,7 @@ F1：显示本快捷键表""")
         precise = MeteorComposer._cached_full_image(self, path, True)
         if cached is not None:
             return cached
-        display = np.right_shift(precise, 8).astype(np.uint8)
+        display = display_from_uint16(precise)
         with self.preview_cache_lock:
             existing = self.full_display_cache.get(identity)
             if existing is not None:
@@ -5182,6 +4345,8 @@ F1：显示本快捷键表""")
         return display
 
     def _schedule_neighbor_prefetch(self, current: Path) -> None:
+        if getattr(self, "candidate_batch_active", False):
+            return
         if current not in self.files:
             return
         if (self._uses_shared_base() and self.view_mode.get() in {"blend", "labeled"}
@@ -5392,6 +4557,12 @@ F1：显示本快捷键表""")
         }, sort_keys=True, ensure_ascii=False)
 
     def _schedule_automatic_exact_preview(self) -> None:
+        if getattr(self, "base_exposure_pending_key", None) is not None:
+            return
+        if getattr(self, "candidate_batch_active", False):
+            return
+        if getattr(self, "object_roi_pending_boxes", None):
+            return
         if getattr(self, "_parameter_busy", False) or getattr(self, "_parameter_pending", {}):
             return
         if self.preview_base is None or self.current_path is None:
@@ -5407,6 +4578,8 @@ F1：显示本快捷键表""")
         signature = self._exact_preview_state_signature()
         if signature == self.exact_preview_signature:
             return
+        if signature == self.exact_preview_failed_signature:
+            return
         self.exact_preview_pending_signature = signature
         if self.exact_preview_request_after_id is not None:
             try:
@@ -5417,10 +4590,17 @@ F1：显示本快捷键表""")
 
     def _start_automatic_exact_preview(self) -> None:
         self.exact_preview_request_after_id = None
+        if getattr(self, "candidate_batch_active", False):
+            return
+        if getattr(self, "object_roi_pending_boxes", None):
+            return
         signature = self.exact_preview_pending_signature
         if signature is None or signature != self._exact_preview_state_signature():
             return
         if signature == self.exact_preview_signature:
+            self.exact_preview_pending_signature = None
+            return
+        if signature == self.exact_preview_failed_signature:
             self.exact_preview_pending_signature = None
             return
         if self.exact_preview_loading_signature is not None:
@@ -5440,6 +4620,9 @@ F1：显示本快捷键表""")
         self._begin_exact_preview(signature, False)
 
     def _begin_exact_preview(self, signature: str, open_when_ready: bool = False) -> None:
+        if getattr(self, "candidate_batch_active", False):
+            return
+        self.exact_preview_failed_signature = None
         self.background_tasks.cancel("neighbor_prefetch")
         marked = {
             Path(key): [replace(item, points=item.points.copy()) for item in values]
@@ -5506,6 +4689,31 @@ F1：显示本快捷键表""")
         original_paths: dict[str, Path], output_mode: str, current_path: Path,
         base_exposure_ev: float, preview_shape: tuple[int, int], generation: int,
     ):
+        # A mapped work frame is needed only under memory pressure. Keep its
+        # lifetime inside this call so cancellation and failures remove it too.
+        with tempfile.TemporaryDirectory(prefix="meteor-exact-") as scratch:
+            mapped_frames: list[np.memmap] = []
+            try:
+                return MeteorComposer._exact_preview_worker_impl(
+                    self, token, signature, marked, pairs, adjustments, adjustment_defaults,
+                    blend_mode, original_paths, output_mode, current_path,
+                    base_exposure_ev, preview_shape, generation, Path(scratch),
+                    mapped_frames,
+                )
+            finally:
+                # On Windows an exception traceback can still hold local views
+                # from the worker; close their shared mapping before rmtree.
+                for mapped in mapped_frames:
+                    mapped._mmap.close()
+
+    def _exact_preview_worker_impl(
+        self, token: CancellationToken, signature: str,
+        marked: dict[Path, list[Stroke]], pairs: dict[str, Path],
+        adjustments: dict[str, dict], adjustment_defaults: dict, blend_mode: str,
+        original_paths: dict[str, Path], output_mode: str, current_path: Path,
+        base_exposure_ev: float, preview_shape: tuple[int, int], generation: int,
+        scratch: Path, mapped_frames: list[np.memmap],
+    ):
         selected = list(marked.items()) if output_mode == "combined" else [
             (current_path, marked.get(current_path, []))
         ]
@@ -5516,10 +4724,40 @@ F1：显示本快捷键表""")
         if token.cancelled:
             return "exact_preview_cancelled", signature
         first_base_path = pairs[str(selected[0][0])]
+        if not any(
+            stroke.points and not stroke.erase
+            for _path, strokes in selected for stroke in strokes
+        ):
+            # In a fresh project there is nothing to composite. This also
+            # avoids treating load_selected(None) as a cancelled task forever.
+            if abs(base_exposure_ev) < 1e-6:
+                full_rgb = self._cached_full_image(first_base_path, False)
+            else:
+                base16 = self._cached_full_image(first_base_path, True)
+                full_rgb = np.empty(base16.shape, dtype=np.uint8)
+                for y0 in range(0, base16.shape[0], 64):
+                    if token.cancelled:
+                        return "exact_preview_cancelled", signature
+                    y1 = min(base16.shape[0], y0 + 64)
+                    exposed = adjust_composite_base_exposure(
+                        base16[y0:y1], base16[y0:y1], base_exposure_ev
+                    )
+                    full_rgb[y0:y1] = np.right_shift(exposed, 8).astype(np.uint8)
+            if token.cancelled or generation != self.exact_preview_generation:
+                return "exact_preview_cancelled", signature
+            height, width = full_rgb.shape[:2]
+            preview = cv2.resize(
+                full_rgb, (preview_shape[1], preview_shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            return (
+                "exact_preview", signature, preview, preview,
+                full_rgb, full_rgb, 0, (width, height),
+            )
         clean_base = self._cached_full_image(first_base_path, True)
         if token.cancelled:
             return "exact_preview_cancelled", signature
-        result = clean_base.copy()
+        result = copy_exact_work_frame(clean_base, scratch, mapped_frames)
         height, width = result.shape[:2]
         annotations: list[dict] = []
         included = 0
@@ -5535,8 +4773,10 @@ F1：显示本快捷键表""")
                 return None
             original_path = original_paths.get(str(source_path), source_path)
             unique_sources = list(dict.fromkeys((source_path, original_path)))
+            memory_limited = available_preview_memory() < (4 << 30)
             with ThreadPoolExecutor(
-                max_workers=min(2, len(unique_sources)), thread_name_prefix="meteor-exact-pair"
+                max_workers=min(1 if memory_limited else 2, len(unique_sources)),
+                thread_name_prefix="meteor-exact-pair"
             ) as pool:
                 decoded = dict(zip(
                     unique_sources,
@@ -5546,7 +4786,8 @@ F1：显示本快捷键表""")
                 return None
             return decoded[source_path], decoded[original_path]
 
-        pipeline_workers = 2 if len(selected) > 1 else 1
+        pipeline_workers = 2 if len(selected) > 1 and available_preview_memory() >= (4 << 30) else 1
+        decoded_pair = aligned_source = original_source = None
         for index, ((source_path, strokes), decoded_pair) in enumerate(
             ordered_prefetch(selected, load_selected, pipeline_workers), start=1
         ):
@@ -5558,12 +4799,13 @@ F1：显示本快捷键表""")
                 base_path = pairs.get(str(source_path))
                 if base_path is None:
                     raise ValueError(f"找不到同名底图配对：{source_path.name}")
-                clean_base = self._cached_full_image(base_path, True)
-                result = clean_base.copy()
-                height, width = result.shape[:2]
-                clean_preview16 = cv2.resize(
-                    clean_base, (preview_w, preview_h), interpolation=cv2.INTER_AREA
-                )
+                if index > 1 or base_path != first_base_path:
+                    clean_base = self._cached_full_image(base_path, True)
+                    result = copy_exact_work_frame(clean_base, scratch, mapped_frames)
+                    height, width = result.shape[:2]
+                    clean_preview16 = cv2.resize(
+                        clean_base, (preview_w, preview_h), interpolation=cv2.INTER_AREA
+                    )
             if not strokes:
                 continue
             original_path = original_paths.get(str(source_path), source_path)
@@ -5578,16 +4820,16 @@ F1：显示本快捷键表""")
             if crop_spec is None:
                 continue
             cropped_strokes, (x0, y0, x1, y1) = crop_spec
-            composed_crop, mask = compose_meteor_sources(
+            composed_crop, mask = compose_source_roi(
                 aligned_source[y0:y1, x0:x1], original_source[y0:y1, x0:x1],
                 result[y0:y1, x0:x1], cropped_strokes,
-                bool(adjustment["match_exposure"]), bool(adjustment["curve_enabled"]),
-                float(adjustment["curve_shadows"]), float(adjustment["curve_highlights"]),
-                blend_mode, bool(adjustment.get("preserve_brightness", True)),
-                float(adjustment.get("meteor_brightness", 100)),
-                float(adjustment.get("background_cleanup", 70)),
-                bool(adjustment.get("auto_optimize", True)),
-                background=clean_base[y0:y1, x0:x1],
+                (bool(adjustment["match_exposure"]), bool(adjustment["curve_enabled"]),
+                 float(adjustment["curve_shadows"]), float(adjustment["curve_highlights"]),
+                 blend_mode, bool(adjustment.get("preserve_brightness", True)),
+                 float(adjustment.get("meteor_brightness", 100)),
+                 float(adjustment.get("background_cleanup", 70)),
+                 bool(adjustment.get("auto_optimize", True))),
+                clean_base[y0:y1, x0:x1], compositor=compose_meteor_sources,
             )
             if token.cancelled or generation != self.exact_preview_generation:
                 return "exact_preview_cancelled", signature
@@ -5622,19 +4864,42 @@ F1：显示本快捷键表""")
                 "progress", index / max(1, len(selected)) * 90,
                 f"原始像素精准预览 {index}/{len(selected)}：{source_path.name}",
             ))
-        result = adjust_composite_base_exposure(result, clean_base, base_exposure_ev)
-        labeled, _records = annotate_meteor_sources(result, annotations)
-        full_rgb = np.right_shift(result, 8).astype(np.uint8)
-        full_labeled_rgb = labeled.astype(np.uint8, copy=False)
+        if available_preview_memory() < (3 << 30) and hasattr(self, "preview_cache_lock"):
+            # Source frames are reloadable; keep the clean base but release the
+            # completed source set before allocating full-size display outputs.
+            with self.preview_cache_lock:
+                for key in list(self.full_precision_cache):
+                    if key[0] != str(first_base_path):
+                        removed = self.full_precision_cache.pop(key)
+                        self.full_precision_cache_bytes -= int(removed.nbytes)
+            decoded_pair = aligned_source = original_source = None
+        full_rgb = np.empty(result.shape, dtype=np.uint8)
+        for y0 in range(0, height, 64):
+            if token.cancelled or generation != self.exact_preview_generation:
+                return "exact_preview_cancelled", signature
+            y1 = min(height, y0 + 64)
+            exposed = adjust_composite_base_exposure(
+                result[y0:y1], clean_base[y0:y1], base_exposure_ev
+            )
+            full_rgb[y0:y1] = np.right_shift(exposed, 8).astype(np.uint8)
+            if abs(base_exposure_ev) >= 1e-6:
+                result[y0:y1] = exposed
+        full_labeled_rgb, _records = annotate_meteor_sources(full_rgb, annotations)
         resized16 = cv2.resize(result, (preview_w, preview_h), interpolation=cv2.INTER_AREA)
         preview_rgb = np.right_shift(resized16, 8).astype(np.uint8)
-        labeled_rgb = cv2.resize(labeled, (preview_w, preview_h), interpolation=cv2.INTER_AREA)
+        labeled_rgb = cv2.resize(full_labeled_rgb, (preview_w, preview_h), interpolation=cv2.INTER_AREA)
         return (
             "exact_preview", signature, preview_rgb, labeled_rgb,
             full_rgb, full_labeled_rgb, included, (width, height),
         )
 
     def _request_global_preview(self, signature: str) -> None:
+        if getattr(self, "candidate_batch_active", False):
+            return
+        if getattr(self, "object_roi_pending_boxes", None):
+            return
+        if signature == getattr(self, "global_preview_failed_signature", None):
+            return
         if getattr(self, "_parameter_busy", False) or getattr(self, "_parameter_pending", {}):
             return
         # Coalesce rapid slider/point edits before starting an expensive worker.
@@ -5650,6 +4915,13 @@ F1：显示本快捷键表""")
         self.global_preview_request_after_id = self.after(220, self._start_global_preview_request)
 
     def _start_global_preview_request(self) -> None:
+        if getattr(self, "candidate_batch_active", False):
+            self.global_preview_request_after_id = None
+            return
+        if getattr(self, "object_roi_pending_boxes", None):
+            self.global_preview_request_after_id = None
+            self.global_preview_pending_signature = None
+            return
         if getattr(self, "_parameter_busy", False) or getattr(self, "_parameter_pending", {}):
             return
         self.global_preview_request_after_id = None
@@ -5660,9 +4932,11 @@ F1：显示本快捷键表""")
             or self.global_preview_loading_signature is not None
             or signature != self._global_preview_state_signature()
             or signature == self.global_preview_signature
+            or signature == getattr(self, "global_preview_failed_signature", None)
         ):
             return
         self.background_tasks.cancel("neighbor_prefetch")
+        self.global_preview_failed_signature = None
         marked = {
             Path(key): self._clone_strokes(values)
             for key, values in self.strokes.items()
@@ -5689,6 +4963,10 @@ F1：显示本快捷键表""")
         adjustment_defaults: dict, blend_mode: str, original_paths: dict[str, Path],
         cancellation_token: CancellationToken | None = None,
     ):
+        if not marked:
+            # An untouched project already displays its clean base at source
+            # resolution. Do not allocate another full frame or decode layers.
+            return "global_preview", signature, base_preview, base_preview, 0
         result = base_preview.copy()
         preview_height, preview_width = result.shape[:2]
         total = max(1, len(marked))
@@ -5777,6 +5055,10 @@ F1：显示本快捷键表""")
         return "global_preview", signature, result, labeled, included
 
     def _render_preview(self) -> None:
+        if getattr(self, "candidate_batch_active", False):
+            # Keep the already presented canvas stable while detection owns the
+            # working set. Candidate progress does not require recomposition.
+            return
         mode = self.view_mode.get()
         shared_composite = mode in {"blend", "labeled"} and self._uses_shared_base()
         if self.preview_base is None or (self.preview_source is None and not shared_composite):
@@ -5840,10 +5122,14 @@ F1：显示本快捷键表""")
                         self.global_preview_rgb, self._global_annotations_from_state()
                     )
                     self.global_labeled_preview_rgb = fast
-                shown = fast if fast is not None else self.preview_base
+                pending_exposure = getattr(self, "base_exposure_pending_key", None) is not None
+                shown = (
+                    self.exact_preview_full_rgb if pending_exposure and self.exact_preview_full_rgb is not None
+                    else fast if fast is not None else self.preview_base
+                )
                 self.preview_quality_status.set("当前画布：原始像素 · 后台精准更新中…")
                 self._schedule_automatic_exact_preview()
-            if not exact_current and not (
+            if not exact_current and not getattr(self, "base_exposure_pending_key", None) and not (
                 progressive_current and exact_partial.shape[:2] == self.preview_base.shape[:2]
             ):
                 shown = adjust_composite_base_exposure(
@@ -5867,18 +5153,24 @@ F1：显示本快捷键表""")
                     preview_item.match_exposure_override = None
                     preview_item.blend_mode_override = None
                     reference_strokes.append(preview_item)
-                shown, _reference_mask = compose_meteor_objects(
-                    self.preview_source, shown, reference_strokes,
-                    False, False, 0, 0, "普通粘贴", False, 100, 0, False,
-                )
+                if reference_strokes:
+                    shown, _reference_mask = compose_meteor_objects(
+                        self.preview_source, shown, reference_strokes,
+                        False, False, 0, 0, "普通粘贴", False, 100, 0, False,
+                    )
         mask_crop = None
         if mask_edit_mode:
             current_mode = self._current_source_mode()
-            visible_mask_strokes = [
+            self.source_mask_overlay_strokes = tuple(
                 item for item in preview_mask_strokes
                 if normalized_source_mode(item) == current_mode
-            ]
-            mask_crop = transformed_mask_crop(self.preview_source, visible_mask_strokes)
+            )
+            # Do not call transformed_mask_crop here.  Its union must span every
+            # source-mask stroke, which is often most of an 8K canvas.  The
+            # presentation path below builds the same ordered alpha only for the
+            # visible viewport.
+            self.source_mask_overlay_revision += 1
+            self.source_mask_viewport_cache = None
         elif mode == "blend":
             self._refresh_blend_mask_overlay()
             mask_crop = self.preview_mask_overlay
@@ -5887,6 +5179,43 @@ F1：显示本快捷键表""")
             if np.any(mask > 0.001):
                 self.preview_mask_overlay = mask_crop
         self._present_preview_image(shown, composite_mode, mask_edit_mode)
+
+    def _force_refresh_composite(self) -> None:
+        """Explicitly rebuild the visible shared composite without editing state."""
+        if self.force_refresh_active or self.view_mode.get() not in {"blend", "labeled"}:
+            return
+        self.force_refresh_active = True
+        self.background_tasks.cancel("object_roi")
+        self.object_roi_pending_boxes = []
+        self.region_clear_roi_queue = []
+        self._cancel_deferred_full_preview_work()
+        self.global_preview_generation += 1
+        self.exact_preview_generation += 1
+        self.background_tasks.cancel("global_preview_task")
+        self.background_tasks.cancel("exact_preview_task")
+        self.global_preview_signature = None
+        self.global_preview_loading_signature = None
+        self.exact_preview_signature = None
+        self.exact_preview_loading_signature = None
+        self.status.set("正在刷新完整融合预览…")
+        self._render_preview()
+        def release_when_settled():
+            if (self.background_tasks.active_count("global_preview_task")
+                    or self.background_tasks.active_count("exact_preview_task")
+                    or self.global_preview_request_after_id is not None
+                    or self.exact_preview_request_after_id is not None):
+                self.after(100, release_when_settled)
+                return
+            self.force_refresh_active = False
+        self.after(100, release_when_settled)
+
+    def _force_refresh_with_feedback(self) -> None:
+        """Run the explicit refresh once and keep its accelerator discoverable."""
+        if not self.composite_panel.winfo_ismapped() or self.force_refresh_active:
+            return
+        self._force_refresh_composite()
+        if self.force_refresh_active:
+            self.status.set("正在刷新完整融合预览（F5）…")
 
     def _refresh_blend_mask_overlay(self) -> None:
         """Prepare only the selected photo's destination mask, never blend pixels."""
@@ -6063,6 +5392,10 @@ F1：显示本快捷键表""")
         )
         self._redraw_canvas_only()
 
+    def _canvas_fit_with_feedback(self) -> None:
+        self._canvas_fit()
+        self.status.set("适合窗口（F）")
+
     def _canvas_actual_size(self) -> None:
         if self.preview_rgb is None:
             return
@@ -6071,6 +5404,10 @@ F1：显示本快捷键表""")
         self.canvas_fit_mode = False
         self._clamp_canvas_center()
         self._redraw_canvas_only()
+
+    def _canvas_actual_size_with_feedback(self) -> None:
+        self._canvas_actual_size()
+        self.status.set("1:1 原始大小（1）")
 
     def _canvas_zoom_by(self, factor: float, anchor: tuple[int, int] | None = None) -> None:
         if self.preview_rgb is None:
@@ -6093,6 +5430,10 @@ F1：显示本快捷键表""")
         self._update_canvas_scrollbars()
         self._queue_interactive_canvas_redraw()
 
+    def _canvas_zoom_with_feedback(self, factor: float) -> None:
+        self._canvas_zoom_by(factor)
+        self.status.set("放大（+）" if factor > 1 else "缩小（-）")
+
     def _canvas_wheel(self, event) -> str:
         return self._canvas_wheel_steps(event, 1 if event.delta > 0 else -1)
 
@@ -6101,6 +5442,7 @@ F1：显示本快捷键表""")
         return "break"
 
     def _canvas_pan_start_event(self, event, with_left: bool = False) -> str:
+        self._cancel_region_clear()
         if (self.preview_rgb is None or self.size_drag is not None
                 or self.active_points or self.object_drag_mode is not None):
             return "break"
@@ -6194,19 +5536,119 @@ F1：显示本快捷键表""")
     def _canvas_configure(self, event=None) -> None:
         if self.preview_rgb is None:
             return
+        window_allocation = (max(1, self.winfo_width()), max(1, self.winfo_height()))
+        window_resized = window_allocation != getattr(self, "canvas_fit_window_allocation", None)
+        self.canvas_fit_window_allocation = window_allocation
         allocation = (
             max(1, int(getattr(event, "width", self.canvas.winfo_width()))),
             max(1, int(getattr(event, "height", self.canvas.winfo_height()))),
         )
         self.canvas_last_allocation = allocation
-        # A Configure event reports layout, not user intent. Panels, tabs,
-        # focus changes and DPI/layout settlement can all resize this canvas;
-        # none of them is a preview zoom command. Keep pixel scale and center
-        # untouched and only clamp them to the newly visible viewport. The
-        # explicit preview controls (_canvas_fit/_canvas_actual_size/zoom)
-        # are the only operations allowed to change the apparent image scale.
+        # A window resize updates a persistent fit. Showing a setup or side
+        # panel also changes the canvas allocation, but is not a zoom action.
+        if self.canvas_fit_mode and window_resized:
+            if self.canvas_fit_after_id is not None:
+                try:
+                    self.after_cancel(self.canvas_fit_after_id)
+                except tk.TclError:
+                    pass
+            self.canvas_fit_after_id = self.after(70, self._apply_continuous_canvas_fit)
+            return
+        if self.canvas_fit_after_id is not None and not window_resized:
+            try:
+                self.after_cancel(self.canvas_fit_after_id)
+            except tk.TclError:
+                pass
+            self.canvas_fit_after_id = None
         self._clamp_canvas_center()
         self._redraw_canvas_only()
+
+    def _apply_continuous_canvas_fit(self) -> None:
+        self.canvas_fit_after_id = None
+        if not self.canvas_fit_mode or self.preview_rgb is None:
+            return
+        height, width = self.preview_rgb.shape[:2]
+        self.canvas_center_x = width / 2.0
+        self.canvas_center_y = height / 2.0
+        self.canvas_zoom = self._canvas_fit_scale()
+        self.canvas_zoom_reason = "continuous-fit"
+        self.canvas_last_allocation = (max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height()))
+        self._redraw_canvas_only()
+
+    def _source_mask_overlay_for_viewport(
+        self, crop_box: tuple[int, int, int, int],
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+        """Return ordered source-mask alpha for one displayed image viewport.
+
+        A source view must show the same union/subtraction order as export, but
+        it never needs a float alpha canvas for pixels outside the viewport.  In
+        particular, fifty thin trails scattered around a 7952×5304 frame used to
+        create a ~160 MiB temporary mask after every completed brush stroke.
+        """
+        if self.preview_source is None or not self.source_mask_overlay_strokes:
+            return None
+        x0, y0, x1, y1 = crop_box
+        key = (self.source_mask_overlay_revision, x0, y0, x1, y1)
+        cached = self.source_mask_viewport_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if x1 <= x0 or y1 <= y0:
+            self.source_mask_viewport_cache = (key, None)
+            return None
+        native_width = self.preview_source.shape[1]
+        native_height = self.preview_source.shape[0]
+        crop_area = (x1 - x0) * (y1 - y0)
+        # At fit-to-window the logical viewport is the entire 8K frame even
+        # though it occupies about a million screen pixels.  Build alpha on a
+        # compact virtual canvas in that case.  At 1:1/zoomed editing, retain
+        # native alpha so brush edges remain exact.
+        virtual_scale = 1.0
+        if crop_area > 3_000_000:
+            virtual_scale = min(1.0, (1_500_000.0 / max(1, native_width * native_height)) ** 0.5)
+        if virtual_scale < 0.999:
+            virtual_width = max(1, int(round(native_width * virtual_scale)))
+            virtual_height = max(1, int(round(native_height * virtual_scale)))
+            source_plane = np.zeros((virtual_height, virtual_width), dtype=np.uint8)
+            work_x0 = int(round(x0 * virtual_scale))
+            work_y0 = int(round(y0 * virtual_scale))
+            work_x1 = max(work_x0 + 1, int(round(x1 * virtual_scale)))
+            work_y1 = max(work_y0 + 1, int(round(y1 * virtual_scale)))
+            strokes = tuple(scaled_stroke_copy(item, virtual_scale)
+                            for item in self.source_mask_overlay_strokes)
+        else:
+            # Alpha construction is independent of RGB pixels.  Passing one
+            # source channel avoids making a three-channel temporary per stroke.
+            source_plane = self.preview_source[:, :, 0]
+            work_x0, work_y0, work_x1, work_y1 = x0, y0, x1, y1
+            strokes = self.source_mask_overlay_strokes
+        alpha_view = np.zeros((work_y1 - work_y0, work_x1 - work_x0), dtype=np.float32)
+        for stroke in strokes:
+            prepared = replace(stroke, star_removal=0.0)
+            extent = transformed_object_crop(source_plane, prepared, bounds_only=True)
+            if extent is None:
+                continue
+            sx0, sy0, sx1, sy1 = extent[3]
+            ix0, iy0 = max(work_x0, sx0), max(work_y0, sy0)
+            ix1, iy1 = min(work_x1, sx1), min(work_y1, sy1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            transformed = transformed_object_crop(source_plane, prepared, fast=True)
+            if transformed is None:
+                continue
+            _patch, alpha, _validity, (sx0, sy0, sx1, sy1) = transformed
+            ix0, iy0 = max(work_x0, sx0), max(work_y0, sy0)
+            ix1, iy1 = min(work_x1, sx1), min(work_y1, sy1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            target = alpha_view[iy0-work_y0:iy1-work_y0, ix0-work_x0:ix1-work_x0]
+            fragment = alpha[iy0-sy0:iy1-sy0, ix0-sx0:ix1-sx0]
+            if stroke.erase:
+                target *= 1.0 - fragment
+            else:
+                np.maximum(target, fragment, out=target)
+        result = ((alpha_view, crop_box) if np.any(alpha_view > 0.001) else None)
+        self.source_mask_viewport_cache = (key, result)
+        return result
 
     def _present_preview_image(
         self, shown: np.ndarray, composite_mode: bool, mask_edit_mode: bool = False,
@@ -6308,9 +5750,14 @@ F1：显示本快捷键表""")
                     while self.viewport_cache_bytes > self.viewport_cache_budget and len(self.viewport_cache) > 1:
                         _old_key, (_old_image, old_size) = self.viewport_cache.popitem(last=False)
                         self.viewport_cache_bytes -= old_size
+        mask_overlay = self.preview_mask_overlay
+        if mask_edit_mode and self.show_mask.get():
+            mask_overlay = self._source_mask_overlay_for_viewport(
+                (crop_x0, crop_y0, crop_x1, crop_y1)
+            )
         if (mask_edit_mode or (composite_mode and self.view_mode.get() == "blend")) \
-                and self.show_mask.get() and self.preview_mask_overlay is not None:
-            mask, (mx0, my0, mx1, my1) = self.preview_mask_overlay
+                and self.show_mask.get() and mask_overlay is not None:
+            mask, (mx0, my0, mx1, my1) = mask_overlay
             ix0, iy0 = max(crop_x0, mx0), max(crop_y0, my0)
             ix1, iy1 = min(crop_x1, mx1), min(crop_y1, my1)
             if ix1 > ix0 and iy1 > iy0:
@@ -6377,6 +5824,7 @@ F1：显示本快捷键表""")
             self._draw_candidate_guides()
             self._draw_mask_annotations()
             self._draw_transform_reference_guides()
+        self._draw_region_clear_selection()
         self.cursor_items = []
         self._update_brush_cursor()
         if mask_edit_mode and self.cursor_position is not None and not self.active_points:
@@ -6509,6 +5957,9 @@ F1：显示本快捷键表""")
             return
         if self.view_mode.get() in {"blend", "labeled"}:
             self._clear_candidate_hover()
+            if self.selected_canvas_tool.get() == "region_clear":
+                self.canvas.configure(cursor="crosshair")
+                return
             if (self.view_mode.get() != "blend" or self.selected_object is None
                     or self.selected_canvas_tool.get() == "move"
                     or self._object_handle_at(event.x, event.y) is not None):
@@ -6534,6 +5985,8 @@ F1：显示本快捷键表""")
 
     def _cursor_leave(self, _event=None) -> None:
         self._finish_size_drag()
+        self.alt_pressed_keys.clear()
+        self._restore_alt_tool()
         self.cursor_position = None
         for item in self.cursor_items:
             self.canvas.delete(item)
@@ -6668,6 +6121,10 @@ F1：显示本快捷键表""")
         self.cursor_items = []
         if self.canvas_pan_start is not None or self.hand_tool.get() or self.space_pan_held:
             self.canvas.configure(cursor="fleur")
+            return
+        if (self.view_mode.get() in {"blend", "labeled"}
+                and self.selected_canvas_tool.get() == "region_clear"):
+            self.canvas.configure(cursor="crosshair")
             return
         selected_mask_mode = (
             self.view_mode.get() == "blend" and self.selected_object is not None
@@ -6859,6 +6316,67 @@ F1：显示本快捷键表""")
                 widget.configure(state=state)
             except tk.TclError:
                 pass
+
+    def _toggle_selected_advanced(self) -> None:
+        self.selected_advanced_visible = not self.selected_advanced_visible
+        for widget in self.selected_advanced_widgets:
+            if self.selected_advanced_visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        self.selected_more_button.configure(text="收起单颗设置" if self.selected_advanced_visible else "更多单颗设置")
+
+    def _toggle_selected_cleanup(self) -> None:
+        self.selected_cleanup_visible = not self.selected_cleanup_visible
+        for widget in self.selected_cleanup_widgets:
+            if self.selected_cleanup_visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        self.selected_cleanup_button.configure(
+            text="收起精细清理" if self.selected_cleanup_visible else "精细清理"
+        )
+        if self.selected_cleanup_visible:
+            self.after_idle(self._show_selected_cleanup_in_view)
+
+    def _show_selected_cleanup_in_view(self) -> None:
+        canvas = self.selected_tools_tab._inspector_canvas
+        content = self.selected_tools_tab._inspector_content
+        canvas.update_idletasks()
+        start = canvas.canvasy(0) + self.selected_cleanup_button.winfo_rooty() - canvas.winfo_rooty()
+        total = max(1, content.winfo_reqheight())
+        canvas.yview_moveto(min(1.0, max(0.0, start / total)))
+
+    def _toggle_blend_advanced(self) -> None:
+        """Expose infrequent project/image defaults without mixing their scope.
+
+        These controls remain available for an intentional correction, but the
+        first thing shown in the tab is always the filtered batch operation.
+        This makes its target explicit and avoids two competing adjustment
+        panels beside a selected meteor.
+        """
+        self.blend_advanced_visible = not self.blend_advanced_visible
+        if self.blend_advanced_visible:
+            content = getattr(self.blend_tools_tab, "_inspector_content", None)
+            options = {"fill": "x", "pady": (7, 0), "before": self.blend_more_button}
+            if content is not None:
+                options["in_"] = content
+            self.blend_advanced.pack(**options)
+        else:
+            self.blend_advanced.pack_forget()
+        self.blend_more_button.configure(
+            text="收起融合设置" if self.blend_advanced_visible else "更多融合设置"
+        )
+
+    def _refresh_batch_scope_summary(self, photos: int | None = None, meteors: int | None = None) -> None:
+        """Keep the batch scope visible as material filters change."""
+        if not hasattr(self, "batch_scope_summary"):
+            return
+        if photos is None or meteors is None:
+            references = self.filtered_meteor_references()
+            photos = len(self.filtered_keys())
+            meteors = len(references)
+        self.batch_scope_summary.set(f"将影响当前列表中的 {meteors} 颗流星")
 
     def _refresh_selected_source_labels(self, stroke: Stroke, key: str) -> None:
         image_values = self.image_adjustments.get(key, {})
@@ -7165,6 +6683,8 @@ F1：显示本快捷键表""")
             self.status.set("流星位于当前画布外；参数已保存")
             return
         self.object_roi_reference = reference
+        self.object_roi_delete_only = False
+        self.object_roi_include_selected = True
         self.object_roi_before = self._clone_strokes([old_positive[0]])[0]
         self.object_roi_before_strokes = self._clone_strokes(old_positive)
         self.object_roi_after_strokes = self._clone_strokes(new_positive)
@@ -7176,6 +6696,50 @@ F1：显示本快捷键表""")
             start_fast(self, old_positive[0])
         self._queue_object_roi_refinement()
         self.status.set("正在精算整颗流星的局部像素…")
+
+    def _schedule_group_mask_stroke_roi(
+        self, reference: tuple[str, int], before_group: list[Stroke], after_group: list[Stroke],
+    ) -> bool:
+        """Queue a paint/erase group patch without compositing a large ROI on Tk."""
+        if self.preview_base is None or reference[0] not in self.pairs:
+            return False
+        old_positive = [item for item in before_group if item.points and not item.erase]
+        new_positive = [item for item in after_group if item.points and not item.erase]
+        footprint = old_positive or new_positive
+        if not footprint:
+            return False
+        try:
+            full_width = self._object_canvas_width(reference[0])
+        except Exception:
+            return False
+        # Keep any not-yet-delivered local footprint in the next request.  A
+        # second quick brush stroke must refine both strokes from the clean base,
+        # rather than dropping the first pending patch.
+        boxes = list(getattr(self, "object_roi_pending_boxes", []))
+        for item in [*old_positive, *new_positive]:
+            extent = transformed_object_crop(
+                self.preview_base, self._preview_clone(item, full_width), bounds_only=True,
+            )
+            if extent is not None:
+                boxes.append(extent[3])
+        if not boxes:
+            return True
+        self.object_roi_reference = reference
+        self.object_roi_delete_only = False
+        self.object_roi_include_selected = True
+        self.object_roi_before = self._clone_strokes([footprint[0]])[0]
+        self.object_roi_before_strokes = self._clone_strokes(old_positive)
+        self.object_roi_after_strokes = self._clone_strokes(new_positive)
+        self.object_roi_base = self.preview_base
+        self.object_roi_pending_boxes = boxes
+        self.object_roi_recompute_full_boxes = []
+        self.last_incremental_box = (
+            min(box[0] for box in boxes), min(box[1] for box in boxes),
+            max(box[2] for box in boxes), max(box[3] for box in boxes),
+        )
+        self._cancel_deferred_full_preview_work()
+        self._queue_object_roi_refinement()
+        return True
 
     def _clear_mask_choke_preview(self) -> None:
         if self.mask_choke_preview_after_id is not None:
@@ -7342,6 +6906,25 @@ F1：显示本快捷键表""")
         except tk.TclError:
             self.canvas.configure(cursor="crosshair" if handle else "arrow")
 
+    def _select_blend_object(self, reference: tuple[str, int]) -> Stroke | None:
+        """Enter the direct-edit state without beginning a transform gesture."""
+        self._cancel_deferred_full_preview_work()
+        previous_selection = self.selected_object
+        self.selected_object = reference
+        if self.selected_canvas_tool.get() == "region_clear":
+            self._cancel_region_clear(clear_selection=True)
+            self.selected_canvas_tool.set(self.edit_mode.get())
+        elif previous_selection != reference and self.selected_canvas_tool.get() == "move":
+            self.selected_canvas_tool.set(self.edit_mode.get())
+        stroke = self._selected_stroke()
+        self._draw_selected_object_overlay()
+        if stroke is not None and hasattr(self, "control_notebook"):
+            self.control_notebook.select(self.selected_tools_tab)
+            # Selecting the inspector tab must not steal B/E from the canvas
+            # that just selected this meteor.
+            self.canvas.focus_set()
+        return stroke
+
     def _object_pointer_start(self, event):
         self.background_tasks.cancel("object_roi")
         if getattr(self, "object_roi_base", self.preview_base) is not self.preview_base:
@@ -7354,15 +6937,16 @@ F1：显示本快捷键表""")
             if getattr(self, "object_roi_pending_boxes", None):
                 self._queue_object_roi_refinement()
             return "break"
-        previous_selection = self.selected_object
-        self.selected_object = reference
-        if previous_selection != reference and self.selected_canvas_tool.get() == "move":
-            self.selected_canvas_tool.set(self.edit_mode.get())
-        # Keep the user's property page during direct manipulation. Mapping a
-        # different inspector page here forces a costly native Tk redraw before
-        # the first drag frame; selection values still synchronize below.
-        stroke = self._selected_stroke()
-        self._draw_selected_object_overlay()
+        if self.view_mode.get() == "blend":
+            stroke = self._select_blend_object(reference)
+        else:
+            previous_selection = self.selected_object
+            self.selected_object = reference
+            if previous_selection != reference and self.selected_canvas_tool.get() == "move":
+                # Keep the established labeled-view selection behavior intact.
+                self.selected_canvas_tool.set(self.edit_mode.get())
+            stroke = self._selected_stroke()
+            self._draw_selected_object_overlay()
         if stroke is None:
             return "break"
         self.object_drag_group_before = None
@@ -7585,12 +7169,12 @@ F1：显示本快捷键表""")
         x0, y0, x1, y1 = box
         shown = clean_background_patch(box)
         destination = shown.astype(np.float32)
-        # The drag frame is deliberately a lightweight positive-residual preview:
-        # it retains the complete core and faint tail and avoids the expensive
-        # cleanup/continuity analysis on every mouse event.  Mouse-up performs the
-        # exact compositor once.
-        positive = np.maximum(
-            source_patch.astype(np.float32) - base_patch.astype(np.float32), 0.0
+        # The drag frame deliberately skips the expensive cleanup/continuity
+        # analysis, but it must share the exact source-local colour model with
+        # the settled/export compositor.  Destination RGB clipping here made a
+        # trail turn cyan during a drag and jump back on mouse-up.
+        positive = source_local_meteor_signal(
+            source_patch.astype(np.float32), alpha, validity,
         )
         live_alpha = np.clip(alpha * validity, 0.0, 1.0)[..., None]
         live_mode = stroke.blend_mode_override or self.blend_mode.get()
@@ -7695,6 +7279,10 @@ F1：显示本快捷键表""")
         already-composited meteor in the visible canvas.
         """
         self.last_incremental_box = None
+        # This delta path writes the unexposed global buffer. In separate mode
+        # with base exposure the authoritative canvas is exposed instead.
+        if not self._uses_shared_base() and self.base_exposure_tenths.get():
+            return None
         reference = reference or self.selected_object
         if reference is None or self.preview_base is None:
             return None
@@ -7714,10 +7302,6 @@ F1：显示本快捷键表""")
             cached = self.exact_preview_full_rgb if self.exact_preview_full_rgb is not None else self.preview_rgb
         if cached is None or cached.shape[:2] != self.preview_base.shape[:2]:
             return None
-        if cached is self.preview_base:
-            # Before the first global frame, zero-EV display can borrow the
-            # clean base. A local edit must take ownership before writing ROI.
-            cached = cached.copy()
         if blend_kind(self.blend_mode.get()) != 'legacy' or any(
             blend_kind(item.blend_mode_override) != 'legacy'
             for values in self.strokes.values() for item in values
@@ -7727,12 +7311,30 @@ F1：显示本快捷键表""")
             preview_h, preview_w = self.preview_base.shape[:2]
             if self.current_path is not None and key == str(self.current_path):
                 full_width = self.current_dims[0]
+            else:
+                full_width = self._object_canvas_width(key)
+            auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+            old_scaled = auto_optimized_stroke(self._preview_clone(before, full_width), auto_enabled)
+            new_scaled = auto_optimized_stroke(self._preview_clone(current, full_width), auto_enabled)
+            boxes = []
+            for prepared in (old_scaled, new_scaled):
+                box = stroke_annotation_box(prepared, preview_w, preview_h)
+                if box is not None:
+                    boxes.append(box)
+            if not boxes:
+                # Annotation bounds are intentionally compact. A profiled feather
+                # may still reach the canvas; then use the exact ROI path.
+                if any(transformed_object_crop(self.preview_base, item, bounds_only=True)
+                       is not None for item in (old_scaled, new_scaled)):
+                    return None
+                return NO_VISIBLE_PIXEL_UPDATE
+
+            if self.current_path is not None and key == str(self.current_path):
                 aligned = self.preview_aligned_source if self.preview_aligned_source is not None else self.preview_source
                 original = self.preview_original_source if self.preview_original_source is not None else self.preview_source
             else:
                 aligned_path = Path(key)
                 original_path = self.original_sources.get(key, aligned_path)
-                full_width = self._object_canvas_width(key)
                 aligned = self._cached_layer_preview(aligned_path, preview_w, preview_h)
                 original = self._cached_layer_preview(original_path, preview_w, preview_h)
                 # Selecting an old layer can outlive the rolling preview cache.
@@ -7749,16 +7351,6 @@ F1：显示本快捷键表""")
             if original.shape[:2] != (preview_h, preview_w):
                 original = place_source_on_canvas(original, preview_h, preview_w)
 
-            auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
-            old_scaled = auto_optimized_stroke(self._preview_clone(before, full_width), auto_enabled)
-            new_scaled = auto_optimized_stroke(self._preview_clone(current, full_width), auto_enabled)
-            boxes = []
-            for prepared in (old_scaled, new_scaled):
-                box = stroke_annotation_box(prepared, preview_w, preview_h)
-                if box is not None:
-                    boxes.append(box)
-            if not boxes:
-                return cached.copy()
             margin = max(old_scaled.feather, new_scaled.feather, 3) * 2 + 6
             x0 = max(0, min(box[0] for box in boxes) - margin)
             y0 = max(0, min(box[1] for box in boxes) - margin)
@@ -7781,6 +7373,9 @@ F1：显示本快捷键表""")
             # This cached image is the committed composite state. Updating its
             # small ROI in place avoids copying an 8K frame on every slider tick.
             result = cached
+            if result is self.preview_base:
+                # Detach the borrowed clean base only when pixels will change.
+                result = result.copy()
             destination = result[y0:y1, x0:x1].astype(np.int16)
             delta = new_layer.astype(np.int16) - old_layer.astype(np.int16)
             result[y0:y1, x0:x1] = np.clip(destination + delta, 0, 255).astype(np.uint8)
@@ -7801,6 +7396,7 @@ F1：显示本快捷键表""")
         include_selected: bool, *, roi_only: bool = False,
         before_strokes: list[Stroke] | None = None,
         after_strokes: list[Stroke] | None = None,
+        changed_pixels_only: bool = False,
     ) -> np.ndarray | None:
         """Exactly rebuild the union of one object's old and new footprints."""
         self.last_incremental_delete_error = None
@@ -7837,11 +7433,10 @@ F1：显示本快捷键表""")
                 self._preview_clone(before, full_width), auto_enabled
             )
             transformed = transformed_object_crop(self.preview_base, scaled_before, bounds_only=True)
-            if transformed is None:
-                return None if roi_only else cached_display.copy()
-            _patch, _old_alpha, _validity, old_box = transformed
+            old_box = transformed[3] if transformed is not None else None
             preview_h, preview_w = self.preview_base.shape[:2]
-            affected_boxes = [old_box, *getattr(self, "object_roi_pending_boxes", [])]
+            affected_boxes = ([old_box] if old_box is not None else [])
+            affected_boxes.extend(getattr(self, "object_roi_pending_boxes", []))
             for extra in before_strokes or []:
                 if not extra.points or extra.erase:
                     continue
@@ -7868,15 +7463,50 @@ F1：显示本快捷键表""")
                 if transformed_current is not None:
                     _new_patch, _new_alpha, _new_validity, new_box = transformed_current
                     affected_boxes.append(new_box)
+            if not affected_boxes:
+                return NO_VISIBLE_PIXEL_UPDATE
             x0 = min(box[0] for box in affected_boxes)
             y0 = min(box[1] for box in affected_boxes)
             x1 = max(box[2] for box in affected_boxes)
             y1 = max(box[3] for box in affected_boxes)
 
+            # The old/new boxes are broad rectangles around thin masks. Limit
+            # replay and the final write to pixels that the edited object can
+            # actually change; other meteors inside the box stay untouched.
+            dirty = np.ones((y1 - y0, x1 - x0), dtype=bool)
+            if changed_pixels_only:
+                dirty.fill(False)
+                dirty_strokes = [before, *(before_strokes or []), *(after_strokes or [])]
+                if include_selected and 0 <= deleted_index < len(values_for_key):
+                    dirty_strokes.append(values_for_key[deleted_index])
+                for item in dirty_strokes:
+                    if not item.points:
+                        continue
+                    prepared = auto_optimized_stroke(
+                        self._preview_clone(item, full_width), auto_enabled,
+                    )
+                    extent = transformed_object_crop(
+                        self.preview_base[:, :, 0], replace(prepared, star_removal=0.0),
+                        fast=True,
+                    )
+                    if extent is None:
+                        continue
+                    _patch, alpha, _validity, (mx0, my0, mx1, my1) = extent
+                    ix0, iy0, ix1, iy1 = max(x0, mx0), max(y0, my0), min(x1, mx1), min(y1, my1)
+                    if ix1 > ix0 and iy1 > iy0:
+                        dirty[iy0-y0:iy1-y0, ix0-x0:ix1-x0] |= (
+                            alpha[iy0-my0:iy1-my0, ix0-mx0:ix1-mx0] > 1e-8
+                        )
+                for px0, py0, px1, py1 in getattr(self, "object_roi_recompute_full_boxes", []):
+                    dirty[max(0, py0-y0):min(y1-y0, py1-y0),
+                          max(0, px0-x0):min(x1-x0, px1-x0)] = True
+            if not dirty.any():
+                return NO_VISIBLE_PIXEL_UPDATE
+
             # Read source patches in original canvas coordinates. Other layers
             # that cross this rectangle are replayed inside it, but their
             # distant pixels must not enlarge the rectangle being written.
-            bounds_by_key: dict[str, tuple[int, list[tuple[Stroke, tuple[int, int, int, int], tuple[int, int, int, int]]]]] = {}
+            bounds_by_key: dict[str, tuple[int, list[tuple[Stroke, Stroke, tuple[int, int, int, int]]]]] = {}
             for other_key, other_values in self.strokes.items():
                 if other_key not in self.pairs or (not shared and other_key != key):
                     continue
@@ -7913,13 +7543,7 @@ F1：显示本快捷键表""")
                     if destination is None:
                         continue
                     destination_box = destination[3]
-                    original = replace(prepared, points=prepared.points.copy())
-                    reset_stroke_geometry(original)
-                    source_extent = transformed_object_crop(
-                        self.preview_base, original, bounds_only=True
-                    )
-                    source_box = source_extent[3] if source_extent is not None else destination_box
-                    records.append((other, destination_box, source_box))
+                    records.append((other, prepared, destination_box))
                 bounds_by_key[other_key] = (other_width, records)
 
             self.last_incremental_box = (x0, y0, x1, y1)
@@ -7932,8 +7556,8 @@ F1：显示本快捷键表""")
                 values = self.strokes.get(other_key, [])
                 relevant_positive_indices = []
                 destination_by_identity = {
-                    id(item): destination_box
-                    for item, destination_box, _source_box in records
+                    id(item): (prepared, destination_box)
+                    for item, prepared, destination_box in records
                 }
                 for other_index, other in enumerate(values):
                     if other.erase or not other.points:
@@ -7950,12 +7574,28 @@ F1：显示本快捷键表""")
                     # and can exclude antialiased/warped feather pixels.  Using
                     # it to select intersecting layers made undo restore the red
                     # mask while leaving some meteor pixels stale.
-                    box = destination_by_identity.get(id(other))
-                    if box is None:
+                    record = destination_by_identity.get(id(other))
+                    if record is None:
                         continue
+                    prepared, box = record
                     ox0, oy0, ox1, oy1 = box
                     if ox0 < x1 and ox1 > x0 and oy0 < y1 and oy1 > y0:
-                        relevant_positive_indices.append(other_index)
+                        if not changed_pixels_only:
+                            relevant_positive_indices.append(other_index)
+                            continue
+                        extent = transformed_object_crop(
+                            self.preview_base[:, :, 0],
+                            replace(prepared, star_removal=0.0), fast=True,
+                        )
+                        if extent is not None:
+                            alpha = extent[1]
+                            mx0, my0, mx1, my1 = extent[3]
+                            ix0, iy0, ix1, iy1 = max(x0, mx0), max(y0, my0), min(x1, mx1), min(y1, my1)
+                            if (ix1 > ix0 and iy1 > iy0 and np.any(
+                                (alpha[iy0-my0:iy1-my0, ix0-mx0:ix1-mx0] > 1e-8)
+                                & dirty[iy0-y0:iy1-y0, ix0-x0:ix1-x0]
+                            )):
+                                relevant_positive_indices.append(other_index)
                 if relevant_positive_indices:
                     touching_groups = {
                         values[index].group_id for index in relevant_positive_indices
@@ -7994,68 +7634,93 @@ F1：显示本快捷键表""")
                             relevant.append(item)
                     intersecting.append((other_key, other_width, relevant))
 
-            # In the shared-base editor global_preview_rgb is an owned committed
-            # buffer, so replace only its dirty ROI. Separate mode can borrow a
-            # source/exact frame and must copy to avoid mutating that input.
+            # Separate mode first detaches the exact/source frame. After that
+            # local commit, the detached frame is ours and further edits can
+            # replace just its ROI, as the shared-base editor already does.
+            # The identity and source checks matter: an exact preview or a
+            # cached display can replace this buffer without changing shape.
+            exposed_separate = not shared and bool(self.base_exposure_tenths.get())
+            owned_separate = (
+                not shared
+                and not roi_only
+                and cached_display is self.exact_preview_full_rgb
+                and self._owns_separate_preview(cached_display)
+            )
             image = None if roi_only else (
                 cached_display
-                if shared and cached_display is self.global_preview_rgb
+                if (shared and cached_display is self.global_preview_rgb) or owned_separate
                 else cached_display.copy()
             )
             replacement = self.preview_base[y0:y1, x0:x1].copy()
             crop_h, crop_w = replacement.shape[:2]
             for other_key, other_width, relevant in intersecting:
-                if self.current_path is not None and other_key == str(self.current_path):
-                    aligned_preview = (
-                        self.preview_aligned_source if self.preview_aligned_source is not None
-                        else self.preview_source
-                    )
-                    original_preview = (
-                        self.preview_original_source if self.preview_original_source is not None
-                        else self.preview_source
-                    )
-                else:
-                    aligned_path = Path(other_key)
-                    original_path = self.original_sources.get(other_key, aligned_path)
-                    aligned_preview = self._cached_layer_preview(
-                        aligned_path, preview_w, preview_h
-                    )
-                    original_preview = self._cached_layer_preview(
-                        original_path, preview_w, preview_h
-                    )
-                    # A rolling-cache miss must not turn one meteor edit into a
-                    # complete project rebuild. Decode only the intersecting
-                    # source layer(s); compositing remains limited to this ROI.
+                aligned_path = Path(other_key)
+                original_path = self.original_sources.get(other_key, aligned_path)
+                current_layer = self.current_path is not None and other_key == str(self.current_path)
+                required_modes = {
+                    normalized_source_mode(item) for item in relevant
+                    if not item.erase and item.points
+                }
+                # The other source mode is never sampled by this photograph's
+                # relevant meteors. In particular, do not decode a 270 MB
+                # original TIFF merely because an aligned meteor crosses ROI.
+                with ExitStack() as sources:
+                    def needed_source(mode: str):
+                        path = aligned_path if mode == "aligned" else original_path
+                        cached = None
+                        if current_layer:
+                            cached = (
+                                self.preview_aligned_source if mode == "aligned"
+                                else self.preview_original_source
+                            )
+                            if cached is None:
+                                cached = self.preview_source
+                        if cached is None:
+                            cached = self._cached_layer_preview(path, preview_w, preview_h)
+                        if cached is None:
+                            try:
+                                cached = sources.enter_context(
+                                    _TiffDisplayRoiSource(path, preview_h, preview_w)
+                                )
+                            except (ValueError, OSError, tifffile.TiffFileError):
+                                # Compressed, tiled, resized and other formats
+                                # retain the existing exact full-image path.
+                                cached = self._cached_full_image(path, False)
+                        if cached is None:
+                            return None
+                        if cached.shape[:2] != (preview_h, preview_w):
+                            if mode == "aligned" and path != original_path:
+                                return None
+                            cached = place_source_on_canvas(cached, preview_h, preview_w)
+                        return cached
+
+                    aligned_preview = needed_source("aligned") if "aligned" in required_modes else None
+                    original_preview = needed_source("original") if "original" in required_modes else None
+                    if aligned_preview is None and original_preview is None:
+                        return None
                     if aligned_preview is None:
-                        aligned_preview = self._cached_full_image(aligned_path, False)
+                        aligned_preview = original_preview
                     if original_preview is None:
-                        original_preview = self._cached_full_image(original_path, False)
-                if aligned_preview is None or original_preview is None:
-                    return None
-                if aligned_preview.shape[:2] != (preview_h, preview_w):
-                    if self.current_path is not None and other_key == str(self.current_path):
-                        return None
-                    if aligned_path == original_path:
-                        aligned_preview = place_source_on_canvas(
-                            aligned_preview, preview_h, preview_w
-                        )
-                    else:
-                        return None
-                if original_preview.shape[:2] != (preview_h, preview_w):
-                    original_preview = place_source_on_canvas(
-                        original_preview, preview_h, preview_w
+                        original_preview = aligned_preview
+                    scaled_relevant = [
+                        self._preview_clone(item, other_width) for item in relevant
+                    ]
+                    replacement, _mask = compose_source_roi(
+                        aligned_preview, original_preview,
+                        replacement, scaled_relevant,
+                        self._object_composite_settings(other_key),
+                        self.preview_base[y0:y1, x0:x1],
+                        canvas_origin=(x0, y0),
+                        context_base=self.preview_base,
+                        compositor=compose_meteor_sources,
                     )
-                scaled_relevant = [
-                    self._preview_clone(item, other_width) for item in relevant
-                ]
-                replacement, _mask = compose_meteor_sources(
-                    aligned_preview, original_preview,
-                    replacement, scaled_relevant,
-                    *self._object_composite_settings(other_key),
-                    background=self.preview_base[y0:y1, x0:x1],
-                    canvas_origin=(x0, y0),
-                    context_base=self.preview_base,
+            if exposed_separate:
+                replacement = adjust_composite_base_exposure(
+                    replacement, self.preview_base[y0:y1, x0:x1],
+                    self.base_exposure_tenths.get() / 10.0,
                 )
+            if changed_pixels_only:
+                replacement[~dirty] = cached_display[y0:y1, x0:x1][~dirty]
             if roi_only:
                 return replacement, (x0, y0, x1, y1)
             image[y0:y1, x0:x1] = replacement
@@ -8131,6 +7796,10 @@ F1：显示本快捷键表""")
             committed_frame = self.object_drag_live_background
             if committed_frame is None:
                 committed_frame = self.global_preview_rgb if self._uses_shared_base() else self.preview_rgb
+            if (committed_frame is not None and not self._uses_shared_base()
+                    and self.base_exposure_tenths.get()
+                    and not self._owns_separate_preview(committed_frame)):
+                committed_frame = committed_frame.copy()
             moved = (stroke is not None and before is not None and any(
                 getattr(stroke, field) != getattr(before, field)
                 for field in ("offset_x", "offset_y", "rotation", "length_scale", "width_scale")
@@ -8176,6 +7845,8 @@ F1：显示本快捷键表""")
                 self.status.set("流星不在当前画布范围内，本次变换未提交")
                 return "break"
             self.object_roi_reference = (key, index)
+            self.object_roi_delete_only = False
+            self.object_roi_include_selected = True
             self.object_roi_before = self._clone_strokes([footprint])[0]
             self.object_roi_before_strokes = self._clone_strokes(old_positive)
             self.object_roi_after_strokes = self._clone_strokes(new_positive)
@@ -8210,7 +7881,12 @@ F1：显示本快捷键表""")
             )
         )
         if asynchronous_roi:
+            if (not self._uses_shared_base() and self.base_exposure_tenths.get()
+                    and not self._owns_separate_preview(committed_frame)):
+                committed_frame = committed_frame.copy()
             self.object_roi_reference = self.selected_object
+            self.object_roi_delete_only = False
+            self.object_roi_include_selected = True
             self.object_roi_before = replace(before, points=before.points.copy())
             self.object_roi_before_strokes = []
             self.object_roi_after_strokes = []
@@ -8350,6 +8026,7 @@ F1：显示本快捷键表""")
         candidate.auto_feather = stroke.auto_feather
         candidate.feather_manual = stroke.feather_manual
         candidate.source_mode = stroke.source_mode
+        candidate.auto_profile = None if stroke.auto_profile is None else list(stroke.auto_profile)
 
     def _invalidate_global_preview(self) -> None:
         self.global_preview_signature = None
@@ -8395,13 +8072,37 @@ F1：显示本快捷键表""")
     def _commit_incremental_global_preview(
         self, image: np.ndarray, validate: bool = False,
         realtime: bool = False, dirty_box: tuple[int, int, int, int] | None = None,
+        refresh_mask: bool = False,
     ) -> None:
         """Commit the one-object live result without blanking/rebuilding the full sky."""
+        if image is NO_VISIBLE_PIXEL_UPDATE:
+            self._commit_no_visible_pixel_update()
+            return
         # A local result supersedes every deferred whole-frame request. Leaving
         # one of these timers alive was why the UI looked correct immediately,
         # then restarted total-composite and exact-preview passes moments later.
         self._cancel_deferred_full_preview_work()
-        self.global_preview_rgb = image
+        # An empty project may display the clean-base cache directly. Detach it
+        # on the first actual edit so a local meteor never modifies that base.
+        if self._shares_clean_preview_cache(image):
+            image = image.copy()
+        exposed_separate = not self._uses_shared_base() and bool(self.base_exposure_tenths.get())
+        # An exposed single-photo canvas is never a valid raw source for the
+        # next global exposure change. Keep only its exact display frame.
+        self.global_preview_rgb = None if exposed_separate else image
+        self.separate_raw_preview_ref = None if exposed_separate else weakref.ref(image)
+        self.separate_raw_preview_key = (
+            (str(self.current_path), id(self.preview_base))
+            if not self._uses_shared_base() and not exposed_separate else None
+        )
+        if not self._uses_shared_base():
+            self.separate_owned_preview_ref = weakref.ref(image)
+            self.separate_owned_preview_key = (
+                str(self.current_path), id(self.preview_base), self.base_exposure_tenths.get()
+            )
+        else:
+            self.separate_owned_preview_ref = None
+            self.separate_owned_preview_key = None
         self.global_labeled_preview_rgb = None
         if self.view_mode.get() == "labeled" and not realtime:
             self.global_labeled_preview_rgb, _records = annotate_meteor_sources(
@@ -8432,7 +8133,7 @@ F1：显示本快捷键表""")
             and image.shape[:2] == self.preview_base.shape[:2]
         ):
             exposure_ev = self.base_exposure_tenths.get() / 10.0
-            if abs(exposure_ev) < 1e-6:
+            if exposed_separate or abs(exposure_ev) < 1e-6:
                 exact_image = image
             elif (
                 dirty_box is not None
@@ -8443,6 +8144,8 @@ F1：显示本快捷键表""")
                 # footprint. Re-expose only the changed pixels instead of
                 # recompositing (or even re-exposing) the complete 8K canvas.
                 exact_image = self.exact_preview_full_rgb
+                if self._shares_clean_preview_cache(exact_image):
+                    exact_image = exact_image.copy()
                 x0, y0, x1, y1 = dirty_box
                 exact_image[y0:y1, x0:x1] = adjust_composite_base_exposure(
                     image[y0:y1, x0:x1], self.preview_base[y0:y1, x0:x1], exposure_ev
@@ -8464,12 +8167,17 @@ F1：显示本快捷键表""")
                 labeled, _records = annotate_meteor_sources(exact_image, annotations)
                 self.exact_labeled_preview_full_rgb = labeled.astype(np.uint8, copy=False)
                 self.exact_labeled_preview_rgb = self.exact_labeled_preview_full_rgb
-            self.exact_preview_signature = self._exact_preview_state_signature()
+            self.exact_preview_signature = (
+                None if exposed_separate and getattr(self, "base_exposure_pending_key", None) is not None
+                else self._exact_preview_state_signature()
+            )
             self.exact_preview_status.set("精准预览：当前流星已局部更新")
             # Stop an older full-frame worker at its next meteor boundary. Its
             # stale partial/final frames must never repaint this local result.
             self.exact_preview_generation = getattr(self, "exact_preview_generation", 0) + 1
         display_image = self.exact_preview_full_rgb if self.exact_preview_full_rgb is not None else image
+        if refresh_mask and self.view_mode.get() == "blend":
+            self._refresh_blend_mask_overlay()
         if realtime and self.view_mode.get() == "labeled" and dirty_box is not None:
             labeled=self.preview_rgb
             if labeled is None or labeled.shape!=image.shape or labeled is image:
@@ -8488,13 +8196,103 @@ F1：显示本快捷键表""")
             display_image=labeled;dirty_box=(x0,y0,x1,y1)
         if not (
             realtime and dirty_box is not None
-            and self._paste_realtime_preview_patch(display_image, dirty_box)
+            and self._paste_realtime_preview_patch(
+                display_image, dirty_box, show_mask_overlay=refresh_mask,
+            )
         ):
             self._render_preview()
         if validate:
             self._schedule_global_exact_validation(signature)
         if getattr(self, "object_roi_pending_boxes", None) and not getattr(self, "object_roi_delivery_active", False):
             self._queue_object_roi_refinement()
+
+    def _commit_no_visible_pixel_update(self) -> None:
+        """Record an off-canvas edit without allocating or presenting a frame."""
+        self._cancel_deferred_full_preview_work()
+        self.last_incremental_box = None
+        signature = self._global_preview_state_signature()
+        self.global_preview_generation = getattr(self, "global_preview_generation", 0) + 1
+        self.exact_preview_generation = getattr(self, "exact_preview_generation", 0) + 1
+        self.local_preview_revision = getattr(self, "local_preview_revision", 0) + 1
+        if not hasattr(self, "local_preview_commit_log"):
+            self.local_preview_commit_log = deque()
+        # An empty box is a valid, contiguous no-pixel edit for an in-flight
+        # global EV frame. Its completion can keep all pixels as calculated.
+        self.local_preview_commit_log.append((self.local_preview_revision, (0, 0, 0, 0)))
+        exposure_revision = getattr(self, "base_exposure_pending_revision", None)
+        while len(self.local_preview_commit_log) > 64 and (
+            exposure_revision is None or self.local_preview_commit_log[0][0] <= exposure_revision
+        ):
+            self.local_preview_commit_log.popleft()
+        self.global_labeled_preview_rgb = None
+        self.exact_labeled_preview_full_rgb = None
+        self.exact_labeled_preview_rgb = None
+        shared = self._uses_shared_base()
+        expected_owner = (
+            self.output_mode.get(),
+            None if shared else str(self.current_path),
+            self.base_exposure_tenths.get() / 10.0,
+        )
+        try:
+            exact_state = json.loads(self.exact_preview_signature)
+            actual_owner = (
+                exact_state.get("output_mode"), exact_state.get("current"),
+                exact_state.get("base_exposure_ev"),
+            )
+        except (TypeError, ValueError):
+            actual_owner = None
+        exact_owned = (
+            self.preview_base is not None
+            and self.exact_preview_full_rgb is not None
+            and self.exact_preview_full_rgb.shape == self.preview_base.shape
+            and actual_owner == expected_owner
+        )
+        exposure_pending = getattr(self, "base_exposure_pending_key", None) is not None
+        if exact_owned or (exposure_pending and not shared):
+            self.global_preview_signature = signature
+            self.exact_preview_signature = (
+                None if exposure_pending else self._exact_preview_state_signature()
+            )
+        else:
+            # The visible frame belongs to another source/EV or an unfinished
+            # exact request. Keep its pixels, and let that genuine refresh run.
+            self.global_preview_signature = None
+            self.exact_preview_signature = None
+            self.after_idle(self._render_preview)
+        if exact_owned and not exposure_pending:
+            self.exact_preview_status.set("精准预览：当前流星位置已更新")
+        self._draw_selected_object_overlay()
+
+    def _shares_clean_preview_cache(self, image: np.ndarray) -> bool:
+        if self.preview_base is not None and np.shares_memory(image, self.preview_base):
+            return True
+        cache = getattr(self, "full_display_cache", None)
+        lock = getattr(self, "preview_cache_lock", None)
+        if cache is None or lock is None:
+            return False
+        with lock:
+            return any(np.shares_memory(image, cached) for cached in cache.values())
+
+    def _owns_separate_preview(self, image: np.ndarray) -> bool:
+        reference = getattr(self, "separate_owned_preview_ref", None)
+        return bool(
+            image is not None and reference is not None and image is reference()
+            and getattr(self, "separate_owned_preview_key", None) == (
+                str(self.current_path), id(self.preview_base), self.base_exposure_tenths.get()
+            )
+            and not self._shares_clean_preview_cache(image)
+            and all(source is None or not np.shares_memory(image, source)
+                    for source in (self.preview_source, self.preview_aligned_source,
+                                   self.preview_original_source))
+        )
+
+    def _has_separate_raw_preview(self, image: np.ndarray) -> bool:
+        reference = getattr(self, "separate_raw_preview_ref", None)
+        return bool(
+            reference is not None and image is reference()
+            and getattr(self, "separate_raw_preview_key", None)
+            == (str(self.current_path), id(self.preview_base))
+        )
 
     def _queue_object_roi_refinement(self) -> None:
         """Snapshot Tk state now; compute only a destination patch off-thread."""
@@ -8515,8 +8313,16 @@ F1：显示本快捷键表""")
         state.image_adjustments = {key: dict(values) for key, values in self.image_adjustments.items()}
         state.adjustment_defaults = dict(self.adjustment_defaults)
         state.object_roi_pending_boxes = list(self.object_roi_pending_boxes)
+        state.object_roi_recompute_full_boxes = list(
+            getattr(self, "object_roi_recompute_full_boxes", []),
+        )
+        state.object_roi_delete_only = bool(getattr(self, "object_roi_delete_only", False))
+        state.object_roi_include_selected = bool(getattr(self, "object_roi_include_selected", True))
         state.output_mode = SimpleNamespace(get=lambda value=self.output_mode.get(): value)
         state.blend_mode = SimpleNamespace(get=lambda value=self.blend_mode.get(): value)
+        state.base_exposure_tenths = SimpleNamespace(
+            get=lambda value=self.base_exposure_tenths.get(): value
+        )
         for name in ("_uses_shared_base", "_object_canvas_width", "_preview_clone", "_object_composite_settings"):
             setattr(state, name, MethodType(getattr(MeteorComposer, name), state))
         # These cache methods already protect array access with their cache lock;
@@ -8533,8 +8339,9 @@ F1：显示本快捷键表""")
             if token.cancelled:
                 return None
             result = MeteorComposer._incremental_recomposed_object_image(
-                state, reference, before, True, roi_only=True,
+                state, reference, before, state.object_roi_include_selected, roi_only=True,
                 before_strokes=before_strokes, after_strokes=after_strokes,
+                changed_pixels_only=state.object_roi_delete_only,
             )
             if token.cancelled:
                 return None
@@ -8551,6 +8358,23 @@ F1：显示本快捷键表""")
             "output": self.output_mode.get(),
             "current": "" if self._uses_shared_base() else str(self.current_path),
         }, sort_keys=True, ensure_ascii=False)
+
+    def _fail_object_roi_update(self, details: str | None) -> None:
+        """Release local busy state and surface a failed pixel update explicitly."""
+        self.object_roi_pending_boxes = []
+        self.object_roi_recompute_full_boxes = []
+        self.region_clear_roi_queue = []
+        self.region_clear_roi_scheduling = False
+        self.object_roi_delete_only = False
+        self.object_roi_include_selected = True
+        self.last_incremental_delete_error = details or "局部像素精算未返回结果"
+        self.status.set("编辑已记录，但局部预览未完成；请用 F5 刷新完整融合预览")
+        from runtime_log import append_runtime_log
+        append_runtime_log("流星局部预览更新失败", self.last_incremental_delete_error)
+        show_copyable_error(
+            APP_NAME, "编辑已记录，但局部预览更新失败",
+            parent=self, details=self.last_incremental_delete_error,
+        )
 
     def _cancel_deferred_full_preview_work(self) -> None:
         """Cancel whole-project work superseded by a local object edit."""
@@ -8579,6 +8403,7 @@ F1：显示本快捷键表""")
 
     def _paste_realtime_preview_patch(
         self, image: np.ndarray, dirty_box: tuple[int, int, int, int],
+        *, show_mask_overlay: bool = False,
     ) -> bool:
         """Paste one changed image ROI into the existing Tk photo without a redraw."""
         if (
@@ -8618,6 +8443,31 @@ F1：显示本快捷键表""")
                     (dx1 - dx0, dy1 - dy0),
                     Image.Resampling.LANCZOS if self.canvas_zoom < 1.0 else Image.Resampling.BILINEAR,
                 )
+            if (show_mask_overlay and self.view_mode.get() == "blend"
+                    and self.show_mask.get() and self.preview_mask_overlay is not None):
+                mask, (mx0, my0, mx1, my1) = self.preview_mask_overlay
+                ix0, iy0 = max(x0, mx0), max(y0, my0)
+                ix1, iy1 = min(x1, mx1), min(y1, my1)
+                if ix1 > ix0 and iy1 > iy0:
+                    scale_x = (dx1 - dx0) / max(1, x1 - x0)
+                    scale_y = (dy1 - dy0) / max(1, y1 - y0)
+                    px0 = max(0, int(round((ix0 - x0) * scale_x)))
+                    py0 = max(0, int(round((iy0 - y0) * scale_y)))
+                    px1 = min(dx1 - dx0, int(round((ix1 - x0) * scale_x)))
+                    py1 = min(dy1 - dy0, int(round((iy1 - y0) * scale_y)))
+                    if px1 > px0 and py1 > py0:
+                        alpha = cv2.resize(
+                            mask[iy0 - my0:iy1 - my0, ix0 - mx0:ix1 - mx0],
+                            (px1 - px0, py1 - py0), interpolation=cv2.INTER_AREA,
+                        )
+                        alpha = (np.clip(alpha, 0.0, 1.0) * 0.55)[..., None]
+                        pixels = np.asarray(patch).copy()
+                        target = pixels[py0:py1, px0:px1].astype(np.float32)
+                        pixels[py0:py1, px0:px1] = np.clip(
+                            target * (1.0 - alpha) + np.array((255, 35, 25)) * alpha,
+                            0, 255,
+                        ).astype(np.uint8)
+                        patch = Image.fromarray(pixels)
             self.preview_rgb = image
             self.preview_frame_serial += 1
             self.viewport_cache.clear()
@@ -8753,15 +8603,26 @@ F1：显示本快捷键表""")
         members = self._group_member_indices(self.selected_object)
         if len(members) > 1:
             before_group = self._clone_strokes(values)
+            before_candidates = self._clone_strokes(self.candidates.get(key, []))
+            removed = [before_group[i] for i in members if not before_group[i].erase]
             for member_index in reversed(members):
                 del values[member_index]
-            updated = self._commit_group_state_change((key, index), before_group, "group_delete")
+            pool = self.candidates.get(key, [])
+            for stroke in removed:
+                match = self._matching_candidate(key, stroke)
+                if match is not None:
+                    pool.pop(match[0])
+            self._record_edit(key, ("group_delete", index, (
+                before_group, self._clone_strokes(values),
+                before_candidates, self._clone_strokes(pool),
+            )))
+            updated = self._schedule_deleted_object_roi((key, index), removed)
             self._clear_object_selection()
             self._update_tree_status_for_key(key)
-            self.status.set("已删除整颗流星；可撤销" if updated else "已删除整颗流星；局部缓存暂不可用")
+            self.status.set("已删除整颗流星；正在精算局部像素，可撤销" if updated
+                            else "已删除整颗流星；局部预览尚未就绪，可撤销")
             return "break"
         before = replace(values[index], points=values[index].points.copy())
-        incremental = self._incremental_deleted_object_image((key, index), before)
         stroke = values.pop(index)
         candidate_match = self._matching_candidate(key, stroke)
         if candidate_match is None:
@@ -8772,16 +8633,58 @@ F1：显示本快捷键表""")
             self._record_edit(key, ("delete_object", index, (stroke, candidate_index, candidate)))
         self._clear_object_selection()
         self._update_tree_status_for_key(key)
-        if incremental is not None:
-            self._commit_incremental_global_preview(
-                incremental, validate=False, dirty_box=self.last_incremental_box
-            )
-            self.status.set("已即时删除这颗流星；未重算其他区域，可用 Ctrl/Command+Z 恢复")
-        else:
-            self._invalidate_global_preview()
-            self._render_preview()
-            self.status.set("局部合成缓存不可用，正在精确更新；可用 Ctrl/Command+Z 恢复")
+        queued = self._schedule_deleted_object_roi((key, index), [before])
+        self.status.set("已删除这颗流星；正在精算局部像素，可用 Ctrl/Command+Z 恢复" if queued
+                        else "已删除这颗流星；局部预览尚未就绪，可用 Ctrl/Command+Z 恢复")
         return "break"
+
+    def _schedule_deleted_object_roi(
+        self, reference: tuple[str, int], removed: list[Stroke],
+        added: list[Stroke] | None = None,
+    ) -> bool:
+        """Keep a delete responsive while rebuilding only its old footprint."""
+        if not getattr(self, "region_clear_roi_scheduling", False):
+            self.region_clear_roi_queue = []
+        self._cancel_deferred_full_preview_work()
+        if self.preview_base is None or reference[0] not in self.pairs:
+            return False
+        full_width = self._object_canvas_width(reference[0])
+        boxes = list(getattr(self, "object_roi_pending_boxes", []))
+        self.object_roi_recompute_full_boxes = boxes.copy()
+        added = added or []
+        for stroke in [*removed, *added]:
+            extent = transformed_object_crop(
+                self.preview_base,
+                auto_optimized_stroke(
+                    self._preview_clone(stroke, full_width),
+                    bool(self.adjustment_defaults.get("auto_optimize", True)),
+                ),
+                bounds_only=True,
+            )
+            if extent is not None:
+                boxes.append(extent[3])
+        if not boxes:
+            # Nothing from this meteor falls on the displayed canvas.
+            self.global_preview_signature = self._global_preview_state_signature()
+            self.exact_preview_signature = self._exact_preview_state_signature()
+            return True
+        self.object_roi_reference = reference
+        self.object_roi_delete_only = True
+        # A deleted slot may now hold the following stroke. Only history undo
+        # re-inserts the selected object into that slot.
+        self.object_roi_include_selected = bool(added)
+        footprint = (removed or added)[0]
+        self.object_roi_before = replace(footprint, points=footprint.points.copy())
+        self.object_roi_before_strokes = self._clone_strokes(removed)
+        self.object_roi_after_strokes = self._clone_strokes(added)
+        self.object_roi_base = self.preview_base
+        self.object_roi_pending_boxes = boxes
+        self.last_incremental_box = (
+            min(box[0] for box in boxes), min(box[1] for box in boxes),
+            max(box[2] for box in boxes), max(box[3] for box in boxes),
+        )
+        self._queue_object_roi_refinement()
+        return True
 
     def _reset_selected_object(self) -> None:
         stroke = self._selected_stroke()
@@ -8806,7 +8709,8 @@ F1：显示本快捷键表""")
             self._record_object_transform(before)
             if incremental is not None:
                 self._commit_incremental_global_preview(
-                    incremental, validate=False, dirty_box=self.last_incremental_box
+                    incremental, validate=False, realtime=self.view_mode.get() == "blend",
+                    dirty_box=self.last_incremental_box
                 )
             else:
                 self._invalidate_global_preview()
@@ -8822,6 +8726,585 @@ F1：显示本快捷键表""")
         if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
             return None
         return ((event.x - x0) / max(1, x1 - x0), (event.y - y0) / max(1, y1 - y0))
+
+    def _clear_region_clear_selection(self, status: str | None = None) -> None:
+        """Forget the completed marquee without changing project data."""
+        self._close_region_clear_popup()
+        if self.region_clear_item is not None:
+            self.canvas.delete(self.region_clear_item)
+        self.region_clear_item = None
+        self.region_clear_selection = None
+        if status:
+            self.status.set(status)
+
+    def _release_canvas_gesture_grab(self) -> None:
+        """Best-effort release for every non-modal canvas gesture exit path."""
+        try:
+            if self.canvas.grab_current() is self.canvas:
+                self.canvas.grab_release()
+        except tk.TclError:
+            pass
+
+    def _snapshot_canvas_edit_state(self, key: str) -> dict[str, object]:
+        """Keep an in-progress pointer commit atomic if local compositing raises."""
+        return {
+            "strokes": self._clone_strokes(self.strokes.get(key, [])),
+            "candidates": self._clone_strokes(self.candidates.get(key, [])),
+            "history": list(self.edit_history.get(key, [])),
+            "redo": list(self.edit_redo.get(key, [])),
+            "last_edit_key": self.last_edit_key,
+            "shift_anchor": self.shift_anchors.get(key),
+        }
+
+    def _restore_canvas_edit_state(self, key: str, snapshot: dict[str, object]) -> None:
+        self.strokes[key] = self._clone_strokes(snapshot["strokes"])
+        self.candidates[key] = self._clone_strokes(snapshot["candidates"])
+        self.edit_history[key] = list(snapshot["history"])
+        self.edit_redo[key] = list(snapshot["redo"])
+        self.last_edit_key = snapshot["last_edit_key"]
+        anchor = snapshot["shift_anchor"]
+        if anchor is None:
+            self.shift_anchors.pop(key, None)
+        else:
+            self.shift_anchors[key] = anchor
+        self._refresh_history_ui(key)
+        self._update_tree_status_for_key(key)
+        self._update_candidate_summary(key)
+
+    def _clear_transient_canvas_capture(self) -> None:
+        if self.active_canvas_line is not None:
+            try:
+                self.canvas.delete(self.active_canvas_line)
+            except tk.TclError:
+                pass
+        self.active_canvas_line = None
+        self.active_points = []
+        self.active_selected_mask = None
+        self.active_tool_mode = None
+        self.active_tool_width = 0
+        self.active_tool_feather = 0
+        self.active_shift_line = False
+        self.live_erase_stroke = None
+        self.active_action_index = -1
+        self._release_canvas_gesture_grab()
+        self._update_brush_cursor()
+
+    def _discard_failed_canvas_roi(self) -> None:
+        self.background_tasks.cancel("object_roi")
+        self.object_roi_pending_boxes = []
+        self.object_roi_recompute_full_boxes = []
+
+    def _report_canvas_commit_failure(self, label: str, error: Exception) -> None:
+        details = traceback.format_exc()
+        from runtime_log import append_runtime_log
+        append_runtime_log(f"{label}未提交", details)
+        self.status.set(f"{label}未提交；画布已恢复可操作，请查看运行日志")
+
+    def _close_region_clear_popup(self) -> None:
+        """Remove the in-canvas region palette without changing its marquee."""
+        self.region_clear_menu_items = {}
+        self.region_clear_menu_actions = {}
+        try:
+            self.canvas.delete("region_clear_menu")
+        except tk.TclError:
+            pass
+
+    def _show_region_clear_popup(self, event) -> None:
+        """Show an always-visible, non-modal palette inside the canvas."""
+        self._close_region_clear_popup()
+        # Canvas items cannot hide behind the main window or disappear from a
+        # FocusOut race.  No Menu, Toplevel, focus transfer, or grab is used.
+        panel_width, row_height, margin = 196, 30, 4
+        panel_height = row_height * 2 + margin * 3
+        viewport_width = max(1, int(self.canvas.winfo_width()))
+        viewport_height = max(1, int(self.canvas.winfo_height()))
+        left = int(np.clip(event.x + 10, margin, max(margin, viewport_width - panel_width - margin)))
+        top = int(np.clip(event.y + 10, margin, max(margin, viewport_height - panel_height - margin)))
+        right, bottom = left + panel_width, top + panel_height
+        common = ("region_clear_menu",)
+        self.canvas.create_rectangle(
+            left, top, right, bottom, fill="#303030", outline="#ffb35c", width=1,
+            tags=common,
+        )
+        remove_box = self.canvas.create_rectangle(
+            left + margin, top + margin, right - margin, top + margin + row_height,
+            fill="#51372b", outline="#bf7b45", width=1,
+            tags=(*common, "region_clear_menu_remove"),
+        )
+        remove_text = self.canvas.create_text(
+            (left + right) / 2, top + margin + row_height / 2, text="删除区域内所有流星",
+            fill="#fff3e8", font=("TkDefaultFont", 10, "bold"),
+            tags=(*common, "region_clear_menu_remove"),
+        )
+        cancel_box = self.canvas.create_rectangle(
+            left + margin, top + margin * 2 + row_height, right - margin, bottom - margin,
+            fill="#3c3c3c", outline="#6d6d6d", width=1,
+            tags=(*common, "region_clear_menu_cancel"),
+        )
+        cancel_text = self.canvas.create_text(
+            (left + right) / 2, top + margin * 2 + row_height * 1.5, text="取消选择",
+            fill="#f0f0f0", font=("TkDefaultFont", 10),
+            tags=(*common, "region_clear_menu_cancel"),
+        )
+        self.region_clear_menu_items = {"remove": remove_text, "cancel": cancel_text}
+        self.region_clear_menu_actions = {
+            remove_box: "remove", remove_text: "remove",
+            cancel_box: "cancel", cancel_text: "cancel",
+        }
+        self.status.set("区域已选中：点击面板“移除所有”，或点“取消选择”")
+
+    def _region_clear_menu_action_at(self, event) -> str | None:
+        """Return the canvas-palette action under a real left-click, if any."""
+        if not self.region_clear_menu_actions:
+            return None
+        try:
+            items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        except tk.TclError:
+            return None
+        for item in reversed(items):
+            action = self.region_clear_menu_actions.get(item)
+            if action is not None:
+                return action
+        return None
+
+    def _cancel_region_clear(self, status: str | None = None, *, clear_selection: bool = False) -> None:
+        """Cancel only an in-progress drag, optionally also clearing its marquee."""
+        active = self.region_clear_start is not None
+        if active and self.region_clear_item is not None:
+            self.canvas.delete(self.region_clear_item)
+            self.region_clear_item = None
+        self.region_clear_start = None
+        self.region_clear_press_object = None
+        self.region_clear_press_canvas = None
+        self.region_clear_dragged = False
+        if clear_selection:
+            self._clear_region_clear_selection()
+        self._release_canvas_gesture_grab()
+        if active and status:
+            self.status.set(status)
+        self._update_brush_cursor()
+
+    def _region_clear_focus_out(self, event) -> None:
+        if self.region_clear_start is not None and event.widget in {self, self.canvas}:
+            self._cancel_region_clear("已取消区域清理")
+
+    def _canvas_gesture_focus_out(self, event) -> None:
+        """A lost pointer release must never leave the canvas holding Tk input."""
+        if event.widget not in {self, self.canvas}:
+            return
+        if self.active_selected_mask is not None:
+            self._finish_selected_mask_stroke()
+            self.status.set("已取消当前蒙版笔画")
+        elif self.active_points:
+            self._clear_transient_canvas_capture()
+            self.status.set("已取消当前蒙版笔画")
+        self._release_canvas_gesture_grab()
+
+    def _region_clear_display_point(self, event) -> tuple[float, float] | None:
+        x0, y0, x1, y1 = self.display_box
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return (
+            float(np.clip(event.x, x0, x1)),
+            float(np.clip(event.y, y0, y1)),
+        )
+
+    def _start_region_clear(self, event) -> str:
+        if self.view_mode.get() not in {"blend", "labeled"} or self.preview_base is None:
+            self.status.set("区域清理仅在显示融合或显示来源画布可用")
+            return "break"
+        x0, y0, x1, y1 = self.display_box
+        if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
+            return "break"
+        point = self._event_normalized(event)
+        if point is None:
+            return "break"
+        self._cancel_deferred_full_preview_work()
+        self._cancel_region_clear()
+        self._clear_region_clear_selection()
+        self.region_clear_start = point
+        self.region_clear_selection = (*point, *point)
+        self.region_clear_press_canvas = (float(event.x), float(event.y))
+        self.region_clear_dragged = False
+        reference = self._find_object_near(event.x, event.y)
+        self.region_clear_press_object = (
+            reference if (self.view_mode.get() == "blend" and reference is not None
+                          and self._object_has_final_alpha_at_event(reference, event)) else None
+        )
+        self._draw_region_clear_selection()
+        try:
+            self.canvas.grab_set()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _move_region_clear(self, event) -> str:
+        if self.region_clear_start is None:
+            return "break"
+        point = self._event_normalized(event)
+        if point is not None:
+            press = self.region_clear_press_canvas
+            if press is not None and np.hypot(float(event.x) - press[0], float(event.y) - press[1]) > 3.0:
+                self.region_clear_dragged = True
+            self.region_clear_selection = (*self.region_clear_start, *point)
+            self._draw_region_clear_selection()
+        return "break"
+
+    def _draw_region_clear_selection(self) -> None:
+        """Restore the normalized marquee after every canvas image redraw."""
+        selection = self.region_clear_selection
+        if selection is None:
+            return
+        x0, y0, x1, y1 = self.display_box
+        left, top, right, bottom = selection
+        coords = (
+            x0 + left * (x1 - x0), y0 + top * (y1 - y0),
+            x0 + right * (x1 - x0), y0 + bottom * (y1 - y0),
+        )
+        if self.region_clear_item is not None:
+            try:
+                if self.canvas.type(self.region_clear_item):
+                    self.canvas.coords(self.region_clear_item, *coords)
+                    return
+            except tk.TclError:
+                pass
+        self.region_clear_item = self.canvas.create_rectangle(
+            *coords, outline="#ffb35c", width=2, dash=(5, 3),
+            tags=("region_clear",),
+        )
+
+    def _region_clear_image_box(
+        self, first: tuple[float, float], second: tuple[float, float],
+    ) -> tuple[int, int, int, int] | None:
+        x0, y0, x1, y1 = self.display_box
+        if x1 <= x0 or y1 <= y0 or self.preview_base is None:
+            return None
+        height, width = self.preview_base.shape[:2]
+        left, right = sorted((first[0], second[0]))
+        top, bottom = sorted((first[1], second[1]))
+        ix0 = int(np.clip(np.floor((left - x0) * width / (x1 - x0)), 0, width))
+        iy0 = int(np.clip(np.floor((top - y0) * height / (y1 - y0)), 0, height))
+        ix1 = int(np.clip(np.ceil((right - x0) * width / (x1 - x0)), 0, width))
+        iy1 = int(np.clip(np.ceil((bottom - y0) * height / (y1 - y0)), 0, height))
+        return (ix0, iy0, ix1, iy1) if ix1 > ix0 and iy1 > iy0 else None
+
+    def _selected_region_image_box(self) -> tuple[int, int, int, int] | None:
+        selection = self.region_clear_selection
+        if selection is None or self.preview_base is None:
+            return None
+        left, top, right, bottom = selection
+        height, width = self.preview_base.shape[:2]
+        x0, x1 = sorted((left, right))
+        y0, y1 = sorted((top, bottom))
+        ix0 = int(np.clip(np.floor(x0 * width), 0, width))
+        iy0 = int(np.clip(np.floor(y0 * height), 0, height))
+        ix1 = int(np.clip(np.ceil(x1 * width), 0, width))
+        iy1 = int(np.clip(np.ceil(y1 * height), 0, height))
+        return (ix0, iy0, ix1, iy1) if ix1 > ix0 and iy1 > iy0 else None
+
+    def _region_clear_contains_event(self, event) -> bool:
+        selection = self.region_clear_selection
+        point = self._event_normalized(event)
+        if selection is None or point is None:
+            return False
+        left, top, right, bottom = selection
+        return min(left, right) <= point[0] <= max(left, right) and min(top, bottom) <= point[1] <= max(top, bottom)
+
+    def _object_has_final_alpha_at_event(self, reference: tuple[str, int], event) -> bool:
+        """Check the displayed object's effective alpha at one canvas point.
+
+        Geometry hit testing intentionally has a generous tolerance for thin
+        trails.  When the bulk rectangle tool is armed, do not let that broad
+        tolerance steal a click in a spot that a later eraser has made empty.
+        """
+        if self.preview_base is None:
+            return False
+        point = self._event_normalized(event)
+        if point is None:
+            return False
+        height, width = self.preview_base.shape[:2]
+        px = int(np.clip(np.floor(point[0] * width), 0, width - 1))
+        py = int(np.clip(np.floor(point[1] * height), 0, height - 1))
+        return any(
+            (key, index) == reference
+            for key, index, _members in self._region_clear_hit_objects((px, py, px + 1, py + 1))
+        )
+
+    def _region_clear_hit_objects(
+        self, selection: tuple[int, int, int, int],
+    ) -> list[tuple[str, int, list[int]]]:
+        """Find whole logical objects whose final transformed alpha hits selection."""
+        if self.preview_base is None:
+            return []
+        sx0, sy0, sx1, sy1 = selection
+        source_plane = self.preview_base[:, :, 0]
+        auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+        hits = []
+        for key, index in self._editable_object_refs():
+            values = self.strokes.get(key, [])
+            members = self._group_member_indices((key, index))
+            if not members:
+                continue
+            try:
+                # Region hit testing only consumes alpha.  Star removal changes
+                # source pixels, and passing the one-channel base plane to
+                # that optional color operation is both unnecessary and
+                # invalid for a hit test.
+                preview_values = [replace(
+                    self._preview_clone(item, self._object_canvas_width(key)), star_removal=0.0,
+                ) for item in values]
+            except Exception:
+                continue
+            transformed = transformed_group_crop(
+                source_plane, preview_values, members, fast=True, auto_optimize=auto_enabled,
+            )
+            if transformed is None:
+                continue
+            _patch, alpha, _validity, (mx0, my0, mx1, my1) = transformed
+            # Old projects can contain an ungrouped chronological eraser.  The
+            # compositor applies every such *later* eraser to this object, but
+            # ``transformed_group_crop`` only sees the explicit group members.
+            # Reproduce that final-alpha rule here so an erased-away spot does
+            # not count as a region-clear hit.
+            later_erasers = [
+                replace(preview_values[position], erase=False,
+                        points=preview_values[position].points.copy())
+                for position in range(index + 1, len(preview_values))
+                if preview_values[position].erase and preview_values[position].group_id is None
+            ]
+            if later_erasers:
+                erased = build_mask_crop(later_erasers, source_plane.shape[1], source_plane.shape[0])
+                if erased is not None:
+                    erase_alpha, (ex0, ey0, ex1, ey1) = erased
+                    ox0, oy0 = max(mx0, ex0), max(my0, ey0)
+                    ox1, oy1 = min(mx1, ex1), min(my1, ey1)
+                    if ox1 > ox0 and oy1 > oy0:
+                        alpha = alpha.copy()
+                        alpha[oy0-my0:oy1-my0, ox0-mx0:ox1-mx0] *= 1.0 - erase_alpha[
+                            oy0-ey0:oy1-ey0,
+                            ox0-ex0:ox1-ex0,
+                        ]
+            ix0, iy0 = max(sx0, mx0), max(sy0, my0)
+            ix1, iy1 = min(sx1, mx1), min(sy1, my1)
+            if alpha is not None and ix1 > ix0 and iy1 > iy0 and np.any(
+                alpha[iy0-my0:iy1-my0, ix0-mx0:ix1-mx0] > 0.001
+            ):
+                hits.append((key, index, members))
+        return hits
+
+    def _region_clear_hit_candidates(
+        self, selection: tuple[int, int, int, int],
+    ) -> dict[str, set[int]]:
+        """Find uncommitted candidates in every photo by their actual alpha."""
+        if self.preview_base is None:
+            return {}
+        sx0, sy0, sx1, sy1 = selection
+        source_plane = self.preview_base[:, :, 0]
+        auto_enabled = bool(self.adjustment_defaults.get("auto_optimize", True))
+        hits: dict[str, set[int]] = {}
+        for key, candidates in self.candidates.items():
+            try:
+                preview_values = [self._preview_clone(item, self._object_canvas_width(key)) for item in candidates]
+            except Exception:
+                continue
+            # A pool entry belonging to a committed meteor is not a separate
+            # candidate-only object.  Its fate follows that meteor's final
+            # alpha (including later legacy erasers) through
+            # ``_region_clear_hit_objects``.  Testing it independently would
+            # resurrect an erased-away accepted candidate as a false hit.
+            committed = [
+                stroke for stroke in self.strokes.get(key, [])
+                if stroke.points and not stroke.erase
+            ]
+            for index, candidate in enumerate(preview_values):
+                if candidate.erase or not candidate.points:
+                    continue
+                if any(
+                    candidate.auto_score == stroke.auto_score
+                    and candidate.points == stroke.points
+                    for stroke in committed
+                ):
+                    continue
+                transformed = transformed_group_crop(
+                    source_plane, preview_values, [index], fast=True, auto_optimize=auto_enabled,
+                )
+                if transformed is None:
+                    continue
+                _patch, alpha, _validity, (mx0, my0, mx1, my1) = transformed
+                ix0, iy0 = max(sx0, mx0), max(sy0, my0)
+                ix1, iy1 = min(sx1, mx1), min(sy1, my1)
+                if ix1 > ix0 and iy1 > iy0 and np.any(
+                    alpha[iy0-my0:iy1-my0, ix0-mx0:ix1-mx0] > 0.001
+                ):
+                    hits.setdefault(key, set()).add(index)
+        return hits
+
+    def _finish_region_clear(self, event) -> str:
+        first = self.region_clear_start
+        point = self._event_normalized(event)
+        if first is None or point is None:
+            self._cancel_region_clear()
+            return "break"
+        press = self.region_clear_press_canvas
+        moved = self.region_clear_dragged or (
+            press is not None and np.hypot(float(event.x) - press[0], float(event.y) - press[1]) > 3.0
+        )
+        pressed_object = self.region_clear_press_object
+        self.region_clear_start = None
+        self.region_clear_press_canvas = None
+        self.region_clear_press_object = None
+        self.region_clear_dragged = False
+        if not moved and pressed_object is not None:
+            released_object = self._find_object_near(event.x, event.y)
+            if (released_object == pressed_object
+                    and self._object_has_final_alpha_at_event(pressed_object, event)):
+                self._clear_region_clear_selection()
+                self._release_canvas_gesture_grab()
+                self.selected_canvas_tool.set(self.edit_mode.get())
+                self._select_blend_object(pressed_object)
+                self.status.set("已选中流星；可用画笔或橡皮擦直接编辑")
+                return "break"
+        if not moved:
+            self._clear_region_clear_selection()
+            self._release_canvas_gesture_grab()
+            self.status.set("此处没有可选流星")
+            return "break"
+        self.region_clear_selection = (*first, *point)
+        self._release_canvas_gesture_grab()
+        selection = self._selected_region_image_box()
+        if selection is None:
+            self._clear_region_clear_selection("区域选择无效：请拖出一个区域")
+            return "break"
+        self._draw_region_clear_selection()
+        self.status.set("已选择区域，在选框内右键可移除所有")
+        self._update_brush_cursor()
+        return "break"
+
+    def _remove_selected_region_meteors(self) -> None:
+        """Commit the explicit region-menu action, never the drag gesture."""
+        selection = self._selected_region_image_box()
+        if selection is None:
+            self.status.set("区域选择无效；项目未修改")
+            return
+        hits = self._region_clear_hit_objects(selection)
+        candidate_hits = self._region_clear_hit_candidates(selection)
+        if not hits and not candidate_hits:
+            self.status.set("区域清理未命中流星；项目未修改")
+            return
+        self._clear_region_clear_selection()
+        self._commit_region_clear(hits, candidate_hits)
+
+    def _commit_region_clear(
+        self, hits: list[tuple[str, int, list[int]]], candidate_hits: dict[str, set[int]] | None = None,
+    ) -> None:
+        """Delete all hit logical meteors as one cross-photo history action."""
+        by_key: dict[str, list[tuple[int, list[int]]]] = {}
+        for key, index, members in hits:
+            by_key.setdefault(key, []).append((index, members))
+        states: dict[str, dict[str, list[Stroke]]] = {}
+        roi_specs: list[tuple[tuple[str, int], list[Stroke], list[Stroke]]] = []
+        candidate_hits = candidate_hits or {}
+        for key in set(by_key) | set(candidate_hits):
+            objects = by_key.get(key, [])
+            before_strokes = self._clone_strokes(self.strokes.get(key, []))
+            before_candidates = self._clone_strokes(self.candidates.get(key, []))
+            removed_indices = {member for _index, members in objects for member in members}
+            removed_positive = [
+                before_strokes[position] for position in sorted(removed_indices)
+                if not before_strokes[position].erase and before_strokes[position].points
+            ]
+            if not removed_positive and not candidate_hits.get(key):
+                continue
+            # Keep candidate behaviour identical to direct object deletion:
+            # a locked/accepted candidate disappears with its meteor and is
+            # restored by the same atomic undo payload.
+            consumed_candidates: set[int] = set()
+            for stroke in removed_positive:
+                matching = next((
+                    position for position, candidate in enumerate(before_candidates)
+                    if position not in consumed_candidates
+                    and candidate.auto_score == stroke.auto_score
+                    and candidate.points == stroke.points
+                ), None)
+                if matching is not None:
+                    consumed_candidates.add(matching)
+            consumed_candidates.update(candidate_hits.get(key, set()))
+            after_strokes = [
+                stroke for position, stroke in enumerate(before_strokes)
+                if position not in removed_indices
+            ]
+            after_candidates = [
+                candidate for position, candidate in enumerate(before_candidates)
+                if position not in consumed_candidates
+            ]
+            self.strokes[key] = self._clone_strokes(after_strokes)
+            self.candidates[key] = self._clone_strokes(after_candidates)
+            states[key] = {
+                "before_strokes": before_strokes,
+                "after_strokes": self._clone_strokes(after_strokes),
+                "before_candidates": before_candidates,
+                "after_candidates": self._clone_strokes(after_candidates),
+            }
+            for index, members in objects:
+                object_before = [
+                    before_strokes[position] for position in members
+                    if not before_strokes[position].erase and before_strokes[position].points
+                ]
+                if object_before:
+                    roi_specs.append(((key, index), self._clone_strokes(object_before), []))
+        if not states:
+            self.status.set("区域清理未命中流星；项目未修改")
+            return
+        anchor_key = self.last_edit_key or (str(self.current_path) if self.current_path else next(iter(states)))
+        payload = {"states": states, "roi_specs": roi_specs}
+        self._record_edit(anchor_key, ("batch_region_delete", 0, payload))
+        # Only the anchor owns this global history action, but a state change
+        # in another photo invalidates any redo branch that belonged to it.
+        for key in states:
+            if key != anchor_key:
+                self.edit_redo.pop(key, None)
+            self._update_tree_status_for_key(key)
+            self._update_candidate_summary(key)
+        if self.selected_object is not None and self.selected_object[0] in states:
+            self._clear_object_selection()
+        queued = self._queue_region_clear_roi(roi_specs)
+        count = len(hits)
+        self.status.set(
+            f"已区域清理 {count} 颗流星/候选；正在精算局部像素，可撤销"
+            if queued else f"已区域清理 {count} 颗流星/候选；局部预览尚未就绪，可撤销"
+        )
+
+    def _queue_region_clear_roi(
+        self, specs: list[tuple[tuple[str, int], list[Stroke], list[Stroke]]],
+    ) -> bool:
+        """Run one compact delete ROI at a time for a cross-photo operation."""
+        self.background_tasks.cancel("object_roi")
+        self.object_roi_pending_boxes = []
+        self.object_roi_recompute_full_boxes = []
+        self.region_clear_roi_queue = [
+            (reference, self._clone_strokes(removed), self._clone_strokes(added))
+            for reference, removed, added in specs
+        ]
+        self._cancel_deferred_full_preview_work()
+        return self._start_next_region_clear_roi()
+
+    def _start_next_region_clear_roi(self) -> bool:
+        while self.region_clear_roi_queue:
+            reference, removed, added = self.region_clear_roi_queue.pop(0)
+            self.region_clear_roi_scheduling = True
+            try:
+                queued = self._schedule_deleted_object_roi(reference, removed, added)
+            finally:
+                self.region_clear_roi_scheduling = False
+            if not queued:
+                continue
+            if self.object_roi_pending_boxes:
+                return True
+        # All selected objects were outside the visible canvas, or every
+        # compact patch has completed.  Metadata is already final either way.
+        self.global_preview_signature = self._global_preview_state_signature()
+        self.exact_preview_signature = self._exact_preview_state_signature()
+        return True
 
     @staticmethod
     def _point_segment_distance(
@@ -8887,9 +9370,28 @@ F1：显示本快捷键表""")
 
     def _show_mask_menu(self, event):
         if self.view_mode.get() in {"blend", "labeled"}:
+            # A completed marquee owns right-clicks inside itself even if a
+            # preceding click changed the active canvas tool.  The marquee is
+            # a pending, non-destructive selection until its canvas command
+            # is explicitly clicked.
+            if (self.region_clear_selection is not None
+                    and self._region_clear_contains_event(event)):
+                self._show_region_clear_popup(event)
+                return "break"
             reference = self._find_object_near(event.x, event.y)
             if reference is not None:
+                previous_selection = self.selected_object
                 self.selected_object = reference
+                if (self.view_mode.get() == "blend" and previous_selection != reference
+                        and self.selected_canvas_tool.get() in {"move", "region_clear"}):
+                    if self.selected_canvas_tool.get() == "region_clear":
+                        self._cancel_region_clear(clear_selection=True)
+                    self.selected_canvas_tool.set(self.edit_mode.get())
+                elif previous_selection != reference and self.selected_canvas_tool.get() == "move":
+                    self.selected_canvas_tool.set(self.edit_mode.get())
+                self._draw_selected_object_overlay()
+                if self.view_mode.get() == "blend" and hasattr(self, "control_notebook"):
+                    self.control_notebook.select(self.selected_tools_tab)
             if self._selected_stroke() is None:
                 self.status.set("此处附近没有可编辑的流星")
                 self._draw_selected_object_overlay()
@@ -9003,6 +9505,12 @@ F1：显示本快捷键表""")
             return "续接橡皮擦修改" if payload[1].erase else "续接画笔蒙版"
         if kind == "batch_source":
             return "切换本图全部流星来源"
+        if kind == "batch_region_delete":
+            return "区域清理流星"
+        if kind == "batch_remeasure_masks":
+            return "重算自动蒙版宽度"
+        if kind == "batch_adjust":
+            return "批量调整（当前筛选）"
         if kind in {"group_add", "group_edit"}:
             return "补画同一颗流星" if kind == "group_add" else "续接同一颗流星"
         if kind == "group_transform":
@@ -9107,14 +9615,27 @@ F1：显示本快捷键表""")
         if target == current:
             return
         before_state = self._clone_strokes(self.strokes.get(key, []))
+        region_specs: list[tuple[tuple[str, int], list[Stroke], list[Stroke]]] = []
+        region_keys: set[str] = set()
         self.history_batch_navigation = True
         try:
             while len(self.edit_history.get(key, [])) > target:
+                action = self.edit_history[key][-1]
+                if action[0] == "batch_region_delete":
+                    region_specs.extend(
+                        (reference, added, removed)
+                        for reference, removed, added in action[2].get("roi_specs", [])
+                    )
+                    region_keys.update(action[2].get("states", {}))
                 before = len(self.edit_history.get(key, []))
                 self.undo_stroke()
                 if len(self.edit_history.get(key, [])) >= before:
                     break
             while len(self.edit_history.get(key, [])) < target and self.edit_redo.get(key):
+                action = self.edit_redo[key][-1]
+                if action[0] == "batch_region_delete":
+                    region_specs.extend(action[2].get("roi_specs", []))
+                    region_keys.update(action[2].get("states", {}))
                 before = len(self.edit_history.get(key, []))
                 self.redo_stroke()
                 if len(self.edit_history.get(key, [])) <= before:
@@ -9129,6 +9650,12 @@ F1：显示本快捷键表""")
         local_updated = self._commit_history_action_locally(
             key, ("detect", 0, (before_state, after_state)), undo=False,
         )
+        if region_specs:
+            region_updated = self._queue_region_clear_roi(region_specs)
+            local_updated = local_updated or region_updated
+            for affected_key in region_keys:
+                self._update_tree_status_for_key(affected_key)
+                self._update_candidate_summary(affected_key)
         self._refresh_history_ui(key)
         self._schedule_autosave()
         self.status.set(
@@ -9320,7 +9847,8 @@ F1：显示本快捷键表""")
                 self._record_edit(object_key, ("transform", index, (before, after)))
             if incremental is not None:
                 self._commit_incremental_global_preview(
-                    incremental, validate=False, dirty_box=self.last_incremental_box
+                    incremental, validate=False, realtime=self.view_mode.get() == "blend",
+                    dirty_box=self.last_incremental_box
                 )
             else:
                 self._invalidate_global_preview()
@@ -9369,12 +9897,12 @@ F1：显示本快捷键表""")
     def _start_selected_mask_stroke(self, event) -> str:
         if self.preview_base is None or self._selected_stroke() is None:
             return "break"
-        self.background_tasks.cancel("object_roi")
-        self.object_roi_pending_boxes = []
-        self.object_roi_reference = None
+        # Let a completed previous brush patch publish while the next stroke is
+        # being drawn.  Its successor replaces the worker on release and keeps
+        # the accumulated boxes, so rapid strokes cannot lose an earlier ROI.
         self._cancel_deferred_full_preview_work()
         if self.active_points:
-            self._commit_selected_mask_stroke()
+            self._commit_selected_mask_capture_safely()
         if self.alt_previous_mode is not None and not self._alt_held(event):
             self._restore_alt_tool()
         point = self._event_normalized(event)
@@ -9405,11 +9933,7 @@ F1：显示本快捷键表""")
         self.active_tool_width = 0
         self.active_tool_feather = 0
         self.active_shift_line = False
-        try:
-            if self.canvas.grab_current() is self.canvas:
-                self.canvas.grab_release()
-        except tk.TclError:
-            pass
+        self._release_canvas_gesture_grab()
         self._update_brush_cursor()
 
     def _commit_selected_mask_stroke(self) -> bool:
@@ -9461,8 +9985,16 @@ F1：显示本快捷键表""")
             source_plane, preview_values, members, fast=True,
             auto_optimize=bool(self.adjustment_defaults.get("auto_optimize", True)),
         )
+        # ``transformed_object_crop`` deliberately returns an empty alpha for
+        # an eraser: that is right for composition, but wrong for this
+        # geometric admission check.  Test the eraser's positive brush shape
+        # against the selected object's effective alpha, then append the
+        # original ``erase=True`` candidate so its chronological erase
+        # semantics are retained.
         proposed = transformed_object_crop(
-            source_plane, self._preview_clone(candidate, width), fast=True,
+            source_plane,
+            self._preview_clone(replace(candidate, erase=False), width),
+            fast=True,
         )
         connected = False
         if current is not None and proposed is not None:
@@ -9499,19 +10031,33 @@ F1：显示本快捷键表""")
             member.group_axis_angle = axis_angle
         values.append(candidate)
         new_group = [values[i] for i in members] + [candidate]
+        self._record_edit(key, ("group_add", 0, (before, self._clone_strokes(values))))
+        self._finish_selected_mask_stroke()
+        self._update_tree_status_for_key(key)
+        self.show_mask.set(True)
+        # Compositing a 6M+ preview ROI synchronously here froze Tk for seconds
+        # when a transformed meteor spanned much of the canvas.  The edit is
+        # already atomically recorded; refine just its old/new footprint in the
+        # existing object ROI worker.
+        if self.preview_base.size > 6_000_000:
+            queued = self._schedule_group_mask_stroke_roi(reference, old_group, new_group)
+            self.status.set(
+                ("已补画所选流星蒙版；正在精算局部像素…" if not candidate.erase
+                 else "已擦除所选流星蒙版；正在精算局部像素…")
+                if queued else
+                ("蒙版已保存；局部预览尚未就绪，请用 F5 刷新完整融合预览" if not candidate.erase
+                 else "橡皮擦已保存；局部预览尚未就绪，请用 F5 刷新完整融合预览")
+            )
+            return True
         incremental = self._incremental_recomposed_object_image(
             reference, old_group[0], include_selected=True,
             before_strokes=old_group, after_strokes=new_group,
         )
         if incremental is None:
-            values[:] = before
-            self._finish_selected_mask_stroke()
-            self.status.set("局部预览暂不可用；蒙版未修改")
-            return False
-        self._record_edit(key, ("group_add", 0, (before, self._clone_strokes(values))))
-        self._finish_selected_mask_stroke()
-        self._update_tree_status_for_key(key)
-        self.show_mask.set(True)
+            # The stroke remains in history/project state.  A cache miss must
+            # never undo a user edit nor start a full recomposition on Tk.
+            self.status.set("蒙版已保存；局部预览尚未就绪，请用 F5 刷新完整融合预览")
+            return True
         self._commit_incremental_global_preview(
             incremental, validate=False, dirty_box=self.last_incremental_box,
         )
@@ -9521,13 +10067,33 @@ F1：显示本快捷键表""")
     def _stroke_start(self, event) -> None:
         if self.size_drag is not None:
             return "break"
+        region_action = self._region_clear_menu_action_at(event)
+        if region_action == "remove":
+            self._close_region_clear_popup()
+            self._remove_selected_region_meteors()
+            return "break"
+        if region_action == "cancel":
+            self._clear_region_clear_selection("已取消区域选择")
+            return "break"
+        if self.region_clear_menu_items:
+            # A click beside the palette only dismisses it.  It must not begin
+            # another marquee or make any project change.
+            self._close_region_clear_popup()
+            return "break"
         self.canvas.focus_set()
+        self._sync_temporary_alt_from_pointer(event)
         if self.hand_tool.get() or self.space_pan_held:
             return self._canvas_pan_start_event(event, with_left=True)
         if sys.platform == "darwin" and (int(event.state) & 0x0004) and self._alt_held(event):
             return self._start_size_drag(event, button=1)
         if not self.current_path:
             return
+        if (self.selected_canvas_tool.get() == "region_clear"
+                and self.view_mode.get() in {"blend", "labeled"}):
+            # Do not decide between a rectangle and object editing until
+            # release.  Starting a marquee directly on a meteor must never
+            # turn its drag into a transform.
+            return self._start_region_clear(event)
         if self.view_mode.get() == "blend" and self.selected_object is not None:
             handle = self._object_handle_at(event.x, event.y)
             nearby = self._find_object_near(event.x, event.y)
@@ -9543,7 +10109,7 @@ F1：显示本快捷键表""")
         # previous mouse-up while the preview was repainting, never replace that
         # live stroke: commit it before beginning the next one.
         if getattr(self, "active_points", []):
-            self._commit_active_stroke()
+            self._commit_source_mask_capture_safely()
         # Alt/Option key-up can be swallowed by the OS menu/focus handling. If
         # the next mouse-down no longer carries Mod1, restore the visible tool
         # before deciding whether this stroke paints or erases.
@@ -9655,6 +10221,8 @@ F1：显示本快捷键表""")
             return self._move_size_drag(event)
         if getattr(self, "canvas_pan_with_left", False):
             return self._canvas_pan_move_event(event)
+        if self.region_clear_start is not None:
+            return self._move_region_clear(event)
         if self.object_drag_mode is not None:
             return self._object_pointer_move(event)
         if not self.active_points:
@@ -9682,11 +10250,46 @@ F1：显示本快捷键表""")
             self._draw_active_stroke()
         return "break"
 
+    def _commit_selected_mask_capture_safely(self) -> bool:
+        if self.active_selected_mask is None:
+            return False
+        selected_key = self.active_selected_mask[0]
+        snapshot = self._snapshot_canvas_edit_state(selected_key)
+        self._release_canvas_gesture_grab()
+        try:
+            return self._commit_selected_mask_stroke()
+        except Exception as error:
+            self._restore_canvas_edit_state(selected_key, snapshot)
+            self._discard_failed_canvas_roi()
+            self._report_canvas_commit_failure("所选流星蒙版", error)
+            return False
+        finally:
+            self._clear_transient_canvas_capture()
+
+    def _commit_source_mask_capture_safely(self) -> bool:
+        if not self.current_path:
+            self._clear_transient_canvas_capture()
+            return False
+        source_key = str(self.current_path)
+        snapshot = self._snapshot_canvas_edit_state(source_key)
+        self._release_canvas_gesture_grab()
+        try:
+            return self._commit_active_stroke()
+        except Exception as error:
+            self._restore_canvas_edit_state(source_key, snapshot)
+            self._discard_failed_canvas_roi()
+            self._report_canvas_commit_failure("蒙版笔画", error)
+            return False
+        finally:
+            self._clear_transient_canvas_capture()
+
     def _stroke_end(self, event) -> None:
         if self.size_drag is not None and self.size_drag[3] == 1:
             return self._release_size_drag(event, button=1)
         if getattr(self, "canvas_pan_with_left", False):
             return self._canvas_pan_end_event(event)
+        if self.region_clear_start is not None:
+            return self._finish_region_clear(event)
         if self.object_drag_mode is not None:
             return self._object_pointer_end(event)
         if self.active_selected_mask is not None:
@@ -9694,7 +10297,7 @@ F1：显示本快捷键表""")
             if point is not None and not self.active_shift_line and (
                     not self.active_points or point != self.active_points[-1]):
                 self.active_points.append(point)
-            self._commit_selected_mask_stroke()
+            self._commit_selected_mask_capture_safely()
             return "break"
         if not self.active_points or not self.current_path:
             return
@@ -9704,12 +10307,12 @@ F1：显示本快捷键表""")
                 self.active_points[-1] = point
             elif not self.active_points or np.hypot(point[0] - self.active_points[-1][0], point[1] - self.active_points[-1][1]) > 1e-6:
                 self.active_points.append(point)
-        self._commit_active_stroke()
+        self._commit_source_mask_capture_safely()
         return "break"
 
     def _global_pointer_release(self, event) -> None:
         """Finish a canvas gesture even when mouse-up lands outside the canvas."""
-        if (not self.active_points and self.object_drag_mode is None
+        if (not self.active_points and self.object_drag_mode is None and self.region_clear_start is None
                 and not getattr(self, "canvas_pan_with_left", False)):
             return
         proxy = type("CanvasReleaseEvent", (), {})()
@@ -9966,7 +10569,7 @@ F1：显示本快捷键表""")
                 if old != new and not old.erase and old.points
             ]
         if kind in {"group_add", "group_edit", "group_transform", "group_adjust", "group_delete"}:
-            before, after = payload
+            before, after = payload[:2]
             strokes = self._history_changed_strokes(before, after)
         elif kind in {"transform", "adjust", "source", "lock", "extend"}:
             before, after = payload
@@ -9976,7 +10579,10 @@ F1：显示本快捷键表""")
             )
             if current_index is None:
                 current_index = max(0, min(recorded_index, max(0, len(values) - 1)))
-            footprint = after if undo and kind == "extend" else before
+            # Recompose the previous displayed footprint. On undo that is
+            # the action's after-state, which may be the only visible side
+            # of an off-canvas transform.
+            footprint = after if undo else before
             return [((key, current_index), footprint, bool(values))]
         elif kind == "add":
             strokes = [payload]
@@ -10033,11 +10639,27 @@ F1：显示本快捷键表""")
         self, key: str, action: tuple[str, int, object], undo: bool,
     ) -> bool:
         """Update history pixels footprint-by-footprint without global workers."""
+        if action[0] == "batch_region_delete":
+            specs = action[2].get("roi_specs", [])
+            if undo:
+                specs = [(reference, added, removed) for reference, removed, added in specs]
+            return self._queue_region_clear_roi(specs)
+        if action[0] == "batch_remeasure_masks":
+            # A batch remeasure changes many independent corridors. Do one
+            # explicit refresh instead of pretending each changed object has a
+            # shared small ROI; deferred stale previews are cancelled first.
+            self._invalidate_global_preview()
+            self._render_preview()
+            return True
+        if action[0] == "batch_adjust":
+            self._cancel_deferred_full_preview_work()
+            self._draw_selected_object_overlay()
+            return True
         if action[0] == "group_lock":
             self._draw_selected_object_overlay()
             return True
         if action[0] in {"group_add", "group_edit", "group_transform", "group_adjust", "group_delete"}:
-            before, after = action[2]
+            before, after = action[2][:2]
             previous, current = (after, before) if undo else (before, after)
             changed = self._history_changed_strokes(previous, current)
             erased_groups = {item.group_id for item in changed if item.erase and item.group_id}
@@ -10048,7 +10670,23 @@ F1：显示本快捷键表""")
             footprint = (old_positive or new_positive)
             if not footprint:
                 return True
-            reference = (key, 0)
+            current_index = next(
+                (index for index, current_stroke in enumerate(self.strokes.get(key, []))
+                 if any(current_stroke == item for item in new_positive or old_positive)),
+                0,
+            )
+            reference = (key, current_index)
+            if action[0] == "group_delete" and self.view_mode.get() in {"blend", "labeled"}:
+                return self._schedule_deleted_object_roi(
+                    reference, old_positive, new_positive,
+                )
+            if (self.view_mode.get() in {"blend", "labeled"}
+                    and self.preview_base is not None and self.preview_base.size > 6_000_000):
+                # Undo/redo of a brush group must use the same deferred local
+                # transaction as the original paint/erase release.
+                return self._schedule_group_mask_stroke_roi(
+                    reference, old_positive, new_positive,
+                )
             image = self._incremental_recomposed_object_image(
                 reference, footprint[0], include_selected=True,
                 before_strokes=old_positive, after_strokes=new_positive,
@@ -10059,6 +10697,12 @@ F1：显示本快捷键表""")
                 image, validate=False, realtime=True, dirty_box=self.last_incremental_box,
             )
             return True
+        if action[0] in {"delete", "delete_object"} and self.view_mode.get() in {"blend", "labeled"}:
+            stroke = action[2][0] if action[0] == "delete_object" else action[2]
+            return self._schedule_deleted_object_roi(
+                (key, action[1]), [] if undo else [stroke],
+                [stroke] if undo else [],
+            )
         specs = self._history_action_local_specs(key, action, undo)
         if not specs:
             self._cancel_deferred_full_preview_work()
@@ -10084,6 +10728,8 @@ F1：显示本快捷键表""")
         return True
 
     def undo_stroke(self) -> None:
+        if self._undo_project_material_removal():
+            return
         if not self.current_path:
             return
         key = (
@@ -10108,7 +10754,21 @@ F1：显示本快捷键表""")
                 values.insert(min(index, len(values)), stroke)
                 pool = self.candidates.setdefault(key, [])
                 pool.insert(min(candidate_index, len(pool)), candidate)
-            elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_delete", "group_lock"}:
+            elif kind == "batch_region_delete":
+                for affected_key, state in payload["states"].items():
+                    self.strokes[affected_key] = self._clone_strokes(state["before_strokes"])
+                    self.candidates[affected_key] = self._clone_strokes(state["before_candidates"])
+            elif kind == "batch_remeasure_masks":
+                for affected_key, state in payload["states"].items():
+                    self.strokes[affected_key] = self._clone_strokes(state["before_strokes"])
+            elif kind == "batch_adjust":
+                for affected_key, state in payload["states"].items():
+                    self.strokes[affected_key] = self._clone_strokes(state["before_strokes"])
+            elif kind == "group_delete":
+                values[:] = self._clone_strokes(payload[0])
+                if len(payload) > 2:
+                    self.candidates[key] = self._clone_strokes(payload[2])
+            elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_lock"}:
                 before, _after = payload
                 values[:] = self._clone_strokes(before)
             elif kind in {"transform", "adjust", "source", "lock", "extend"}:
@@ -10145,12 +10805,22 @@ F1：显示本快捷键表""")
         if self.history_batch_navigation:
             return
         self._restore_shift_anchor()
-        self._update_tree_status_for_key(key)
+        if kind in {"batch_region_delete", "batch_remeasure_masks", "batch_adjust"}:
+            for affected_key in payload["states"]:
+                self._update_tree_status_for_key(affected_key)
+                if kind == "batch_region_delete":
+                    self._update_candidate_summary(affected_key)
+            if kind != "batch_adjust" and self.selected_object is not None and self.selected_object[0] in payload["states"]:
+                self._clear_object_selection()
+        else:
+            self._update_tree_status_for_key(key)
         if self.selected_object is not None and self.selected_object[0] == key:
             self._load_selected_object_adjustments()
         local_updated = self._commit_history_action_locally(key, action, undo=True)
+        asynchronous_delete = kind in {"delete", "delete_object", "group_delete", "batch_region_delete"} and self.view_mode.get() in {"blend", "labeled"}
         self.status.set(
-            "撤销完成：蒙版与流星像素已局部同步更新；未启动全部融合"
+            ("撤销完成：正在精算流星局部像素；未启动全部融合" if asynchronous_delete else
+             "撤销完成：蒙版与流星像素已局部同步更新；未启动全部融合")
             if local_updated else
             "撤销完成：像素局部缓存暂不可用；已阻止全部融合重建"
         )
@@ -10158,6 +10828,8 @@ F1：显示本快捷键表""")
         self._schedule_autosave()
 
     def redo_stroke(self) -> None:
+        if self._redo_project_material_removal():
+            return
         if not self.current_path:
             return
         key = (
@@ -10186,7 +10858,21 @@ F1：显示本快捷键表""")
             pool = self.candidates.get(key, [])
             if candidate in pool:
                 pool.remove(candidate)
-        elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_delete", "group_lock"}:
+        elif kind == "batch_region_delete":
+            for affected_key, state in payload["states"].items():
+                self.strokes[affected_key] = self._clone_strokes(state["after_strokes"])
+                self.candidates[affected_key] = self._clone_strokes(state["after_candidates"])
+        elif kind == "batch_remeasure_masks":
+            for affected_key, state in payload["states"].items():
+                self.strokes[affected_key] = self._clone_strokes(state["after_strokes"])
+        elif kind == "batch_adjust":
+            for affected_key, state in payload["states"].items():
+                self.strokes[affected_key] = self._clone_strokes(state["after_strokes"])
+        elif kind == "group_delete":
+            values[:] = self._clone_strokes(payload[1])
+            if len(payload) > 2:
+                self.candidates[key] = self._clone_strokes(payload[3])
+        elif kind in {"clear", "detect", "group_add", "group_edit", "group_transform", "group_adjust", "group_lock"}:
             _before, after = payload
             values[:] = self._clone_strokes(after)
         elif kind in {"transform", "adjust", "source", "lock", "extend"}:
@@ -10220,12 +10906,22 @@ F1：显示本快捷键表""")
         if self.history_batch_navigation:
             return
         self._restore_shift_anchor()
-        self._update_tree_status_for_key(key)
+        if kind in {"batch_region_delete", "batch_remeasure_masks", "batch_adjust"}:
+            for affected_key in payload["states"]:
+                self._update_tree_status_for_key(affected_key)
+                if kind == "batch_region_delete":
+                    self._update_candidate_summary(affected_key)
+            if kind != "batch_adjust" and self.selected_object is not None and self.selected_object[0] in payload["states"]:
+                self._clear_object_selection()
+        else:
+            self._update_tree_status_for_key(key)
         if self.selected_object is not None and self.selected_object[0] == key:
             self._load_selected_object_adjustments()
         local_updated = self._commit_history_action_locally(key, action, undo=False)
+        asynchronous_delete = kind in {"delete", "delete_object", "group_delete", "batch_region_delete"} and self.view_mode.get() in {"blend", "labeled"}
         self.status.set(
-            "重做完成：蒙版与流星像素已局部同步更新；未启动全部融合"
+            ("重做完成：正在精算流星局部像素；未启动全部融合" if asynchronous_delete else
+             "重做完成：蒙版与流星像素已局部同步更新；未启动全部融合")
             if local_updated else
             "重做完成：像素局部缓存暂不可用；已阻止全部融合重建"
         )
@@ -10244,6 +10940,16 @@ F1：显示本快捷键表""")
             self.shift_anchors.pop(key, None)
 
     def _cancel_active_stroke(self):
+        if self.region_clear_menu_items:
+            # Escape closes only the in-canvas action palette.  Keep the
+            # completed marquee available so no selection is lost before an
+            # explicit remove/cancel choice.
+            self._close_region_clear_popup()
+            self.status.set("已关闭区域操作面板")
+            return "break"
+        if self.region_clear_start is not None or self.region_clear_selection is not None:
+            self._cancel_region_clear("已取消区域清理", clear_selection=True)
+            return "break"
         if self.size_drag is not None:
             self._finish_size_drag(cancel=True)
             return "break"
@@ -10325,6 +11031,11 @@ F1：显示本快捷键表""")
         self._update_tree_status_for_key(str(self.current_path))
 
     def _update_tree_status_for_key(self, key: str) -> None:
+        if hasattr(self, "material_list"):
+            # MaterialList owns the visible status cell. Its targeted refresh
+            # computes the logical group count and updates that row once.
+            self.material_list.refresh(key)
+            return
         for index, path in enumerate(self.files):
             if str(path) == key and self.tree.exists(str(index)):
                 meteors = []
@@ -10343,8 +11054,6 @@ F1：显示本快捷键表""")
                     if meteors and original else (str(len(meteors)) if meteors else "—")
                 )
                 self.tree.set(str(index), "status", detail)
-        if hasattr(self, "material_list"):
-            self.material_list.refresh(key)
 
     def _setup_autosave(self) -> None:
         variables = (
@@ -10370,6 +11079,10 @@ F1：显示本快捷键表""")
         return {
             "version": PROJECT_VERSION,
             "source_dir": self.source_dir.get(),
+            "screening_source_paths": list(self.screening_source_paths),
+            "explicit_source_paths": bool(getattr(self, 'explicit_source_paths', False)),
+            "explicit_source_root": str(getattr(self, 'explicit_source_root', '')),
+            "screening_reviews": dict(self.screening_reviews),
             "base_dir": self.base_dir.get(),
             "base_files": [str(path) for path in self.selected_base_files],
             "output_dir": self.output_dir.get(),
@@ -10403,6 +11116,11 @@ F1：显示本快捷键表""")
             "alignment_statuses": {
                 key: value for key, value in self.alignment_statuses.items() if key in active
             },
+            "material_color_tags": {
+                key: value for key, value in self.material_color_tags.items()
+                if key in active and value in {"red", "orange", "yellow", "green", "blue", "purple"}
+            },
+            "removed_materials": sorted(self.removed_materials),
             "candidates": {
                 key: [asdict(item) for item in value]
                 for key, value in self.candidates.items() if key in active
@@ -10416,15 +11134,36 @@ F1：显示本快捷键表""")
     def _apply_project_data(self, data: dict) -> None:
         self._canvas_pan_end_event()
         self.space_pan_held = False
+        # A project switch owns the autosave barrier for its whole transition.
+        # Do not unconditionally re-enable writes midway through loading: a
+        # variable trace from the workspace can otherwise save a half-loaded
+        # project under whichever project path happened to be active.
+        previous_autosave_suspension = self.autosave_suspended
         self.autosave_suspended = True
         self.loading_adjustments = True
         try:
+            self.unaligned_migrated_auto_count = 0
             self._clear_object_selection()
             self.last_edit_key = None
             self.current_path = None
             self.preview_source = None
             self.preview_base = None
             self.source_dir.set(data.get("source_dir", ""))
+            self.screening_source_paths = [str(path) for path in data.get("screening_source_paths", [])]
+            self.explicit_source_paths = bool(data.get('explicit_source_paths', False))
+            self.explicit_source_root = str(data.get('explicit_source_root', ''))
+            self.screening_reviews = dict(data.get("screening_reviews", {}))
+            self.pending_screening_summary.set(
+                f"已带入 {len(self.screening_source_paths)} 张（含自动保留）；选择干净底图后扫描。"
+                if self.screening_source_paths else ""
+            )
+            if self.screening_source_paths:
+                self.pending_summary_slot.grid()
+            else:
+                self.pending_summary_slot.grid_remove()
+            self.removed_materials = {str(key) for key in data.get("removed_materials", [])}
+            self.project_remove_undo.clear()
+            self.project_remove_redo.clear()
             self.base_dir.set(data.get("base_dir", ""))
             saved_base = Path(data.get("base_dir", "")).expanduser()
             inferred_mode = "combined" if saved_base.is_file() else "separate"
@@ -10465,7 +11204,8 @@ F1：显示本快捷键表""")
             self._base_exposure_changed()
             self.brightness_override.set(False)
             self.meteor_brightness.set(int(self.adjustment_defaults["meteor_brightness"]))
-            self.current_brightness_scale.configure(state="disabled")
+            if hasattr(self, "current_brightness_scale"):
+                self.current_brightness_scale.configure(state="disabled")
             self.image_adjustments = {}
             for key, value in data.get("image_adjustments", {}).items():
                 normalized = {
@@ -10494,6 +11234,10 @@ F1：显示本快捷键表""")
             self.use_original_sources = set(data.get("use_original_sources", []))
             self.alignment_statuses = {
                 str(key): str(value) for key, value in data.get("alignment_statuses", {}).items()
+            }
+            self.material_color_tags = {
+                str(key): str(value) for key, value in data.get("material_color_tags", {}).items()
+                if str(value) in {"red", "orange", "yellow", "green", "blue", "purple"}
             }
 
             def decode_strokes(values, default_source_mode="aligned"):
@@ -10552,6 +11296,10 @@ F1：显示本快捷键表""")
                     group_pivot_y=item.get("group_pivot_y"),
                     group_axis_angle=item.get("group_axis_angle"),
                     brush_shape=valid_brush_shape(item.get("brush_shape")),
+                    auto_profile=(
+                        [tuple(value) for value in item.get("auto_profile", [])]
+                        if isinstance(item.get("auto_profile"), list) else None
+                    ),
                 ) for item in values]
 
             self.candidates = {
@@ -10564,6 +11312,7 @@ F1：显示本快捷键表""")
                     values, "original" if key in self.use_original_sources else "aligned"
                 ) for key, values in data.get("strokes", {}).items()
             }
+            self._normalize_unaligned_source_modes()
             for key in self.strokes:
                 if Path(key).is_file():
                     self._ensure_connected_groups(key)
@@ -10573,9 +11322,30 @@ F1：显示本快捷键表""")
             self.pending_batch_source = None
         finally:
             self.loading_adjustments = False
-            self.autosave_suspended = False
+            self.autosave_suspended = previous_autosave_suspension
+
+    def _refresh_project_context(self) -> None:
+        project = self.active_project_path
+        name = project.name if project is not None else "未命名项目"
+        display = name.removesuffix(".json") if project is not None else name
+        if hasattr(self, "project_context_label"):
+            from tkinter import font as tkfont
+            measure = tkfont.nametofont("TkDefaultFont", root=self).measure
+            width = self.header_panel.winfo_width()
+            budget = min(175, max(95, width // 8)) if width > 100 else 150
+            if measure(display) > budget:
+                while display and measure(display + "…") > budget:
+                    display = display[:-1]
+                display += "…"
+        self.project_context.set(display)
+        if hasattr(self, "project_context_label"):
+            target = (f"项目文件：{project}；恢复记录：{self.autosave_path}"
+                      if project is not None else f"恢复记录：{self.autosave_path}")
+            self.project_context_label._action_hint_text = f"当前项目：{name} · 自动保存目标：{target}"
+            self.project_context_hint.update_text()
 
     def _schedule_autosave(self) -> None:
+        self._refresh_project_context()
         if hasattr(self, "composite_workflow"):
             self.composite_workflow.refresh()
         if self.autosave_suspended:
@@ -10585,18 +11355,58 @@ F1：显示本快捷键表""")
         self.autosave_status.set("自动保存：等待写入…")
         self.autosave_after_id = self.after(800, self._write_autosave)
 
-    def _write_autosave(self) -> None:
-        self.autosave_after_id = None
+    @staticmethod
+    def _write_project_atomic(path: Path, data: dict) -> None:
+        """Replace a complete JSON file only after its new contents are written."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".writing", dir=path.parent,
+        )
+        temporary = Path(temporary_name)
         try:
-            self.autosave_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.autosave_path.with_suffix(".writing.json")
-            temporary.write_text(
-                json.dumps(self._project_data(), ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            os.replace(temporary, self.autosave_path)
-            self.autosave_status.set("自动保存：已保存 " + datetime.now().strftime("%H:%M:%S"))
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(data, output, ensure_ascii=False, indent=2)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _write_autosave(self) -> bool:
+        self.autosave_after_id = None
+        failures = []
+        from runtime_log import append_runtime_log
+        try:
+            data = self._project_data()
+            recovery = dict(data)
+            if self.active_project_path is not None:
+                recovery["active_project_path"] = str(self.active_project_path)
         except Exception as exc:
-            self.autosave_status.set(f"自动保存失败：{exc}")
+            append_runtime_log("自动保存项目数据失败", str(exc))
+            self.autosave_status.set(f"自动保存失败：项目数据：{exc}")
+            return False
+        try:
+            self._write_project_atomic(self.autosave_path, recovery)
+        except Exception as exc:
+            failures.append(f"恢复记录：{exc}")
+            append_runtime_log("自动保存恢复记录失败", str(exc))
+        if self.active_project_path is not None:
+            try:
+                self._write_project_atomic(self.active_project_path, data)
+            except Exception as exc:
+                failures.append(f"当前项目：{exc}")
+                append_runtime_log("自动保存当前项目失败", f"{self.active_project_path}: {exc}")
+        if failures:
+            self.autosave_status.set("自动保存失败：" + "；".join(failures))
+            return False
+        self.autosave_status.set("自动保存：已保存 " + datetime.now().strftime("%H:%M:%S"))
+        return True
+
+    def _flush_pending_autosave(self) -> bool:
+        if self.autosave_after_id is None:
+            return True
+        self.after_cancel(self.autosave_after_id)
+        self.autosave_after_id = None
+        return self._write_autosave()
 
     def _restore_autosave(self) -> None:
         if not self.autosave_path.is_file():
@@ -10605,11 +11415,22 @@ F1：显示本快捷键表""")
         try:
             data = json.loads(self.autosave_path.read_text(encoding="utf-8"))
             self._apply_project_data(data)
+            linked_path = data.get("active_project_path")
+            self.active_project_path = (
+                Path(linked_path) if isinstance(linked_path, str) and Path(linked_path).is_file()
+                else None
+            )
+            self._refresh_project_context()
             source = Path(self.source_dir.get()).expanduser()
             base = Path(self.base_dir.get()).expanduser()
             if source.is_dir() and (base.is_dir() or base.is_file()):
                 self.scan_inputs()
-            self.autosave_status.set("自动保存：已恢复上次会话")
+            migrated = int(getattr(self, "unaligned_migrated_auto_count", 0))
+            self.autosave_status.set(
+                "自动保存：已恢复上次会话"
+                + (f"；{migrated} 条原始状态流星已改用保守融合，可用‘自动优化全部流星’重新分析"
+                   if migrated else "")
+            )
         except Exception as exc:
             self.autosave_status.set(f"自动恢复失败：{exc}")
 
@@ -10618,10 +11439,13 @@ F1：显示本快捷键表""")
         if not path:
             return
         try:
-            Path(path).write_text(json.dumps(self._project_data(), ensure_ascii=False, indent=2), encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
+            self._write_project_atomic(Path(path), self._project_data())
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
             show_copyable_error("保存项目", str(exc), parent=self)
             return
+        self.active_project_path = Path(path)
+        self._refresh_project_context()
+        self._schedule_autosave()
         self._remember_project(path)
         self.status.set(f"项目已保存：{path}")
 
@@ -10665,6 +11489,9 @@ F1：显示本快捷键表""")
         if self.export_running:
             self.status.set("导出完成后再载入项目")
             return
+        if not self._flush_pending_autosave():
+            self.status.set("当前项目自动保存失败，请查看运行日志；未切换项目")
+            return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
             if (
@@ -10677,14 +11504,45 @@ F1：显示本快捷键表""")
         except (OSError, UnicodeError, ValueError) as exc:
             show_copyable_error("载入项目", str(exc), parent=self)
             return
-        self.show_composite_workspace()
-        self._apply_project_data(data)
-        paired = self.scan_inputs()
+        # Cancel every timer left by workspace construction before installing
+        # new state.  ``show_composite_workspace`` configures traced variables;
+        # without this barrier one of those old callbacks could write a
+        # partially applied source batch into the newly selected project.
+        if self.autosave_after_id is not None:
+            try:
+                self.after_cancel(self.autosave_after_id)
+            except tk.TclError:
+                pass
+            self.autosave_after_id = None
+        prior_suspension = self.autosave_suspended
+        self.autosave_suspended = True
+        self.active_project_path = None
+        self._refresh_project_context()
+        try:
+            self.show_composite_workspace()
+            self._apply_project_data(data)
+            paired = self.scan_inputs()
+            # Keep this unset through scanning as well. Metadata discovery and
+            # variable traces are allowed to rebuild only in-memory state;
+            # they must never have a project file target until the resulting
+            # source/key namespace is fully established.
+            if paired:
+                self.active_project_path = Path(path)
+                self._refresh_project_context()
+        finally:
+            self.autosave_suspended = prior_suspension
+        # ``scan_inputs`` may import alignment metadata, but it must not write
+        # during the transition.  Persist one complete, already-paired state
+        # only after the target project is established.
+        if paired:
+            self._schedule_autosave()
         self._remember_project(path)
-        self._schedule_autosave()
+        migrated = int(getattr(self, "unaligned_migrated_auto_count", 0))
         self.status.set(
-            f"项目已载入：{path}" if paired
-            else "项目设置已载入；素材未配对，请检查项目中的素材路径"
+            (f"项目已载入：{path}" if paired
+             else "项目设置已载入；素材未配对，请检查项目中的素材路径")
+            + (f"；{migrated} 条原始状态流星已改用保守融合，可用‘自动优化全部流星’重新分析"
+               if migrated else "")
         )
 
     def export(self) -> None:
@@ -10815,224 +11673,12 @@ F1：显示本快捷键表""")
         export_tiff: bool, learn_after_export: bool, blend_mode: str,
         original_paths: dict[str, Path], output_mode: str, base_exposure_ev: float = 0.0,
     ):
-        output_dir.mkdir(parents=True, exist_ok=True)
-        run_dir = unique_path(output_dir / ("meteor_restore_" + datetime.now().strftime("%Y%m%d_%H%M%S")))
-        jpg_dir = run_dir / "final_jpg"
-        masks_dir = run_dir / "masks"
-        jpg_dir.mkdir(parents=True)
-        masks_dir.mkdir()
-        tif_dir = run_dir / "final_tiff"
-        if export_tiff:
-            tif_dir.mkdir()
-        report = []
-        total = len(marked)
-        combined = output_mode == "combined"
-        combined_result = None
-        combined_clean_base = None
-        combined_base_path = None
-        combined_outputs: list[str] = []
-        combined_annotations: list[dict] = []
-        source_label_records: list[dict] = []
-        for index, (source_path, strokes) in enumerate(marked.items(), start=1):
-            adjustment = {**adjustment_defaults, **adjustments.get(str(source_path), {})}
-            match = bool(adjustment["match_exposure"])
-            curve_enabled = bool(adjustment["curve_enabled"])
-            curve_shadows = float(adjustment["curve_shadows"])
-            curve_highlights = float(adjustment["curve_highlights"])
-            if str(source_path) not in pairs:
-                raise ValueError(f"找不到同名底图配对：{source_path.name}")
-            base_path = pairs[str(source_path)]
-            if combined and combined_result is not None:
-                base = combined_result
-            else:
-                # Export owns a bounded working set. Do not feed decoded 16-bit
-                # frames back into the interactive preview cache: doing so can
-                # retain roughly a gigabyte while OpenCV allocates blend buffers.
-                base = to_uint16(read_image(base_path))
-                if combined:
-                    combined_base_path = base_path
-                    combined_clean_base = base.copy()
-            height, width = base.shape[:2]
-            original_path = original_paths.get(str(source_path), source_path)
-            unique_sources = list(dict.fromkeys((source_path, original_path)))
-            with ThreadPoolExecutor(
-                max_workers=min(2, len(unique_sources)), thread_name_prefix="meteor-export"
-            ) as pool:
-                decoded = dict(zip(
-                    unique_sources,
-                    pool.map(
-                        lambda path: to_uint16(read_image(path)),
-                        unique_sources,
-                    ),
-                ))
-            aligned16, original16 = decoded[source_path], decoded[original_path]
-            if aligned16.shape[:2] != (height, width):
-                aligned16 = place_source_on_canvas(aligned16, height, width)
-            original16 = place_source_on_canvas(original16, height, width)
-            crop_spec = strokes_for_composite_crop(
-                strokes, width, height, bool(adjustment.get("auto_optimize", True))
-            )
-            if crop_spec is None:
-                continue
-            cropped_strokes, (x0, y0, x1, y1) = crop_spec
-            result = base if combined and combined_result is not None else base.copy()
-            try:
-                composed_crop, mask_crop = compose_meteor_sources(
-                    aligned16[y0:y1, x0:x1], original16[y0:y1, x0:x1],
-                    result[y0:y1, x0:x1], cropped_strokes, match, curve_enabled,
-                    curve_shadows, curve_highlights, blend_mode,
-                    bool(adjustment.get("preserve_brightness", True)),
-                    float(adjustment.get("meteor_brightness", 100)),
-                    float(adjustment.get("background_cleanup", 70)),
-                    bool(adjustment.get("auto_optimize", True)),
-                    background=(combined_clean_base if combined else base)[y0:y1, x0:x1],
-                )
-            except cv2.error as exc:
-                raise RuntimeError(
-                    f"OpenCV 合成失败：{source_path.name}，局部区域 "
-                    f"{x1 - x0}×{y1 - y0}。\n{exc}"
-                ) from exc
-            if not np.any(mask_crop > 0.001):
-                continue
-            result[y0:y1, x0:x1] = composed_crop
-            local_boxes = meteor_mask_boxes(mask_crop)
-            source_boxes = [
-                (bx0 + x0, by0 + y0, bx1 + x0, by1 + y0)
-                for bx0, by0, bx1, by1 in local_boxes
-            ]
-            item_annotations = meteor_source_annotations(
-                source_path.stem, strokes, width, height,
-                False, mask_crop, (x0, y0),
-            )
-            if combined:
-                combined_annotations.extend(item_annotations)
-            # Allocate one full mask, not both float16 and uint16 copies. On an
-            # 8K frame this removes an 80+ MB peak before PNG compression.
-            mask_full = np.zeros((height, width), dtype=np.uint16)
-            mask_full[y0:y1, x0:x1] = np.clip(
-                mask_crop.astype(np.float32) * 65535.0, 0, 65535
-            ).astype(np.uint16)
-            mask_path = masks_dir / f"{source_path.stem}_mask.png"
-            try:
-                ok, encoded = cv2.imencode(".png", mask_full)
-            except cv2.error as exc:
-                raise RuntimeError(
-                    f"OpenCV 蒙版编码失败：{source_path.name}（{width}×{height}）。\n{exc}"
-                ) from exc
-            if not ok:
-                raise IOError(f"蒙版保存失败：{mask_path.name}")
-            encoded.tofile(mask_path)
-            outputs = []
-            if combined:
-                combined_result = result
-            else:
-                result = adjust_composite_base_exposure(result, base, base_exposure_ev)
-                jpg_path = jpg_dir / f"{source_path.stem}.jpg"
-                atomic_write_jpeg(jpg_path, result)
-                outputs = [str(jpg_path)]
-                annotated, item_label_records = annotate_meteor_sources(result, item_annotations)
-                labeled_path = jpg_dir / f"{source_path.stem}_来源标注.jpg"
-                atomic_write_jpeg(labeled_path, annotated.astype(np.uint16) * 257)
-                outputs.append(str(labeled_path))
-                source_label_records.extend(item_label_records)
-                if export_tiff:
-                    tif_path = tif_dir / f"{source_path.stem}.tif"
-                    atomic_write_tiff(tif_path, result)
-                    outputs.append(str(tif_path))
-            report.append({
-                "source_tiff": str(source_path), "original_tiff": str(original_path),
-                "workspace_layer": str(source_path),
-                "original_state": all(
-                    normalized_source_mode(item) == "original"
-                    for item in strokes if not item.erase
-                ),
-                "mixed_source_modes": sorted({
-                    normalized_source_mode(item) for item in strokes if not item.erase
-                }),
-                "clean_jpg": str(base_path),
-                "strokes": len(strokes), "mask": str(mask_path),
-                "local_match": match, "meteor_curve": curve_enabled,
-                "meteor_highlight_protection": bool(adjustment.get("preserve_brightness", True)),
-                "meteor_brightness_percent": float(adjustment.get("meteor_brightness", 100)),
-                "background_cleanup": float(adjustment.get("background_cleanup", 70)),
-                "base_exposure_ev": float(base_exposure_ev),
-                "curve_shadows": curve_shadows, "curve_highlights": curve_highlights,
-                "blend_mode": blend_mode,
-                "per_meteor_overrides": [
-                    {
-                        "meteor": meteor_index,
-                        "brightness_percent": stroke.brightness_override,
-                        "background_cleanup": stroke.background_cleanup_override,
-                        "saturation_percent": stroke.saturation_override,
-                        "preserve_brightness": stroke.preserve_brightness_override,
-                        "match_exposure": stroke.match_exposure_override,
-                        "blend_mode": stroke.blend_mode_override,
-                        "star_removal": stroke.star_removal, "mask_choke": stroke.mask_choke,
-                        "feather": stroke.feather,
-                        "source_mode": normalized_source_mode(stroke),
-                        "auto_blend": {
-                            "enabled": stroke.auto_blend_enabled,
-                            "strength": stroke.auto_strength,
-                            "black_point_8bit": stroke.auto_black_point,
-                            "cleanup": stroke.auto_cleanup,
-                            "brightness_percent": stroke.auto_brightness,
-                            "effective_feather": stroke.auto_feather,
-                        },
-                        "manually_transformed": stroke_is_transformed(stroke),
-                        "transform": {
-                            "offset_x": float(stroke.offset_x),
-                            "offset_y": float(stroke.offset_y),
-                            "rotation": float(stroke.rotation),
-                            "length_scale": float(stroke.length_scale),
-                            "width_scale": float(stroke.width_scale),
-                        },
-                    }
-                    for meteor_index, stroke in enumerate(
-                        (item for item in strokes if not item.erase and item.points), start=1
-                    )
-                ],
-                "source_regions": [list(box) for box in source_boxes],
-                "outputs": outputs,
-            })
-            del aligned16, original16, mask_full
-            if not combined:
-                del base, result
-            self.work_queue.put(("progress", index / total * 90, f"正在合成 {index}/{total}：{source_path.name}"))
-        if (combined and combined_result is not None and combined_base_path is not None
-                and combined_clean_base is not None):
-            combined_result = adjust_composite_base_exposure(
-                combined_result, combined_clean_base, base_exposure_ev
-            )
-            output_stem = f"{combined_base_path.stem}_全部流星"
-            jpg_path = jpg_dir / f"{output_stem}.jpg"
-            atomic_write_jpeg(jpg_path, combined_result)
-            combined_outputs = [str(jpg_path)]
-            if export_tiff:
-                tif_path = tif_dir / f"{output_stem}.tif"
-                atomic_write_tiff(tif_path, combined_result)
-                combined_outputs.append(str(tif_path))
-            annotated, source_label_records = annotate_meteor_sources(
-                combined_result, combined_annotations
-            )
-            labeled_path = jpg_dir / f"{output_stem}_来源标注.jpg"
-            atomic_write_jpeg(labeled_path, annotated.astype(np.uint16) * 257)
-            combined_outputs.append(str(labeled_path))
-            for entry in report:
-                entry["outputs"] = combined_outputs.copy()
-        manifest = {
-            "version": PROJECT_VERSION,
-            "per_image_adjustments": True,
-            "meteor_highlight_protection": True,
-            "adjustment_defaults": adjustment_defaults,
-            "base_exposure_ev": float(base_exposure_ev),
-            "export_tiff": export_tiff,
-            "output_mode": output_mode,
-            "final_outputs": combined_outputs if combined else [],
-            "source_labels": source_label_records,
-            "items": report,
-        }
-        (run_dir / "processing_report.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        return "exported", run_dir, len(report), learn_after_export, marked, pairs, original_paths, output_mode
+        return export_composite_layers(
+            output_dir, marked, pairs, adjustments, adjustment_defaults,
+            export_tiff, learn_after_export, blend_mode, original_paths,
+            output_mode, base_exposure_ev, progress_event=self.work_queue.put,
+            image_reader=read_image,
+        )
 
     def _learn_worker(self, marked: dict[Path, list[Stroke]], pairs: dict[str, Path]):
         try:
@@ -11042,21 +11688,9 @@ F1：显示本快捷键表""")
             if not dataset_path.is_file():
                 raise ValueError("安装包缺少基础训练数据 candidate_dataset.npz")
             from meteor_learning import learn_from_feedback
-            toolkit = {
-                "Stroke": Stroke,
-                "read_image": read_image,
-                "detection_preview": detection_preview,
-                "build_mask_crop": build_mask_crop,
-                "detect_trails": detect_trails,
-                "prepare_ml_maps": prepare_ml_maps,
-                "candidate_feature_vector": candidate_feature_vector,
-                "screening_feedback_path": (
-                    __import__("meteor_screening").screening_feedback_file_path()
-                ),
-                "screening_preview": __import__("meteor_screening").screening_preview,
-                "temporal_reference": __import__("meteor_screening").temporal_reference,
-                "ML_FEATURE_NAMES": ML_FEATURE_NAMES,
-            }
+            toolkit = learning_toolkit(
+                __import__('meteor_screening').screening_feedback_file_path()
+            )
             report = learn_from_feedback(
                 marked, pairs, toolkit, dataset_path, self.ranker_model,
                 user_model_file_path(),
@@ -11118,14 +11752,29 @@ F1：显示本快捷键表""")
                     if scheduler is None or not scheduler.is_current(token):
                         continue
                     if channel == "candidate_batch":
-                        self.auto_detect_button.configure(state="normal", text="自动检测全部")
+                        self.auto_detect_button.configure(state="normal", text="自动找全部流星")
                         self.detect_current_button.configure(state="normal")
                     elif channel == "candidate_current":
                         self.detect_current_button.configure(
-                            state="normal", text="检测当前照片"
+                            state="normal", text="检测当前图"
                         )
                     if failed:
                         error_kind, text, details = payload
+                        if channel == "candidate_batch":
+                            self.candidate_batch_active = False
+                            self._render_preview()
+                        elif channel == "exact_preview_task":
+                            self.exact_preview_failed_signature = self.exact_preview_loading_signature
+                            self.exact_preview_loading_signature = None
+                            self.exact_preview_pending_signature = None
+                            self.exact_preview_status.set("精准预览失败；请检查运行日志或重试")
+                        elif channel == "global_preview_task":
+                            self.global_preview_failed_signature = self.global_preview_loading_signature
+                            self.global_preview_loading_signature = None
+                            self.global_preview_pending_signature = None
+                        elif channel == "object_roi":
+                            self._fail_object_roi_update(details or text)
+                            continue
                         self.status.set("处理失败")
                         show_copyable_error(APP_NAME, text, parent=self, details=details)
                         continue
@@ -11138,25 +11787,56 @@ F1：显示本快捷键表""")
                     if base is not self.preview_base or signature != self._object_roi_state_signature() or self.object_drag_mode is not None:
                         continue
                     if result is None:
-                        self.last_incremental_delete_error = error
-                        self.status.set("流星位置已保留；局部精算未完成")
+                        self._fail_object_roi_update(error)
+                        continue
+                    if result is NO_VISIBLE_PIXEL_UPDATE:
+                        self.object_roi_pending_boxes = []
+                        self.object_roi_recompute_full_boxes = []
+                        self.object_roi_delete_only = False
+                        self.object_roi_include_selected = True
+                        self.object_roi_delivery_active = True
+                        try:
+                            self._commit_incremental_global_preview(
+                                NO_VISIBLE_PIXEL_UPDATE, validate=False, realtime=True,
+                            )
+                        finally:
+                            self.object_roi_delivery_active = False
+                        if self.region_clear_roi_queue:
+                            self._start_next_region_clear_roi()
+                        else:
+                            self.status.set("流星编辑已记录；画面内像素未变化")
                         continue
                     patch, box = result
-                    image = self.global_preview_rgb if self.global_preview_rgb is not None else self.preview_rgb
+                    exposed_separate = not self._uses_shared_base() and bool(self.base_exposure_tenths.get())
+                    image = (
+                        self.exact_preview_full_rgb if exposed_separate
+                        else self.global_preview_rgb if self.global_preview_rgb is not None else self.preview_rgb
+                    )
                     if image is None or image.shape != base.shape:
                         continue
-                    if image is base:
+                    owned = exposed_separate and self._owns_separate_preview(image)
+                    if image is base or (exposed_separate and not owned):
                         image = image.copy()
                     x0, y0, x1, y1 = box
                     image[y0:y1, x0:x1] = patch
                     self.last_incremental_box = box
                     self.object_roi_pending_boxes = []
+                    self.object_roi_recompute_full_boxes = []
+                    self.object_roi_delete_only = False
+                    self.object_roi_include_selected = True
                     self.object_roi_delivery_active = True
                     try:
-                        self._commit_incremental_global_preview(image, validate=False, realtime=True, dirty_box=box)
+                        self._commit_incremental_global_preview(
+                            image, validate=False, realtime=True, dirty_box=box,
+                            refresh_mask=True,
+                        )
                     finally:
                         self.object_roi_delivery_active = False
-                    self.status.set("流星局部已精确更新；未重绘画面其他区域")
+                    if self.region_clear_roi_queue:
+                        self._start_next_region_clear_roi()
+                        self.status.set("区域清理正在精算下一颗流星的局部像素…")
+                    else:
+                        self.status.set("流星局部已精确更新；未重绘画面其他区域")
                 elif kind == "shared_base_preview":
                     _, base_preview, dims, base_path, pairing_signature = item
                     if self.shared_base_loading_signature == pairing_signature:
@@ -11183,6 +11863,12 @@ F1：显示本快捷键表""")
                         or self.pairs.get(str(path)) != base_path
                     ):
                         continue
+                    if path != self.current_path or base_preview is not self.preview_base:
+                        # A pending exposure belongs to the old photo/base.
+                        # Its late callback must not block or repaint this one,
+                        # including after an A -> B -> A navigation sequence.
+                        self.base_exposure_pending_key = None
+                        self.base_exposure_pending_revision = None
                     self.current_path = path
                     self.preview_source = source_preview
                     self.preview_aligned_source = aligned_preview
@@ -11210,10 +11896,14 @@ F1：显示本快捷键表""")
                     self._render_preview()
                     self._schedule_neighbor_prefetch(path)
                 elif kind == "global_preview_partial":
+                    if self.candidate_batch_active:
+                        continue
                     _, signature, image, labeled_image, completed, total, included = item
                     if signature != self._global_preview_state_signature():
                         continue
                     self.global_preview_rgb = image
+                    self.separate_raw_preview_ref = None
+                    self.separate_raw_preview_key = None
                     self.global_labeled_preview_rgb = labeled_image
                     self.progress["value"] = completed / max(1, total) * 100
                     self.status.set(
@@ -11229,6 +11919,8 @@ F1：显示本快捷键表""")
                     if signature == current_signature:
                         self.global_preview_signature = signature
                         self.global_preview_rgb = image
+                        self.separate_raw_preview_ref = None
+                        self.separate_raw_preview_key = None
                         self.global_labeled_preview_rgb = labeled_image
                         self.progress["value"] = 100
                         self.status.set(f"融合预览完成：已合成 {included} 张图片中的全部流星")
@@ -11252,6 +11944,8 @@ F1：显示本快捷键表""")
                     if self.exact_preview_signature != self._exact_preview_state_signature():
                         self.after_idle(self._schedule_automatic_exact_preview)
                 elif kind == "exact_preview_partial":
+                    if self.candidate_batch_active:
+                        continue
                     _, signature, image, labeled_image, completed, total, included = item
                     if signature != self._exact_preview_state_signature():
                         continue
@@ -11283,6 +11977,11 @@ F1：显示本快捷键表""")
                             self.exact_preview_request_after_id = None
                         if abs(self.base_exposure_tenths.get()) < 1:
                             self.global_preview_rgb = full_image
+                            if not self._uses_shared_base():
+                                self.separate_raw_preview_ref = weakref.ref(full_image)
+                                self.separate_raw_preview_key = (
+                                    str(self.current_path), id(self.preview_base)
+                                )
                             self.global_labeled_preview_rgb = full_labeled_image
                             self.global_preview_signature = self._global_preview_state_signature()
                         self.progress["value"] = 100
@@ -11303,6 +12002,63 @@ F1：显示本快捷键表""")
                     self.exact_preview_open_when_ready = False
                     if self.exact_preview_signature != self._exact_preview_state_signature():
                         self.after_idle(self._schedule_automatic_exact_preview)
+                elif kind == "mask_remeasure_failed":
+                    self.remeasure_masks_button.configure(state="normal")
+                    self.progress["value"] = 0
+                    self.status.set("自动蒙版重新测量失败；现有项目未修改")
+                    show_copyable_error(APP_NAME, item[1], parent=self, details=item[2])
+                elif kind == "masks_remeasured":
+                    _, results, requested = item
+                    self.remeasure_masks_button.configure(state="normal")
+                    states: dict[str, dict[str, list[Stroke]]] = {}
+                    applied = 0
+                    for key, index, expected, profile, width, feather in results:
+                        values = self.strokes.get(key, [])
+                        if not (
+                            0 <= index < len(values)
+                            and values[index] == expected
+                            and self._is_remeasurable_automatic_mask(values[index])
+                        ):
+                            continue
+                        if key not in states:
+                            states[key] = {"before_strokes": self._clone_strokes(values)}
+                        current = values[index]
+                        current.width = int(width)
+                        # ``feather`` is the rendered value; ``auto_feather``
+                        # documents its automatic origin for future selected
+                        # object controls. Manual feathered objects are skipped.
+                        current.feather = int(feather)
+                        current.auto_feather = int(feather)
+                        current.auto_profile = list(profile) if profile else None
+                        applied += 1
+                    for key, state in states.items():
+                        state["after_strokes"] = self._clone_strokes(self.strokes[key])
+                    states = {
+                        key: state for key, state in states.items()
+                        if state["before_strokes"] != state["after_strokes"]
+                    }
+                    self.progress["value"] = 100
+                    if not states:
+                        self.status.set("自动蒙版重新测量完成；没有可应用的变化")
+                        continue
+                    anchor_key = (
+                        self.last_edit_key or (str(self.current_path) if self.current_path else next(iter(states)))
+                    )
+                    self._record_edit(anchor_key, ("batch_remeasure_masks", 0, {"states": states}))
+                    for key in states:
+                        if key != anchor_key:
+                            self.edit_redo.pop(key, None)
+                        self._update_tree_status_for_key(key)
+                    if self.selected_object is not None and self.selected_object[0] in states:
+                        self._load_selected_object_adjustments()
+                    # This intentional batch operation changes many separate
+                    # footprints, so one cancelled/rebuilt global preview is
+                    # safer than issuing dozens of overlapping ROI workers.
+                    self._invalidate_global_preview()
+                    self._render_preview()
+                    self.status.set(
+                        f"已重新测量 {applied}/{requested} 个自动蒙版；仅更新未锁定自动候选，可撤销"
+                    )
                 elif kind == "blend_optimized":
                     _, results, strength, requested = item
                     applied = 0
@@ -11318,22 +12074,14 @@ F1：显示本快捷键表""")
                         before_group = self._clone_strokes(values) if len(member_indices) > 1 else None
                         stroke = values[index]
                         before = replace(stroke, points=stroke.points.copy())
-                        feather_factor = int(parameters["feather"]) / max(3, before.feather)
+                        feather_factor = int(parameters["feather"]) / max(1, before.feather)
                         for member_index in member_indices:
                             member = values[member_index]
-                            member.auto_blend_enabled = True
-                            member.auto_strength = str(parameters["strength"])
-                            member.auto_black_point = float(parameters["black_point"])
-                            member.auto_cleanup = float(parameters["cleanup"])
-                            member.auto_brightness = float(parameters["brightness"])
-                            member.auto_feather = (max(3, int(round(max(3, member.feather) * feather_factor)))
-                                                   if before_group is not None else int(parameters["feather"]))
-                            member.feather_manual = False
-                            # Explicit optimization replaces the manual cleanup and
-                            # brightness overrides for every brush in this meteor.
-                            member.background_cleanup_override = None
-                            member.brightness_override = None
-                            member.black_point_override = None
+                            proposal = (
+                                int(round(max(1, member.feather) * feather_factor))
+                                if before_group is not None else int(parameters["feather"])
+                            )
+                            apply_auto_blend_parameters(member, parameters, proposal)
                             if not member.erase:
                                 self._sync_matching_candidate(key, member)
                         if before_group is not None:
@@ -11382,11 +12130,18 @@ F1：显示本快捷键表""")
                             f"逐流星自动融合优化完成（{strength}）：已更新 {applied}/{requested} 颗"
                         )
                 elif kind == "progress":
+                    if self.candidate_batch_active:
+                        continue
                     _, value, text = item
                     self.progress["value"] = value
                     self.status.set(text)
                 elif kind == "autodetected":
-                    _, found, plane_count, detected_modes = item
+                    # Older queued test fixtures and a cancelled worker can
+                    # still carry the four-field payload.  The optional count
+                    # keeps that boundary compatible while exposing the new
+                    # fixed-position cleanup independently from aircraft.
+                    _, found, plane_count, detected_modes, *extra = item
+                    fixed_count = int(extra[0]) if extra else 0
                     before_detection = {
                         key: self._clone_strokes(values) for key, values in self.strokes.items()
                     }
@@ -11394,12 +12149,15 @@ F1：显示本快捷键表""")
                         key: values.copy() for key, values in self.strokes.items()
                     }
                     for key in {str(path) for path in self.files}:
-                        mode = detected_modes.get(key, "aligned")
+                        mode = "original" if self._alignment_requires_original(key) else detected_modes.get(key, "aligned")
                         preserved = [
                             stroke for stroke in updated.get(key, [])
                             if normalized_source_mode(stroke) != mode or stroke.locked
                         ]
-                        detected = found.get(key, [])
+                        detected = [stroke for stroke in found.get(key, []) if not
+                                    screening_rejected_track_match(
+                                        stroke, self.screening_reviews.get(key, {}))]
+                        self._initialize_detected_auto_parameters(detected)
                         updated[key] = detected + [
                             stroke for stroke in preserved
                             if not any(
@@ -11409,6 +12167,8 @@ F1：显示本快捷键表""")
                             )
                         ]
                     self.strokes = updated
+                    self.candidate_batch_active = False
+                    self._invalidate_global_preview()
                     for key in sorted({str(path) for path in self.files}):
                         before = before_detection.get(key, [])
                         after = self._clone_strokes(updated.get(key, []))
@@ -11421,15 +12181,28 @@ F1：显示本快捷键表""")
                             count = len(self.strokes.get(str(path), []))
                             self.tree.set(str(index), "status", count or "—")
                     meteor_count = sum(len(value) for value in found.values())
+                    fresh_references = [
+                        (key, index) for key, detected in found.items()
+                        for index, stroke in enumerate(self.strokes.get(key, []))
+                        if stroke in detected and not stroke.locked
+                    ]
                     self.progress["value"] = 100
-                    self.status.set(f"自动检测完成：候选流星 {meteor_count} 条，疑似飞机线 {plane_count} 条已排除。请抽查红色蒙版。")
+                    fixed_note = (
+                        f"；固定位置重复轨迹已排除 {fixed_count} 条" if fixed_count else ""
+                    )
+                    self.status.set(
+                        f"自动检测完成：候选流星 {meteor_count} 条，"
+                        f"疑似飞机线 {plane_count} 条已排除{fixed_note}。请抽查红色蒙版。"
+                    )
                     if found:
                         first_path = Path(next(iter(found)))
                         first_index = self.files.index(first_path)
                         MeteorComposer._select_tree_item(
                             self, str(first_index), load=True, focus=True
                         )
+                        self._queue_detected_auto_optimization(fresh_references)
                     else:
+                        self._render_preview()
                         messagebox.showinfo(APP_NAME, "没有检测到可靠的流星候选。可调整素材或用画笔补充。")
                 elif kind == "candidates":
                     _, path, candidates, plane_count, analyzed_mode = item
@@ -11440,6 +12213,7 @@ F1：显示本快捷键表""")
                     ]
                     before = self._clone_strokes(self.strokes.get(key, []))
                     self.candidates[key] = retained_candidates + candidates
+                    self._initialize_detected_auto_parameters(candidates)
                     self.candidate_thresholds.setdefault(key, int(self.candidate_threshold.get()))
                     self._apply_candidate_threshold(key)
                     after = self._clone_strokes(self.strokes.get(key, []))
@@ -11453,6 +12227,11 @@ F1：显示本快捷键表""")
                         self.setting_candidate_threshold = False
                         self._update_tree_status()
                         self._render_preview()
+                    fresh_references = [
+                        (key, index) for index, stroke in enumerate(self.strokes.get(key, []))
+                        if stroke in candidates and not stroke.locked
+                    ]
+                    self._queue_detected_auto_optimization(fresh_references)
                     self.status.set(
                         f"单张候选分析完成：{len(candidates)} 条候选，排除疑似飞机线 {plane_count} 条；"
                         "拖动分数阈值筛选，确认后右键锁定。"
@@ -11572,7 +12351,39 @@ if __name__ == "__main__":
     smoke_project = os.environ.get("METEOR_INTERACTION_SMOKE_PROJECT")
     editable_smoke_report = os.environ.get("METEOR_EDITABLE_SMOKE_REPORT")
     real_pointer_smoke_report = os.environ.get("METEOR_REAL_POINTER_SMOKE_REPORT")
-    if os.environ.get("METEOR_PRETRAINED_SMOKE_REPORT"):
+    if os.environ.get("METEOR_SCREENING_RAW_SMOKE_REPORT"):
+        # Explicit, headless packaged check of the same RAW decoder and
+        # temporal path used by batch screening. Inputs are always read-only.
+        import hashlib
+        import time
+        from meteor_screening import screening_preview, temporal_reference
+        output = Path(os.environ["METEOR_SCREENING_RAW_SMOKE_REPORT"])
+        inputs = [Path(item) for item in json.loads(os.environ["METEOR_SCREENING_RAW_SMOKE_INPUTS"])]
+        try:
+            if len(inputs) < 3:
+                raise ValueError("RAW smoke requires at least three adjacent files")
+            frames = []
+            records = []
+            for raw_path in inputs:
+                started = time.perf_counter()
+                frame = screening_preview(raw_path)
+                frames.append(frame)
+                records.append({"path": str(raw_path), "shape": list(frame.shape),
+                                "pixel_sha256": hashlib.sha256(frame.data).hexdigest(),
+                                "decode_seconds": time.perf_counter() - started})
+            started = time.perf_counter()
+            reference, displacement = temporal_reference(frames[1], [frames[0], frames[2]])
+            result = {"frames": records, "temporal": {
+                "shape": list(reference.shape),
+                "pixel_sha256": hashlib.sha256(reference.data).hexdigest(),
+                "displacement": displacement,
+                "seconds": time.perf_counter() - started,
+            }}
+            output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            output.write_text(json.dumps({"failure": traceback.format_exc()}, ensure_ascii=False), encoding="utf-8")
+            raise SystemExit(1)
+    elif os.environ.get("METEOR_PRETRAINED_SMOKE_REPORT"):
         from pretrained_detection import smoke_report
         path = Path(os.environ["METEOR_PRETRAINED_SMOKE_REPORT"])
         try:
@@ -11580,6 +12391,19 @@ if __name__ == "__main__":
         except Exception:
             path.write_text(json.dumps({"failure": traceback.format_exc()}, ensure_ascii=False), encoding="utf-8")
             raise SystemExit(1)
+    elif os.environ.get('METEOR_VIDEO_INTERVAL_SMOKE_REPORT'):
+        from video_interval_smoke import run
+        from unittest.mock import patch
+        with patch.object(MeteorComposer, '_restore_autosave'), patch.object(MeteorComposer, '_setup_autosave'):
+            application = MeteorComposer()
+        try:
+            result = run(application)
+            Path(os.environ['METEOR_VIDEO_INTERVAL_SMOKE_REPORT']).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            Path(os.environ['METEOR_VIDEO_INTERVAL_SMOKE_REPORT']).write_text(json.dumps({'failure': traceback.format_exc()}), encoding='utf-8')
+            raise SystemExit(1)
+        finally:
+            application.destroy()
     elif os.environ.get('METEOR_CONTROL_POINTS_SMOKE_REPORT'):
         from control_points_smoke import run
         from unittest.mock import patch

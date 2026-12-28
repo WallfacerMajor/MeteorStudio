@@ -111,6 +111,7 @@ def scale_theme(root, style):
     factor = display_scale(root)
     for name in ('.', 'TButton', 'Primary.TButton', 'Quiet.TButton', 'Icon.TButton',
                  'Primary.Icon.TButton', 'Icon.TMenubutton', 'Icon.Toolbutton',
+                 'LauncherRow.TButton',
                  'Toolbutton', 'TMenubutton', 'TEntry', 'TSpinbox', 'TCombobox',
                  'Treeview.Heading', 'TNotebook.Tab', 'TLabelframe',
                  'Horizontal.TSeparator', 'Vertical.TSeparator'):

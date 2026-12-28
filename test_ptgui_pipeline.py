@@ -19,17 +19,52 @@ from ptgui_pipeline import (
     filter_sky_stars,
     make_star_sky_mask,
     load_confirmed_meteor_tracks,
+    confirmed_tracks_from_payload,
+    _retain_verified_points,
+    project_screening_review,
     project_confirmed_tracks,
     ptgui_solution_sanity,
     read_lens_info,
     siril_find_stars,
     match_star_pairs,
+    normalize_single_solution_pose,
+    transfer_single_solution,
+    validate_exported_alignment,
     _unique_star_pairs,
 )
 from background_tasks import TaskCancelledError
 
 
 class ExternalProcessCancellationTests(unittest.TestCase):
+    def test_ptgui_extra_points_removed_without_changing_verified_points(self):
+        verified = [{"0": [0, 0, 1, 2], "1": [1, 0, 3, 4], "t": 0}]
+        project = {"controlpoints": verified + [{"0": [0, 0, 5, 6], "1": [1, 0, 7, 8], "t": 0}]}
+        self.assertEqual(_retain_verified_points(project, verified), 1)
+        self.assertEqual(project["controlpoints"], verified)
+        with self.assertRaisesRegex(RuntimeError, "改变了已验证控制点"):
+            _retain_verified_points({"controlpoints": []}, verified)
+
+    def test_negative_review_geometry_maps_with_star_solution(self):
+        review = {"decision": "exclude", "analysis_width": 100, "analysis_height": 50,
+                  "candidates": [{"label": "not_meteor", "start": [10, 10], "end": [20, 20]}]}
+        pairs = [(np.array((x, y), np.float32), np.array((x + 10, y + 5), np.float32))
+                 for x, y in ((0, 0), (99, 0), (99, 49), (0, 49))]
+        mapped = project_screening_review(review, pairs, 100, 50)
+        self.assertEqual(mapped["decision"], "exclude")
+        self.assertEqual(mapped["candidates"][0]["label"], "not_meteor")
+        self.assertAlmostEqual(mapped["candidates"][0]["aligned_start_normalized"][0], 20 / 99, places=4)
+
+    def test_handoff_preserves_only_explicit_tracks_at_original_path(self):
+        source = str(Path("C:/original/DSC03150.ARW"))
+        track = {"start_normalized": [0.1, 0.2], "end_normalized": [0.8, 0.9], "locked": True}
+        payload = {"format": "meteor-confirmed-tracks-v1", "items": [
+            {"source_path": source, "source_name": "DSC03150.ARW", "tracks": [track]},
+        ]}
+        result = confirmed_tracks_from_payload(payload)
+        self.assertEqual(result[source.casefold()], [track])
+        self.assertEqual(result["dsc03150"], [track])
+        self.assertEqual(confirmed_tracks_from_payload({"format": "unknown", "items": payload["items"]}), {})
+
     def test_siril_success_returns_cancellable_runner_output(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -157,6 +192,74 @@ class AlignmentSolutionQualityTests(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertIn("旋转", message)
 
+    def test_reference_absolute_pose_is_rejected_even_with_small_relative_delta(self):
+        project = {
+            "imagegroups": [
+                {"position": {"params": {"yaw": -7.1, "pitch": 7.5, "roll": 13.4}}},
+                {"position": {"params": {"yaw": -6.5, "pitch": 7.2, "roll": 12.7}}},
+            ],
+            "panoramaparams": {"hfov": 84, "vfov": 62}, "globallenses": [],
+            "controlpoints": [],
+        }
+        accepted, message = ptgui_solution_sanity(project)
+        self.assertFalse(accepted)
+        self.assertIn("参考图姿态未归零", message)
+
+    def test_long_tail_control_point_distribution_is_rejected(self):
+        points = []
+        for index in range(12):
+            points.append({"0": [0, 0, index * 30, index * 20], "1": [1, 0, index * 30 + 3, index * 20 + 2]})
+        points.append({"0": [0, 0, 100, 100], "1": [1, 0, 650, 650]})
+        project = {
+            "imagegroups": [
+                {"position": {"params": {"yaw": 0, "pitch": 0, "roll": 0}}},
+                {"position": {"params": {"yaw": 0.1, "pitch": 0.1, "roll": 0.1}}},
+            ],
+            "panoramaparams": {"hfov": 84, "vfov": 62}, "globallenses": [],
+            "controlpoints": points,
+        }
+        accepted, message = ptgui_solution_sanity(project)
+        self.assertFalse(accepted)
+        self.assertIn("控制点分布异常", message)
+
+    def test_transfer_anchors_reference_and_keeps_only_relative_pose(self):
+        def group(yaw, pitch, roll):
+            return {
+                "globallens": 0,
+                "position": {"params": {"yaw": yaw, "pitch": pitch, "roll": roll}, "optimizerflags": {}},
+                "linkable": {"position": {"params": {"yaw": yaw, "pitch": pitch, "roll": roll}, "optimizerflags": {}}},
+            }
+        full = {"project": {"globallenses": [], "imagegroups": [group(0, 0, 0), group(0, 0, 0)], "controlpoints": [], "projectsettings": {"alignsettings": {}, "batchstitchersettings": {}}}}
+        proxy = {"project": {"globallenses": [], "imagegroups": [group(-7.1, 7.5, 13.4), group(-6.5, 7.2, 12.7)], "controlpoints": []}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            full_path, proxy_path = root / "full.pts", root / "proxy.pts"
+            full_path.write_text(json.dumps(full), encoding="utf-8")
+            proxy_path.write_text(json.dumps(proxy), encoding="utf-8")
+            transfer_single_solution(full_path, proxy_path)
+            result = json.loads(full_path.read_text(encoding="utf-8"))["project"]
+        reference, source = result["imagegroups"]
+        self.assertEqual(reference["position"]["params"], {"yaw": 0.0, "pitch": 0.0, "roll": 0.0})
+        self.assertAlmostEqual(source["position"]["params"]["yaw"], 0.6)
+        self.assertAlmostEqual(source["position"]["params"]["pitch"], -0.3)
+        self.assertAlmostEqual(source["position"]["params"]["roll"], -0.7)
+
+    def test_normalize_solved_proxy_anchors_reference_before_sanity(self):
+        def group(yaw, pitch, roll):
+            return {
+                "position": {"params": {"yaw": yaw, "pitch": pitch, "roll": roll}, "optimizerflags": {}},
+                "linkable": {"position": {"params": {"yaw": yaw, "pitch": pitch, "roll": roll}, "optimizerflags": {}}},
+            }
+        points = [{"0": [0, 0, x, y], "1": [1, 0, x + 3, y + 2]} for x, y in ((20, 20), (120, 40), (240, 60), (50, 140), (170, 190), (320, 200))]
+        payload = {"project": {"imagegroups": [group(-7.1, 7.5, 13.4), group(-6.5, 7.2, 12.7)], "controlpoints": points, "panoramaparams": {"hfov": 84, "vfov": 62}, "globallenses": []}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "solved.pts"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            normalize_single_solution_pose(path)
+            result = json.loads(path.read_text(encoding="utf-8"))["project"]
+        self.assertTrue(ptgui_solution_sanity(result)[0])
+        self.assertEqual(result["imagegroups"][0]["position"]["params"], {"yaw": 0.0, "pitch": 0.0, "roll": 0.0})
+
 
 class LensMetadataTests(unittest.TestCase):
     def test_reads_focal_length_per_file(self):
@@ -233,6 +336,26 @@ class LensMetadataTests(unittest.TestCase):
 
 
 class LayerExportConfigurationTests(unittest.TestCase):
+    def test_exported_alignment_qa_rejects_large_rotation_and_accepts_small_shift(self):
+        rng = np.random.default_rng(9)
+        image = np.zeros((600, 900, 3), dtype=np.uint8)
+        for x, y in rng.integers([30, 30], [870, 570], size=(180, 2)):
+            cv2.circle(image, (int(x), int(y)), int(rng.integers(1, 4)), (255, 255, 255), -1, cv2.LINE_AA)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = root / "base.png"
+            Image.fromarray(image).save(base)
+            small = cv2.warpAffine(image, np.float32([[1, 0, 3], [0, 1, -2]]), (900, 600))
+            large = cv2.warpAffine(image, cv2.getRotationMatrix2D((450, 300), 4.0, 1.0), (900, 600))
+            small_path, large_path = root / "small.png", root / "large.png"
+            Image.fromarray(small).save(small_path)
+            Image.fromarray(large).save(large_path)
+            accepted, _message = validate_exported_alignment(base, small_path)
+            rejected, message = validate_exported_alignment(base, large_path)
+        self.assertTrue(accepted)
+        self.assertFalse(rejected)
+        self.assertIn("导出对齐异常", message)
+
     def test_following_projects_export_only_the_meteor_layer_without_compression(self):
         project = {
             "outputcomponents": {},

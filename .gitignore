@@ -7,7 +7,16 @@ build/
 build_*/
 dist/
 dist_*/
+/build-*/
+/dist-*/
+/review-artifacts/
+/work-20*/
+/spec-20*/
+/ai-upgrade-*/
+/.m33-native-smoke/
+/.pytest_cache/
 *.spec.bak
+*.dmg
 MeteorStudio-*.zip
 MeteorStudio-*-Windows/
 interaction-smoke-*.json
@@ -23,6 +32,21 @@ MeteorStudio_PTGui*/
 *.ser
 *.mp4
 *.mov
+/experiments/*/runs/
+/experiments/*/dist-*/
+/experiments/*/build-*/
+/experiments/*/smoke-packaged.json
+/experiments/*/smoke-source.json
+/experiments/*/ui-verified.png
+/experiments/**/*.onnx
+/experiments/**/*.npz
+/experiments/**/*.pt
+/experiments/**/*.pth
+/experiments/**/*.safetensors
+/experiments/**/*.ckpt
+/*.npz
+/*.onnx
+!/candidate_dataset.npz
 
 # Editor and OS files
 .DS_Store
@@ -37,3 +61,4 @@ Thumbs.db
 *.p12
 *.key
 .venv*/
+.local-inference-runtime/

@@ -1,4 +1,3 @@
-import gc
 import json
 import tempfile
 import sys
@@ -147,20 +146,3 @@ class WhiteBalanceTests(unittest.TestCase):
             np.testing.assert_array_equal(read_source(output/"result.tif"), np.rot90(image,-1))
             with tifffile.TiffFile(output/"result.tif") as tif:
                 self.assertIn(34675, tif.pages[0].tags)
-
-    def test_real_tk_workflow(self):
-        import tkinter as tk
-        from white_balance_workspace import WhiteBalanceWindow
-        from white_balance_smoke import exercise_white_balance
-        from toolbox_smoke import pump
-        root = tk.Tk()
-        root.withdraw()
-        window = WhiteBalanceWindow(root)
-        try:
-            exercise_white_balance(root, window)
-        finally:
-            window._request_close()
-            pump(root, 1.4)
-            root.destroy()
-            del window, root
-            gc.collect()

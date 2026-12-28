@@ -43,7 +43,7 @@ def run(app, root):
         original=tifffile.memmap(demo/'input.tif')[900:1220,2700:3080,:3].copy()
         background=tifffile.memmap(demo/'starless.tif')[900:1220,2700:3080,:3].copy()
         source=folder/'source.tif';tifffile.imwrite(source,original,photometric='rgb')
-        with patch('app.filedialog.askopenfilename',return_value=str(source)) as picker, patch('app.filedialog.askdirectory') as output_picker:
+        with patch('app.filedialog.askopenfilename',return_value=str(source)) as picker, patch('app.filedialog.asksaveasfilename') as output_picker:
             click(app.empty_button if app.toolbox_mode else app.open_button)
             deadline=time.monotonic()+15
             while app.running:
@@ -87,16 +87,16 @@ def run(app, root):
         app.scale.event_generate('<ButtonRelease-1>',x=app.scale.winfo_width()*2//3,y=int(coords[1]))
         pump();assert app.amount.get()>55
         choose(app.mode_combo,'同时计算')
-        with patch('app.filedialog.askdirectory') as output_picker:
+        with patch('app.filedialog.asksaveasfilename') as output_picker:
             click(app.run_button);wait();assert output_picker.call_count==0
         assert app.live_pair is not None and not (app.session/'siril-result.tif').exists()
-        with patch('app.filedialog.askdirectory',return_value='') as output_picker:
+        with patch('app.filedialog.asksaveasfilename',return_value='') as output_picker:
             click(app.export_button)
             assert output_picker.call_count==1 and app.export_directory is None and not app.running
-        with patch('app.filedialog.askdirectory',return_value=str(folder)):
+        with patch('app.filedialog.asksaveasfilename',return_value=str(folder/'中文缩星.tif')):
             click(app.export_button);wait()
         first_export=app.export_directory
-        local=read_rgb(first_export/'local-result.tif')[0];siril=read_rgb(first_export/'siril-result.tif')[0]
+        local=read_rgb(first_export/'中文缩星-本地.tif')[0];siril=read_rgb(first_export/'中文缩星-Siril.tif')[0]
         assert local.shape==original.shape and siril.shape==original.shape
         assert json.loads((first_export/'comparison.json').read_text(encoding='utf-8'))['amount']==app.amount.get()/100
         assert np.any(np.abs(local-siril)>1/65535)
@@ -128,15 +128,15 @@ def run(app, root):
         before=(app.center,app.zoom)
         choose(app.view_combo,'Siril');assert (app.center,app.zoom)==before
         choose(app.view_combo,'三图对比');assert (app.center,app.zoom)==before
-        local_hash=hashlib.sha256((first_export/'local-result.tif').read_bytes()).hexdigest()
+        local_hash=hashlib.sha256((first_export/'中文缩星-本地.tif').read_bytes()).hexdigest()
         choose(app.mode_combo,'仅 Siril')
-        with patch('app.filedialog.askdirectory',return_value=str(folder)):
+        with patch('app.filedialog.asksaveasfilename',return_value=str(folder/'中文缩星.tif')):
             click(app.export_button);wait()
         assert app.export_directory!=first_export
-        assert not (app.export_directory/'local-result.tif').exists()
-        exported=read_rgb(app.export_directory/'siril-result.tif')[0]
+        assert not (app.export_directory/'中文缩星-本地.tif').exists()
+        exported=read_rgb(app.export_directory/'中文缩星.tif')[0]
         np.testing.assert_allclose(exported,reduce_siril_preview(read_rgb(source)[0],read_rgb(app.session/'starless.tif')[0],app.amount.get()/100),atol=4/65535)
-        assert hashlib.sha256((first_export/'local-result.tif').read_bytes()).hexdigest()==local_hash
+        assert hashlib.sha256((first_export/'中文缩星-本地.tif').read_bytes()).hexdigest()==local_hash
         assert 'pm' in (app.session/'siril-reduce.log').read_text(encoding='utf-8')
         assert hashlib.sha256(source.read_bytes()).hexdigest()==source_hash
         assert hashlib.sha256(engine.config.read_bytes()).hexdigest()==config_hash

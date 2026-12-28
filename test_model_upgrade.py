@@ -1,10 +1,11 @@
+import os
 import tempfile
 import unittest
-import queue
 from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 
 from meteor_learning import build_feedback_dataset
@@ -25,31 +26,32 @@ class ModelUpgradeTests(unittest.TestCase):
             model.predict_proba(x)[:, 1], atol=1e-7,
         )
 
-    def test_screening_classifies_candidates_beyond_old_twelve_limit(self):
-        from meteor_screening import MeteorScreeningWindow
+    def test_screening_classifies_more_than_twelve_real_image_proposals(self):
         from background_tasks import CancellationToken
-        image = np.full((90, 140, 3), 20, np.uint8)
-        seen = []
-        def features(_maps, _start, _end, score):
-            seen.append(score)
-            return np.zeros(34, np.float32)
+        from meteor_screening_core import classify_screening_proposal, run_screening_analysis
+
+        base = np.random.default_rng(15).integers(16, 34, (560, 700, 3), dtype=np.uint8)
+        image = base.copy()
+        for index in range(13):
+            x, y = 50 + (index % 3) * 170, 35 + 37 * index
+            cv2.line(image, (x, y), (x + 95, y + 8), (100, 100, 100), 1, cv2.LINE_AA)
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)
-            for index in range(3):
-                (source / f'frame_{index}.jpg').touch()
-            work_queue = queue.Queue()
-            window = SimpleNamespace(work_queue=work_queue, preview_cache_budget=32 << 20)
-            proposals = [((10, i + 20), (70, i + 20), i + 1) for i in range(13)]
-            with (patch('meteor_screening.capture_sort_key', side_effect=lambda p: ('', p.name)),
-                  patch('meteor_screening.screening_preview', return_value=image),
-                  patch('meteor_composer.load_meteor_ranker', return_value=None),
-                  patch('meteor_composer.detect_trails', return_value=(proposals, 0)),
-                  patch('meteor_screening.candidate_feature_vector', side_effect=features)):
-                MeteorScreeningWindow._analyze_worker(window, source, 1, str(source),
-                                                      CancellationToken('test', 1), '最高精度')
-            messages = list(work_queue.queue)
-            self.assertFalse(any(item[0] == 'analysis_error' for item in messages), messages)
-        self.assertIn(13, seen)
+            for index, frame in enumerate((base, image, base)):
+                self.assertTrue(cv2.imwrite(str(source / f"frame_{index}.png"), frame))
+            events = []
+            with patch.dict(os.environ, {"METEOR_DISABLE_PRETRAINED": "1",
+                                         "METEOR_CACHE_DISABLE": "1"}), patch(
+                    "meteor_screening_core.classify_screening_proposal",
+                    wraps=classify_screening_proposal) as classify:
+                run_screening_analysis(
+                    source, 1, str(source), CancellationToken("test", 1),
+                    "快速预筛", None, events.append, 32 << 20,
+                )
+        self.assertFalse([event for event in events if event[0] == "analysis_error"], events)
+        self.assertEqual(sum(event[0] == "analysis_finished" for event in events), 1)
+        bright_frame_calls = [call for call in classify.call_args_list if call.args[0][0].max() > 50]
+        self.assertGreaterEqual(len(bright_frame_calls), 13)
 
     def test_adjacent_and_cross_workflow_names_share_validation_group(self):
         self.assertEqual(sequence_group('DSC06021.tif'), sequence_group('screening:C:\\photos\\DSC06026.ARW'))

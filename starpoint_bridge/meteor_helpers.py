@@ -2,7 +2,9 @@
 # Only read-only detection/matching helpers; no rendering or image export pipeline.
 from __future__ import annotations
 import sys, shutil, subprocess
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 import cv2
 import numpy as np
@@ -79,31 +81,51 @@ def siril_find_stars(
     siril: Path, proxy: Path, work_dir: Path, name: str, max_stars: int = 1600,
     cancel_check: CancelCheck | None = None,
 ) -> tuple[np.ndarray, str]:
+    work_dir = work_dir.resolve()
+    proxy = proxy.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     list_name = f"{name}_stars.lst"
-    script = work_dir / f"{name}_findstars.ssf"
-    script.write_text(
-        "\n".join(
-            [
-                "requires 1.2.0",
-                f'load "{_script_path_text(proxy)}"',
-                "setfindstar reset -sigma=1.0 -roundness=0.20 -relax=on -radius=5",
-                f"findstar -out={list_name} -maxstars={max_stars}",
-                "close",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    return_code, output = _run_cancellable_process(
-        [str(siril), "-o", "-d", str(work_dir), "-s", str(script)],
-        work_dir, cancel_check,
-    )
-    if return_code != 0:
-        raise RuntimeError(f"Siril星点检测失败：{proxy.name}\n{output[-1200:]}")
     star_file = work_dir / list_name
-    if not star_file.is_file():
-        raise RuntimeError(f"Siril没有生成星表：{proxy.name}")
+    script_name = f"{name}_findstars.ssf"
+    # Windows can reject a long initial directory, and Siril can also reject a
+    # script or proxy beyond MAX_PATH. Stage this image's proxy only when needed.
+    needs_staging = sys.platform == "win32" and any(
+        len(str(path).encode("utf-16-le")) >= 520
+        for path in (proxy, work_dir / script_name, star_file)
+    )
+    process_directory = (TemporaryDirectory(prefix="siril-", ignore_cleanup_errors=True)
+                         if needs_staging else nullcontext(work_dir))
+    with process_directory as directory:
+        process_dir = Path(directory).resolve()
+        process_proxy = proxy
+        if needs_staging:
+            process_proxy = process_dir / "input.png"
+            shutil.copyfile(proxy, process_proxy)
+        script = process_dir / script_name
+        script.write_text(
+            "\n".join(
+                [
+                    "requires 1.2.0",
+                    f'load "{_script_path_text(process_proxy)}"',
+                    "setfindstar reset -sigma=1.0 -roundness=0.20 -relax=on -radius=5",
+                    f"findstar -out={list_name} -maxstars={max_stars}",
+                    "close",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return_code, output = _run_cancellable_process(
+            [str(siril), "-o", "-d", str(process_dir), "-s", str(script)],
+            process_dir, cancel_check,
+        )
+        if return_code != 0:
+            raise RuntimeError(f"Siril星点检测失败：{proxy.name}\n{output[-1200:]}")
+        process_star_file = process_dir / list_name
+        if not process_star_file.is_file():
+            raise RuntimeError(f"Siril没有生成星表：{proxy.name}")
+        if needs_staging:
+            shutil.copyfile(process_star_file, star_file)
     proxy_image = cv2.imdecode(np.fromfile(proxy, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
     if proxy_image is None:
         raise RuntimeError(f"无法读取Siril星点代理：{proxy.name}")
@@ -205,16 +227,17 @@ def match_star_pairs(
             cv2.line(meteor_feature_mask, p1, p2, 0, thickness, cv2.LINE_AA)
         except (KeyError, TypeError, ValueError, IndexError):
             continue
-    mk, md = sift.detectAndCompute(meteor_features, meteor_feature_mask)
-    bk, bd = sift.detectAndCompute(base_features, base_feature_mask)
+    from alignment_star_cache import sift_features
+    mk, md = sift_features(meteor_features, meteor_feature_mask, sift, algorithm="bridge-sift-v1")
+    bk, bd = sift_features(base_features, base_feature_mask, sift, algorithm="bridge-sift-v1")
     if md is None or bd is None:
         raise RuntimeError("Siril星区内没有足够的可匹配特征")
     candidates = cv2.BFMatcher(cv2.NORM_L2).knnMatch(md, bd, k=2)
     good = [pair[0] for pair in candidates if len(pair) == 2 and pair[0].distance < 0.78 * pair[1].distance]
     if len(good) < 4:
         raise RuntimeError(f"仅找到{len(good)}组候选星点")
-    source = np.float32([mk[m.queryIdx].pt for m in good])
-    target = np.float32([bk[m.trainIdx].pt for m in good])
+    source = mk[[m.queryIdx for m in good]]
+    target = bk[[m.trainIdx for m in good]]
     transform, inliers = cv2.findHomography(source, target, cv2.USAC_MAGSAC, 2.5, maxIters=150000, confidence=0.999)
     if transform is None or inliers is None:
         raise RuntimeError("无法建立可靠星空变换")

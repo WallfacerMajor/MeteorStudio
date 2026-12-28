@@ -24,39 +24,43 @@ class LaboratoryWindow(tk.Toplevel):
         self.geometry("1000x720")
         self.minsize(740, 520)
         self.protocol("WM_DELETE_WINDOW", self._request_close)
-        body = ttk.Frame(self, padding=(20, 16))
+        body = ttk.Frame(self, padding=(14, 12))
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text=MODES[mode][0], style="Hero.TLabel").pack(anchor="w", pady=8)
-        inspector = ttk.Frame(body, width=260)
+        ttk.Label(body, text=MODES[mode][0], style="Title.TLabel").pack(anchor="w", pady=(0, 8))
+        file_bar = ttk.Frame(body)
+        file_bar.pack(fill="x")
+        self.add_button = ttk.Button(file_bar, text="添加照片…", command=self.add_files)
+        self.add_button.pack(side="left")
+        self.clear_button = ttk.Button(file_bar, text="清空列表", command=self.clear)
+        self.clear_button.pack(side="left", padx=8)
+        self.open_button = ttk.Button(file_bar, text="打开结果文件夹", command=self.open_result, state="disabled")
+        self.open_button.pack(side="right")
+        inspector = ttk.Frame(body, width=270)
         self.edit_inspector = inspector
         inspector.pack(side="right", fill="y", padx=(12, 0))
         inspector.pack_propagate(False)
-        actions = ttk.Frame(inspector)
-        actions.pack(fill="x")
-        self.add_button = ttk.Button(actions, text="添加照片…", command=self.add_files)
-        self.add_button.pack(side="left")
-        self.remove_button = ttk.Button(actions, text="移除选中", command=self.remove_selected, state="disabled")
-        self.remove_button.pack(side="left", padx=(8, 0))
-        self.clear_button = ttk.Button(actions, text="清空列表", command=self.clear)
-        self.clear_button.pack(side="left", padx=8)
         self.status = tk.StringVar(value="")
         self.summary = tk.StringVar()
-        ttk.Label(body, textvariable=self.summary, style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
+        self.summary_label = ttk.Label(body, textvariable=self.summary, style="Muted.TLabel", wraplength=690)
+        self.summary_label.pack(anchor="w", fill="x", pady=(10, 0))
+        ttk.Label(body, text=MODES[mode][1], style="Muted.TLabel", wraplength=690).pack(anchor="w", fill="x")
+        ttk.Label(inspector, text="处理与输出", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
         footer = ttk.Frame(inspector)
-        footer.pack(side="bottom", fill="x", pady=(12, 0))
+        footer.pack(fill="x", pady=(10, 0))
         self.start_button = ttk.Button(footer, text="开始实验", style="Accent.TButton", command=self.start)
         self.start_button.pack(side="left")
         self.cancel_button = ttk.Button(footer, text="取消", command=self.cancel, state="disabled")
         self.cancel_button.pack(side="left", padx=8)
-        self.open_button = ttk.Button(footer, text="打开结果文件夹", command=self.open_result, state="disabled")
-        self.open_button.pack(side="right")
         status_label = ttk.Label(body, textvariable=self.status, wraplength=690)
         status_label.pack(side="bottom", fill="x", pady=8)
-        body.bind("<Configure>", lambda event: status_label.configure(wraplength=max(300, event.width - 40)))
+        body.bind("<Configure>", lambda event: (
+            status_label.configure(wraplength=max(300, event.width - 40)),
+            self.summary_label.configure(wraplength=max(300, event.width - 40)),
+        ))
         self.progress = ttk.Progressbar(body)
         self.progress.pack(side="bottom", fill="x")
         output = ttk.Frame(inspector)
-        output.pack(side="bottom", fill="x", pady=14)
+        output.pack(fill="x", pady=(0, 8), before=footer)
         ttk.Label(output, text="输出到").pack(side="left")
         self.destination = tk.StringVar()
         self.destination_entry = ttk.Entry(output, textvariable=self.destination)
@@ -77,10 +81,12 @@ class LaboratoryWindow(tk.Toplevel):
         self.files.grid(row=0, column=0, sticky="nsew")
         vertical.grid(row=0, column=1, sticky="ns")
         horizontal.grid(row=1, column=0, sticky="ew")
+        self.remove_button = ttk.Button(table, text="移除选中", command=self.remove_selected, state="disabled")
+        self.remove_button.grid(row=2, column=0, sticky="w", pady=(5, 0))
         table.rowconfigure(0, weight=1)
         table.columnconfigure(0, weight=1)
-        from workspace_layout import scroll_controls
-        scroll_controls(inspector, 235)
+        # This inspector contains only one output field and two actions. A
+        # scroll canvas here introduced an empty right pane and horizontal bar.
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
         self.refresh_controls()
         from action_icons import iconize_actions
@@ -135,7 +141,12 @@ class LaboratoryWindow(tk.Toplevel):
 
     def refresh_controls(self):
         minimum = 1 if self.mode == "quality" else 2
-        self.summary.set(f"{len(self.paths)} 张照片  ·  {'体检至少 1 张' if minimum == 1 else '叠加至少 2 张'}")
+        destination = self.destination.get().strip() if hasattr(self, "destination") else ""
+        self.summary.set(
+            f"{MODES[self.mode][0]} · {len(self.paths)} 张照片"
+            f" · 输出：{destination or '执行时选择目录'}"
+            f" · {'体检至少 1 张' if minimum == 1 else '叠加至少 2 张'}"
+        )
         for widget in (self.add_button, self.destination_entry, self.browse_button):
             widget.configure(state="disabled" if self.busy else "normal")
         self.clear_button.configure(state="normal" if self.paths and not self.busy else "disabled")

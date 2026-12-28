@@ -161,7 +161,8 @@ class LightPollutionWindow(WhiteBalanceWindow):
             return
         path = filedialog.askopenfilename(parent=self, title='选择光污染校正素材', filetypes=[('照片', '*.tif *.tiff *.png *.jpg *.jpeg *.arw *.nef *.nrw *.cr2 *.cr3 *.crw *.dng *.raf *.orf *.rw2')])
         if path and not self.busy:
-            self.submit('loaded', lambda token: (Path(path), make_pyramid(read_source(path), token)))
+            self.submit('loaded', lambda token: (Path(path), make_pyramid(
+                read_source(path, reuse_decode=True), token)))
 
     def submit(self, kind, work):
         self.drag = self.rectangle_start = None
@@ -196,7 +197,9 @@ class LightPollutionWindow(WhiteBalanceWindow):
         def failed(exc):
             if self.levels is not levels or revision!=self.model_revision:return
             self.model_pending=False;self.model=None;self.controls();self.schedule_render()
-            self.status.set(str(exc));append_runtime_log('光污染背景估计',str(exc))
+            self.status.set('背景估计失败；请查看可复制详情')
+            append_runtime_log('光污染背景估计',str(exc))
+            show_copyable_error('光污染背景估计', str(exc), parent=self)
         self._model_renderer.submit(id(levels),lambda:estimate(levels[0],settings,CancellationToken('model',revision)),done,failed)
 
     def reset(self):

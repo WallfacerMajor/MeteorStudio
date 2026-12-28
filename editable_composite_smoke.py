@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import faulthandler
 import tempfile
 import time
 from dataclasses import replace
@@ -40,13 +41,13 @@ def run_smoke(app) -> dict:
         app.control_notebook.tab(index, "text")
         for index in range(app.control_notebook.index("end"))
     ]
-    if tab_names != ["蒙版", "融合", "所选流星", "历史"]:
+    if tab_names != ["蒙版", "批量", "单颗", "历史"]:
         raise AssertionError(f"Unexpected workspace tabs: {tab_names}")
     required_controls = {
-        "B ✎ 画笔", "E ▱ 橡皮擦", "检测当前照片", "自动检测全部",
-        "保存项目", "载入项目", "自动优化当前流星", "自动优化全部流星",
+        "画笔（B）", "橡皮擦（E）", "检测当前图", "自动找全部流星",
+        "保存项目", "载入项目",
         "重置底图曝光", "导出合成结果",
-        "↶ 撤销", "↷ 重做", "历史记录",
+        "撤销", "重做", "历史记录", "精细清理",
     }
     available_controls = set()
     pending = [app]
@@ -64,10 +65,10 @@ def run_smoke(app) -> dict:
         raise AssertionError(f"UI reorganization hid controls: {sorted(missing_controls)}")
     restore_buttons = getattr(app, "selected_restore_buttons", ())
     if len(restore_buttons) != 2 or any(
-        not button.winfo_exists() or not button.cget("image") or not button.cget("command")
+        not button.winfo_exists() or not button.cget("text") or not button.cget("command")
         for button in restore_buttons
     ):
-        raise AssertionError("Selected-meteor restore actions are not available as icon buttons")
+        raise AssertionError("Selected-meteor restore actions are not available as labeled buttons")
     removed_exact_controls = {
         "生成并打开导出级精确预览", "打开已生成预览",
     } & available_controls
@@ -475,7 +476,12 @@ def run_smoke(app) -> dict:
         return real_selected_invalidate()
     app._invalidate_global_preview = count_selected_global
     app.restore_selected_original_blend()
+    # The fixture uses in-memory pixels and intentionally has no TIFF files.
+    # This assertion covers the local restore path, not background analysis.
+    real_auto_optimize_selected = app.auto_optimize_selected
+    app.auto_optimize_selected = lambda: None
     app.restore_selected_auto()
+    app.auto_optimize_selected = real_auto_optimize_selected
     app.original_sources[key] = Path(key)
     app.preview_aligned_source = source
     app.preview_original_source = source
@@ -584,7 +590,6 @@ def run_smoke(app) -> dict:
     app.canvas.event_generate("<ButtonRelease-1>", x=bx, y=by)
     app.update()
     pick_elapsed = time.perf_counter() - pick_started
-    print(f"Candidate pick response: {pick_elapsed:.3f}s", flush=True)
     deadline = time.monotonic() + 1.4
     while time.monotonic() < deadline:
         app.update()
@@ -947,17 +952,39 @@ def run_smoke(app) -> dict:
         app.update()
     app._invalidate_global_preview = count_full_rebuild
     app._schedule_global_exact_validation = count_exact_validation
-    app._request_global_preview = lambda signature: history_worker_calls.append(
-        ("request_global", signature)
-    )
-    app._schedule_automatic_exact_preview = lambda: history_worker_calls.append(
-        ("schedule_exact", "")
-    )
+    # Stale full-worker deliveries may ask to render while a local ROI is
+    # pending. The real entry-point guards make those calls harmless; monitor
+    # actual submissions and delayed jobs instead of counting no-op calls.
     app._begin_exact_preview = lambda signature, open_when_ready=False: history_worker_calls.append(
         ("begin_exact", signature, open_when_ready)
     )
     app.background_tasks.submit = count_history_submit
+    import meteor_composer as composer_module
+    real_show_copyable_error = composer_module.show_copyable_error
+    def fail_on_error_dialog(*args, **kwargs):
+        raise AssertionError(f"Unexpected error dialog during ROI smoke: {args}; {kwargs}")
+    composer_module.show_copyable_error = fail_on_error_dialog
+    def wait_for_local_roi(label):
+        deadline = time.monotonic() + 20
+        while app.object_roi_pending_boxes and time.monotonic() < deadline:
+            # This smoke cancels startup after-jobs above, including the queue
+            # poller; explicitly drain completed async ROI deliveries.
+            if not app.work_queue.empty():
+                app._poll_queue()
+            app.update()
+            time.sleep(0.01)
+        app.update()
+        if app.object_roi_pending_boxes or getattr(app, "last_incremental_delete_error", None):
+            raise AssertionError(
+                f"{label} local ROI did not finish: "
+                f"{getattr(app, 'last_incremental_delete_error', None)}; "
+                f"pending={len(app.object_roi_pending_boxes)}, "
+                f"drag={app.object_drag_mode}, "
+                f"active={app.background_tasks.active_count('object_roi')}, "
+                f"queue={app.work_queue.qsize()}, status={app.status.get()}"
+            )
     app._delete_selected_object()
+    wait_for_local_roi("Delete")
     deleted_pixels = app.global_preview_rgb.copy()
     if len(app.strokes[key]) != count - 1 or len(app.candidates[key]) != candidate_count - 1:
         raise AssertionError("Delete did not remove the locked candidate object")
@@ -976,6 +1003,7 @@ def run_smoke(app) -> dict:
     # metadata and its pixels; redo must remove both again. Keep every full-frame
     # entry point monitored beyond the old 320/1200 ms deferred windows.
     click_history_button(app.undo_button)
+    wait_for_local_roi("Undo")
     if len(app.strokes[key]) != count or len(app.candidates[key]) != candidate_count:
         raise AssertionError("Undo did not restore object and candidate metadata")
     undo_difference = np.abs(
@@ -990,6 +1018,7 @@ def run_smoke(app) -> dict:
             f"at {(max_x, max_y, max_channel)}, dirty={app.last_incremental_box})"
         )
     click_history_button(app.redo_button)
+    wait_for_local_roi("Redo")
     if len(app.strokes[key]) != count - 1 or len(app.candidates[key]) != candidate_count - 1:
         raise AssertionError("Redo did not remove object and candidate metadata")
     redo_difference = np.abs(
@@ -1000,6 +1029,7 @@ def run_smoke(app) -> dict:
             f"Redo changed the mask but did not remove its meteor pixels (max delta {redo_difference.max()})"
         )
     click_history_button(app.undo_button)
+    wait_for_local_roi("Second undo")
     deadline = time.monotonic() + 1.45
     while time.monotonic() < deadline:
         app.update_idletasks()
@@ -1011,6 +1041,7 @@ def run_smoke(app) -> dict:
     app._schedule_automatic_exact_preview = real_auto_exact
     app._begin_exact_preview = real_begin_exact
     app.background_tasks.submit = real_scheduler_submit
+    composer_module.show_copyable_error = real_show_copyable_error
     if full_rebuild_calls or exact_validation_calls or history_worker_calls:
         raise AssertionError(
             "Undo/redo launched full-frame work: "
@@ -1043,10 +1074,12 @@ def run_smoke(app) -> dict:
         return real_exact_cache_invalidate()
     app._invalidate_global_preview = count_exact_cache_delete_global
     app._delete_selected_object()
+    wait_for_local_roi("Evicted-cache delete")
     app._invalidate_global_preview = real_exact_cache_invalidate
     if exact_cache_delete_global_calls:
         raise AssertionError("Delete ignored the visible exact cache and rebuilt the full composite")
     app.undo_stroke()
+    wait_for_local_roi("Evicted-cache undo")
 
     app.view_mode.set("source")
     app._render_preview()
@@ -1218,6 +1251,15 @@ def run_smoke(app) -> dict:
             "Opening the upper material panel changed preview zoom without using a preview control: "
             f"{before_paths_toggle_zoom} -> {app.canvas_zoom}"
         )
+    # A persistent fit schedules one coalesced redraw after a genuine canvas
+    # allocation change.  Let that layout-only callback settle before taking
+    # the blank-click baseline; otherwise a slower packaged boot can make the
+    # next, unrelated click appear to have moved the viewport.
+    settle_deadline = time.monotonic() + 1.65
+    while time.monotonic() < settle_deadline:
+        app.update_idletasks()
+        app.update()
+        time.sleep(0.01)
     upper_x = max(1, app.paths_panel.winfo_width() - 4)
     upper_y = max(1, app.paths_panel.winfo_height() - 4)
     upper_root_x = app.paths_panel.winfo_rootx() + upper_x
@@ -1739,6 +1781,7 @@ def run_real_pointer_smoke(app) -> dict:
 
 def main() -> None:
     from meteor_composer import MeteorComposer
+    faulthandler.dump_traceback_later(45, repeat=True)
 
     from unittest.mock import patch
     with tempfile.TemporaryDirectory() as folder, patch.object(MeteorComposer, '_restore_autosave'), patch.object(MeteorComposer, '_setup_autosave'):

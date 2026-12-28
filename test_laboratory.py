@@ -17,24 +17,6 @@ class LaboratoryTests(unittest.TestCase):
                 run_experiment([root / "missing.tif"], root / "out", "quality", CancellationToken("test", 1))
             self.assertFalse((root / "out").exists())
 
-    def test_cancel_restart_pointer_regression(self):
-        import gc
-        import tkinter as tk
-        from laboratory_workspace import LaboratoryWindow
-        from laboratory_smoke import exercise_laboratory
-        from toolbox_smoke import pump
-        root = tk.Tk()
-        root.withdraw()
-        window = LaboratoryWindow(root, "mean")
-        try:
-            exercise_laboratory(root, window)
-        finally:
-            window._request_close()
-            pump(root, 1.4)
-            root.destroy()
-            del window, root
-            gc.collect()
-
     def test_png_preserves_16_bit_channels(self):
         import cv2
         from laboratory import read_pixels
@@ -85,35 +67,9 @@ class LaboratoryTests(unittest.TestCase):
         image[:10] = 65535
         self.assertEqual(quality_metrics(image)["clipped_fraction"], 0.5)
 
-    def test_real_tk_lab(self):
-        import tkinter as tk
-        from unittest.mock import patch
-        from laboratory_workspace import LaboratoryWindow
-        from toolbox_smoke import click, pump
-        with tempfile.TemporaryDirectory() as folder:
-            root_path = Path(folder)
-            source = root_path / "source"
-            source.mkdir()
-            paths = [source / f"{i}.tif" for i in range(2)]
-            for p in paths:
-                tifffile.imwrite(p, np.full((64, 80, 3), 12345, np.uint16), photometric="rgb")
-            root = tk.Tk()
-            root.withdraw()
-            window = LaboratoryWindow(root, "mean")
-            try:
-                with patch("laboratory_workspace.filedialog.askopenfilenames", return_value=tuple(map(str, paths))):
-                    click(root, window.add_button)
-                window.destination.set(str(root_path / "out"))
-                click(root, window.start_button)
-                pump(root, 1.6)
-                self.assertFalse(window.busy)
-                self.assertIsNotNone(window.result)
-                self.assertTrue((window.result / "result.tif").exists())
-                np.testing.assert_array_equal(tifffile.imread(window.result / "result.tif"), np.full((64,80,3),12345,np.uint16))
-            finally:
-                window._request_close()
-                pump(root, 1.4)
-                root.destroy()
-                import gc
-                del window, root
-                gc.collect()
+    def test_metrics_rgb_clipping_matches_channel_reduction(self):
+        rng = np.random.default_rng(44)
+        for shape in ((1, 1, 3), (127, 131, 3), (257, 269, 3)):
+            image = rng.integers(0, 65536, shape, dtype=np.uint16)
+            expected = np.count_nonzero(np.max(image, axis=2) >= 65500) / (shape[0] * shape[1])
+            self.assertEqual(quality_metrics(image)['clipped_fraction'], expected)

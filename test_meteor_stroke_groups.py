@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from meteor_composer import Stroke, build_mask_crop
+from meteor_composer_core import Stroke, build_mask_crop
 from meteor_stroke_groups import (
     connected_components_for_paints, directly_touching_paints, union_group_mask,
 )

@@ -1,55 +1,12 @@
 """Exact ROI output using remote, read-only source patches."""
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from dataclasses import replace
 import cv2
 import numpy as np
-from meteor_composer import MeteorComposer,Stroke,compose_meteor_sources,transformed_object_crop,auto_optimized_stroke
+from meteor_composer_core import (
+    Stroke, auto_optimized_stroke, compose_meteor_sources, transformed_object_crop,
+)
 
 class RemoteSourceRoiTests(unittest.TestCase):
-    def test_incremental_write_box_does_not_follow_other_layer_rectangles(self):
-        w,h=700,420
-        yy,xx=np.mgrid[:h,:w]
-        base=np.stack((20+xx//40,24+yy//24,28+xx//70),axis=-1).astype(np.uint8)
-        keys=[str(Path(f'photo-{i}.tif')) for i in range(3)]
-        sources=[]
-        for a,b,y in ((180,300,185),(290,450,255),(440,600,325)):
-            source=base.copy()
-            cv2.line(source,(a,y),(b,y),(220,190,225),3)
-            sources.append(source)
-        def line(a,b,y,feather):
-            return Stroke([(a/(w-1),y/(h-1)),(b/(w-1),y/(h-1))],12,feather)
-        before=line(180,300,185,3)
-        after=line(180,300,185,30)
-        layers={keys[0]:[after],keys[1]:[line(290,450,255,18)],keys[2]:[line(440,600,325,18)]}
-        settings=(True,True,15,25,'add',True,100,70,False)
-        full=base.copy()
-        for key,source in zip(keys,sources):
-            full,_=compose_meteor_sources(source,source,full,layers[key],*settings,background=base)
-        state=SimpleNamespace(
-            preview_base=base,global_preview_rgb=base.copy(),exact_preview_full_rgb=None,
-            preview_rgb=None,preview_source=sources[0],preview_aligned_source=sources[0],
-            preview_original_source=sources[0],current_path=Path(keys[0]),current_dims=(w,h),
-            pairs={key:Path(key) for key in keys},original_sources={},strokes=layers,
-            adjustment_defaults={'auto_optimize':False,'match_exposure':True,'curve_enabled':True,
-                                 'curve_shadows':15,'curve_highlights':25,'preserve_brightness':True,
-                                 'meteor_brightness':100,'background_cleanup':70},
-            image_adjustments={},blend_mode=SimpleNamespace(get=lambda:'add'),
-            object_roi_pending_boxes=[],
-            _uses_shared_base=lambda:True,_object_canvas_width=lambda key:w,
-            _preview_clone=lambda stroke,width:stroke,
-            _object_composite_settings=lambda key:settings,
-            _cached_layer_preview=lambda path,width,height:sources[keys.index(str(path))],
-            _cached_full_image=lambda path,precision:sources[keys.index(str(path))],
-        )
-        local,box=MeteorComposer._incremental_recomposed_object_image(
-            state,(keys[0],0),before,True,roi_only=True)
-        x0,y0,x1,y1=box
-        self.assertLess(x1-x0,450)
-        self.assertLess(y1-y0,300)
-        np.testing.assert_array_equal(local,full[y0:y1,x0:x1])
-
     def test_fixed_write_roi_uses_full_meteor_fitting_context(self):
         w,h=700,420
         yy,xx=np.mgrid[:h,:w]

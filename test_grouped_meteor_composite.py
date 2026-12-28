@@ -1,13 +1,11 @@
-"""Small numeric checks for logical-meteor compositing and project migration."""
+"""Small numeric checks for logical-meteor compositing with translated geometry."""
 
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
-from meteor_composer import (
-    MeteorComposer, Stroke, analyze_meteor_blend_parameters,
+from meteor_composer_core import (
+    Stroke, analyze_meteor_blend_parameters,
     compose_meteor_objects, meteor_source_annotations,
     stroke_for_image_crop, strokes_for_composite_crop,
 )
@@ -74,35 +72,6 @@ class GroupedCompositeTests(unittest.TestCase):
         self.assertTrue(np.array_equal(full[:35], base[:35]))
         one = stroke_for_image_crop(strokes[0], 160, 128, x0, y0, x1 - x0, y1 - y0)
         self.assertAlmostEqual(one.group_pivot_x * (x1 - x0 - 1) + x0, 75, places=5)
-
-    def test_old_connected_manual_strokes_migrate_but_separate_and_auto_do_not(self):
-        key = str(Path("photo.tif"))
-        values = [paint(40, 82, group=None), paint(75, 111, group=None),
-                  paint(120, 135, group=None), paint(80, 90, group=None)]
-        values[-1].auto_score = 0.8
-        state = SimpleNamespace(strokes={key: values}, current_path=Path(key),
-                                current_dims=(160, 128), _group_settings=MeteorComposer._group_settings)
-        self.assertTrue(MeteorComposer._ensure_connected_groups(state, key))
-        self.assertEqual(values[0].group_id, values[1].group_id)
-        self.assertNotEqual(values[1].group_id, values[2].group_id)
-        self.assertIsNone(values[3].group_id)
-
-    def test_new_contacted_paint_inherits_only_same_source_group_settings(self):
-        key = str(Path("photo.tif"))
-        original = paint(40, 82, group="edited")
-        original.brightness_override = 172.0
-        original.star_removal = 31.0
-        fresh = paint(75, 111, group="fresh")
-        fresh.width, fresh.feather = 9, 6
-        state = SimpleNamespace(strokes={key: [original, fresh]}, current_dims=(160, 128),
-                                _group_settings=MeteorComposer._group_settings)
-        MeteorComposer._inherit_contacted_group_settings(state, key, 1)
-        self.assertEqual((fresh.brightness_override, fresh.star_removal), (172.0, 31.0))
-        self.assertEqual((fresh.width, fresh.feather), (9, 6))
-        fresh.source_mode = "original"
-        fresh.brightness_override = None
-        MeteorComposer._inherit_contacted_group_settings(state, key, 1)
-        self.assertIsNone(fresh.brightness_override)
 
     def test_16bit_group_blend_and_annotations(self):
         source8, base8 = scene()

@@ -1,0 +1,23 @@
+{
+  "steps": [
+    {
+      "id": "balance",
+      "command": "color.white_balance",
+      "input": {
+        "source": "D:/请替换/原片/夜空 01.tif",
+        "output_dir": "D:/请替换/结果",
+        "settings": {"warmth": 10, "tint": -5}
+      }
+    },
+    {
+      "id": "quality",
+      "command": "laboratory.quality",
+      "input": {
+        "sources": [
+          {"$ref": {"step": "balance", "path": ["result", "result_path"]}}
+        ],
+        "output_dir": "D:/请替换/结果"
+      }
+    }
+  ]
+}

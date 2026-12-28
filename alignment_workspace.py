@@ -15,7 +15,9 @@ from ptgui_pipeline import (
     list_images,
     load_confirmed_meteor_tracks,
     read_lens_info,
+    oversized_panorama_reference,
     run_alignment_pipeline,
+    confirmed_tracks_from_payload,
 )
 from platform_utils import open_folder
 from error_dialog import show_copyable_error, show_runtime_log
@@ -37,18 +39,26 @@ LAB_CANVASES = {
 }
 
 
+def needs_alignment_review(status: str) -> bool:
+    from ptgui_pipeline import needs_alignment_review as shared_review_status
+    return shared_review_status(status)
+
+
 class ReferenceFocalError(ValueError):
     """Missing/invalid reference focal length, explained at its input."""
 
 
 class AlignmentWorkspace(tk.Toplevel):
-    def __init__(self, master, on_ready: Callable[[AlignmentResult], None], control_points_only: bool = False) -> None:
+    def __init__(self, master, on_ready: Callable[[AlignmentResult], None], control_points_only: bool = False,
+                 source_paths=None, screening_handoff: dict | None = None) -> None:
         super().__init__(master)
-        self.title("星野工具箱 — Siril + PTGui")
+        self.title("星野工具箱 — 逐张流星对齐")
         self.control_points_only = tk.BooleanVar(value=control_points_only)
         self.geometry("1120x800")
-        self.minsize(960, 700)
+        self.minsize(680, 460)
         self.on_ready = on_ready
+        self.source_paths = tuple(Path(path).resolve() for path in source_paths) if source_paths is not None else None
+        self.screening_handoff = screening_handoff
         self.base_path = tk.StringVar()
         self.meteor_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
@@ -69,8 +79,18 @@ class AlignmentWorkspace(tk.Toplevel):
             max_workers=1, thread_name_prefix="meteor-alignment"
         )
         self.running = False
+        self.cancel_pending = False
+        self.active_channel: str | None = None
         self.last_result: AlignmentResult | None = None
         self._build_ui()
+        if self.source_paths:
+            self.meteor_dir.set(str(self.source_paths[0].parent))
+            self.output_dir.set(str(self.source_paths[0].parent.parent / "Nightscape_Output"))
+            self.items = list(self.source_paths)
+            for index, path in enumerate(self.source_paths):
+                self.tree.insert("", "end", iid=str(index), text=path.name,
+                                 values=("待选参考图", "—", "—", "—", "—", "筛选保留名单"))
+            self.status.set(f"筛选保留 {len(self.source_paths)} 张，请选对齐参考图；仅处理下方名单，不扫描整个原片文件夹")
         self.base_path.trace_add("write", lambda *_: self._refresh_reference_focal_ui(Path(self.base_path.get())))
         from action_icons import iconize_actions
         iconize_actions(self)
@@ -88,17 +108,21 @@ class AlignmentWorkspace(tk.Toplevel):
         super().destroy()
 
     def _build_ui(self) -> None:
-        root = ttk.Frame(self, padding=12)
+        root = ttk.Frame(self, padding=8)
         root.pack(fill="both", expand=True)
         header = ttk.Frame(root)
         header.pack(fill="x")
-        ttk.Label(header, text="Siril 星点 + PTGui 控制点", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="Siril 星点 + PTGui 对齐", style="Title.TLabel").pack(side="left")
+        self.review_button = ttk.Button(header, text="定位待复查", command=self.focus_review, state="disabled")
+        self.review_button.pack(side="right")
+        self.review_summary = tk.StringVar(value="")
+        ttk.Label(header, textvariable=self.review_summary).pack(side="right", padx=(0, 8))
         inspector = ttk.Frame(root, width=360)
         self.edit_inspector = inspector
         inspector.pack(side="right", fill="y", padx=(12, 0))
         inspector.pack_propagate(False)
         from dpi_support import pixels
-        configuration = ttk.Notebook(inspector, height=pixels(self, 400))
+        configuration = ttk.Notebook(inspector, height=pixels(self, 292))
         configuration.pack(fill="x", pady=(0, 6))
         self.configuration = configuration
         inputs_tab = ttk.Frame(configuration, padding=6)
@@ -106,33 +130,31 @@ class AlignmentWorkspace(tk.Toplevel):
         lens_tab = ttk.Frame(configuration, padding=6)
         configuration.add(inputs_tab, text="输入与输出")
         configuration.add(lens_tab, text="镜头与投影")
-        paths = ttk.LabelFrame(inputs_tab, text="素材与输出", padding=8)
+        paths = ttk.Frame(inputs_tab, padding=4)
         self.input_panel = paths
         paths.pack(fill="x")
         self._path_row(paths, 0, "对齐参考图", self.base_path, self._choose_base, "选择文件…")
-        ttk.Label(paths, text="参考图焦距(mm)").grid(row=1, column=0, sticky="w")
+        ttk.Label(paths, text="参考图焦距(mm)").grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
         self.reference_focal_input = ttk.Spinbox(
             paths, from_=1, to=1000, increment=0.1,
             textvariable=self.reference_focal_length, width=9,
         )
-        self.reference_focal_input.grid(row=1, column=1, padx=(5, 18))
+        self.reference_focal_input.grid(row=3, column=0, sticky="w")
         ttk.Label(paths, textvariable=self.reference_focal_status).grid(
-            row=1, column=2, columnspan=6, sticky="w",
+            row=4, column=0, columnspan=2, sticky="w",
         )
-        self._path_row(paths, 2, "完整流星原图文件夹", self.meteor_dir, self._choose_meteors, "选择文件夹…")
-        self._path_row(paths, 3, "输出文件夹（可选）", self.output_dir, self._choose_output, "另选文件夹…")
-        paths.columnconfigure(1, weight=1)
+        self._path_row(paths, 3, "流星原图来源（筛选名单或文件夹）", self.meteor_dir, self._choose_meteors, "选择文件夹…")
+        self._path_row(paths, 4, "输出文件夹（可选）", self.output_dir, self._choose_output, "另选文件夹…")
+        paths.columnconfigure(0, weight=1)
 
-        settings = ttk.LabelFrame(lens_tab, text="镜头与星空区域", padding=8)
+        settings = ttk.Frame(lens_tab, padding=4)
         self.settings_panel = settings
         settings.pack(fill="x", pady=(8, 0))
-        ttk.Label(settings, text="素材EXIF缺失兜底焦距(mm)").grid(row=1, column=0, sticky="w", pady=(5, 0))
-        ttk.Spinbox(settings, from_=1, to=1000, increment=0.1, textvariable=self.focal_length, width=9).grid(row=1, column=1, padx=(5, 18), pady=(5, 0))
-        ttk.Label(settings, text="传感器对角线(mm)").grid(row=1, column=2, sticky="w", pady=(5, 0))
-        ttk.Spinbox(settings, from_=1, to=100, increment=0.1, textvariable=self.sensor_diagonal, width=9).grid(row=1, column=3, padx=(5, 18), pady=(5, 0))
-        ttk.Label(settings, text="星空区域").grid(row=1, column=4, sticky="w", pady=(5, 0))
-        ttk.Label(settings, text="自动识别").grid(row=1, column=5, columnspan=3, sticky="w", padx=5, pady=(5, 0))
-        settings.columnconfigure(5, weight=1)
+        ttk.Label(settings, text="素材 EXIF 缺失兜底焦距(mm)").grid(row=0, column=0, sticky="w", pady=(5, 0))
+        ttk.Spinbox(settings, from_=1, to=1000, increment=0.1, textvariable=self.focal_length, width=9).grid(row=1, column=0, sticky="w")
+        ttk.Label(settings, text="传感器对角线(mm)").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Spinbox(settings, from_=1, to=100, increment=0.1, textvariable=self.sensor_diagonal, width=9).grid(row=3, column=0, sticky="w")
+        ttk.Label(settings, text="星空区域 · 自动识别").grid(row=4, column=0, sticky="w", pady=(6, 0))
 
         laboratory = ttk.LabelFrame(lens_tab, text="对齐实验室", padding=8)
         self.laboratory_panel = laboratory
@@ -140,39 +162,42 @@ class AlignmentWorkspace(tk.Toplevel):
         ttk.Checkbutton(
             laboratory, text="启用实验室模式", variable=self.laboratory_mode,
             command=self._laboratory_changed,
-        ).pack(side="left")
-        ttk.Label(laboratory, text="输出投影").pack(side="left", padx=(18, 5))
+        ).pack(anchor="w")
+        ttk.Label(laboratory, text="输出投影").pack(anchor="w", pady=(6, 0))
         self.lab_projection_box = ttk.Combobox(
             laboratory, textvariable=self.lab_projection,
-            values=list(LAB_PROJECTIONS), state="disabled", width=24,
+            values=list(LAB_PROJECTIONS), state="disabled", width=20,
         )
-        self.lab_projection_box.pack(side="left")
-        ttk.Label(laboratory, text="公共画布").pack(side="left", padx=(18, 5))
+        self.lab_projection_box.pack(fill="x")
+        ttk.Label(laboratory, text="公共画布").pack(anchor="w", pady=(6, 0))
         self.lab_canvas_box = ttk.Combobox(
             laboratory, textvariable=self.lab_canvas,
-            values=list(LAB_CANVASES), state="disabled", width=22,
+            values=list(LAB_CANVASES), state="disabled", width=20,
         )
-        self.lab_canvas_box.pack(side="left")
+        self.lab_canvas_box.pack(fill="x")
         mode_row = ttk.Frame(inspector)
         mode_row.pack(fill="x", pady=(8, 0))
         self.mode_button = ttk.Checkbutton(mode_row, text="仅生成控制点工程（跳过 16 位图层导出）", variable=self.control_points_only, command=self._laboratory_changed)
         self.mode_button.pack(side="left")
 
         actions = ttk.Frame(inspector)
-        actions.pack(fill="x", pady=8)
-        self.scan_button = ttk.Button(actions, text="1. 扫描素材", command=self.scan)
-        self.scan_button.pack(side="left")
-        self.run_button = ttk.Button(actions, text="2. 生成控制点工程" if self.control_points_only.get() else "2. 对齐并导出16位图层", command=self.run, state="disabled", style="Accent.TButton")
-        self.run_button.pack(side="left", padx=8)
+        actions.pack(fill="x", pady=(6, 4))
+        self.scan_button = ttk.Button(actions, text="扫描素材", command=self.scan)
+        self.scan_button.grid(row=0, column=0, sticky="ew")
+        self.run_button = ttk.Button(actions, text="生成控制点工程" if self.control_points_only.get() else "对齐并导出16位图层", command=self.run, state="disabled", style="Accent.TButton")
+        self.run_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        self.cancel_button = ttk.Button(actions, text="取消任务", command=self.cancel_task, state="disabled")
+        self.cancel_button.grid(row=0, column=2, sticky="ew", padx=(5, 0))
         self.load_button = ttk.Button(
-            actions, text="3. 使用对齐结果并返回流星合成",
+            actions, text="使用对齐结果并返回合成",
             command=self.load_result, state="disabled",
         )
-        self.load_button.pack(side="left")
+        self.load_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         self.open_output_button = ttk.Button(
             actions, text="打开导出文件夹", command=self._open_output_folder, state="disabled",
         )
-        self.open_output_button.pack(side="left", padx=(8, 0))
+        self.open_output_button.grid(row=1, column=2, sticky="ew", padx=(5, 0), pady=(5, 0))
+        actions.columnconfigure((0, 1, 2), weight=1)
         result_actions = ttk.Frame(inspector)
         result_actions.pack(fill="x", pady=(0, 8))
         self.creative_button = ttk.Button(result_actions, text="选中待处理项 → 创意放置", command=self.mark_creative, state="disabled")
@@ -203,8 +228,24 @@ class AlignmentWorkspace(tk.Toplevel):
         horizontal = ttk.Scrollbar(results, orient="horizontal", command=self.tree.xview)
         horizontal.grid(row=1, column=0, sticky="ew")
         self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.tree.bind("<<TreeviewSelect>>", self._selection_changed)
+        self.tree.bind("<Configure>", self._resize_tree_columns, add="+")
+        self.tree.tag_configure("review", foreground="#e3b85e")
+        self.tree.tag_configure("ready", foreground="#85cdb2")
         results.columnconfigure(0, weight=1)
         results.rowconfigure(0, weight=1)
+        detail_header = ttk.Frame(results)
+        detail_header.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 2))
+        ttk.Label(detail_header, text="当前行详情").pack(side="left")
+        self.open_item_button = ttk.Button(detail_header, text="打开该行工程文件夹", command=self.open_selected_project, state="disabled")
+        self.open_item_button.pack(side="right")
+        self.detail = tk.Text(results, height=5, wrap="word", relief="flat", padx=8, pady=6, font="TkDefaultFont")
+        self.detail.grid(row=3, column=0, sticky="ew")
+        detail_scroll = ttk.Scrollbar(results, orient="vertical", command=self.detail.yview)
+        detail_scroll.grid(row=3, column=1, sticky="ns")
+        self.detail.configure(yscrollcommand=detail_scroll.set)
+        self.detail.insert("1.0", "扫描素材后选择一张照片，查看焦距与运行结果。")
+        self.detail.configure(state="disabled")
 
         footer = ttk.Frame(root)
         footer.pack(side="bottom", fill="x", pady=(8, 0), before=inspector)
@@ -213,19 +254,22 @@ class AlignmentWorkspace(tk.Toplevel):
         self.progress.pack(side="right")
 
         from workspace_layout import scroll_controls, stack_controls
-        scroll_controls(inputs_tab, 310)
-        scroll_controls(lens_tab, 310)
+        # The inspector itself scrolls. Keeping a second scroll area inside
+        # each tab hid the output path and made mouse wheels ambiguous.
         for section in (mode_row, actions, result_actions):
             stack_controls(section, 330)
         scroll_controls(inspector, 335, reflow=False)
 
     def _path_row(self, parent, row, label, variable, callback, button_text) -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
-        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8, pady=2)
-        ttk.Button(parent, text=button_text, command=callback).grid(row=row, column=2, pady=2)
+        label_row = row * 2
+        if row >= 3:
+            label_row += 1
+        ttk.Label(parent, text=label).grid(row=label_row, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Entry(parent, textvariable=variable, width=12).grid(row=label_row + 1, column=0, sticky="ew", pady=2)
+        ttk.Button(parent, text=button_text, command=callback).grid(row=label_row + 1, column=1, padx=(5, 0), pady=2)
 
     def _choose_base(self) -> None:
-        path = filedialog.askopenfilename(title="选择对齐参考图", filetypes=[("图像", "*.tif *.tiff *.jpg *.jpeg *.png")])
+        path = filedialog.askopenfilename(title="选择对齐参考图", filetypes=[("图像", "*.arw *.nef *.nrw *.cr2 *.cr3 *.crw *.tif *.tiff *.jpg *.jpeg *.png")])
         if path:
             self.base_path.set(path)
 
@@ -233,7 +277,6 @@ class AlignmentWorkspace(tk.Toplevel):
         self.reference_focal_input.configure(state="normal")
         self.reference_focal_status.set(message)
         self.configuration.select(self.inputs_tab)
-        self.inputs_tab._inspector_canvas.yview_moveto(0)
         self.edit_inspector._inspector_canvas.yview_moveto(0)
         self.reference_focal_input.focus_set()
         self.reference_focal_input.selection_range(0, "end")
@@ -245,6 +288,11 @@ class AlignmentWorkspace(tk.Toplevel):
             self.reference_focal_status.set("")
             return
         try:
+            if oversized_panorama_reference(path):
+                self.reference_focal_length.set("")
+                self.reference_focal_input.configure(state="disabled")
+                self.reference_focal_status.set("超大 PTGui 银拱：请使用银拱对齐入口并同时选择原 PTS")
+                return
             diagonal = float(self.sensor_diagonal.get())
             info = read_lens_info(path, 1.0, diagonal)
             if info.source.startswith("EXIF"):
@@ -299,6 +347,11 @@ class AlignmentWorkspace(tk.Toplevel):
         path = filedialog.askdirectory(title="选择完整流星原图文件夹")
         if path:
             current_output = self.output_dir.get().strip()
+            self.source_paths = None
+            self.screening_handoff = None
+            self.items = []
+            self.tree.delete(*self.tree.get_children())
+            self.status.set("已改为手动文件夹模式；筛选名单已释放，请扫描当前文件夹")
             self.meteor_dir.set(path)
             if not current_output or current_output == previous_default:
                 self.output_dir.set(str(Path(path).parent / "Nightscape_Output"))
@@ -325,6 +378,8 @@ class AlignmentWorkspace(tk.Toplevel):
         ptgui, siril = Path(self.ptgui_path.get()), Path(self.siril_path.get())
         if not base.is_file():
             raise ValueError("请选择有效的对齐参考图")
+        if oversized_panorama_reference(base):
+            raise ValueError("这是超大 PTGui 银拱底图；请使用银拱对齐入口并同时选择原 PTS 工程")
         if not meteor_dir.is_dir():
             raise ValueError("请选择有效的流星原图文件夹")
         output_text = self.output_dir.get().strip()
@@ -355,17 +410,22 @@ class AlignmentWorkspace(tk.Toplevel):
             show_copyable_error("星空对齐", str(exc), parent=self)
             return
         self.running = True
+        self.cancel_pending = False
+        self.active_channel = "scan"
+        self.cancel_button.configure(state="normal")
         self.last_result = None
+        self.review_summary.set("")
         self._set_inputs_running(True)
-        for button in (self.run_button, self.load_button, self.open_output_button, self.creative_button, self.discard_button):
+        for button in (self.run_button, self.load_button, self.open_output_button, self.creative_button, self.discard_button, self.review_button):
             button.configure(state="disabled")
         self.status.set("正在扫描素材与 EXIF…")
 
         def worker(token):
-            sources = list_images(folder)
+            sources = list(self.source_paths) if self.source_paths is not None else list_images(folder)
             if not sources:
                 raise ValueError("素材文件夹中没有可用图像")
-            tracks = load_confirmed_meteor_tracks(folder)
+            tracks = (confirmed_tracks_from_payload(self.screening_handoff.get("confirmed_tracks", {}))
+                      if self.screening_handoff is not None else load_confirmed_meteor_tracks(folder))
             rows = []
             for path in sources:
                 token.raise_if_cancelled()
@@ -388,7 +448,8 @@ class AlignmentWorkspace(tk.Toplevel):
             base, folder, output, ptgui, siril = self._validated_paths()
             # Re-scan when an editable path changed after the previous scan.
             sources = tuple(self.items)
-            if not sources or list(sources) != list_images(folder):
+            current_sources = list(self.source_paths) if self.source_paths is not None else list_images(folder)
+            if not sources or list(sources) != current_sources:
                 raise ValueError("请先成功扫描当前素材文件夹")
             tracks = {key: list(value) for key, value in self.confirmed_tracks_by_file.items()}
             export_layers = not self.control_points_only.get()
@@ -415,6 +476,9 @@ class AlignmentWorkspace(tk.Toplevel):
         self.ptgui_path.set(str(ptgui))
         self.siril_path.set(str(siril))
         self.running = True
+        self.cancel_pending = False
+        self.active_channel = "alignment"
+        self.cancel_button.configure(state="normal")
         self._set_inputs_running(True)
         self.last_result = None
         self.run_button.configure(state="disabled")
@@ -422,10 +486,14 @@ class AlignmentWorkspace(tk.Toplevel):
         self.open_output_button.configure(state="disabled")
         self.creative_button.configure(state="disabled")
         self.discard_button.configure(state="disabled")
+        self.review_button.configure(state="disabled")
         self.progress["value"] = 0
 
         def report(value: float, text: str) -> None:
             self.worker_queue.put(("progress", value, text))
+
+        def report_item(index, item) -> None:
+            self.worker_queue.put(("item", index, item))
 
         def worker(token: CancellationToken) -> AlignmentResult:
             return run_alignment_pipeline(
@@ -436,6 +504,8 @@ class AlignmentWorkspace(tk.Toplevel):
                 panorama_projection=projection, canvas_scale=canvas_scale,
                 cancel_check=token.raise_if_cancelled,
                 confirmed_tracks_by_file=tracks,
+                item_progress=report_item,
+                screening_handoff=self.screening_handoff,
             )
 
         def failed(exc: Exception, details: str) -> None:
@@ -447,6 +517,14 @@ class AlignmentWorkspace(tk.Toplevel):
             on_result=lambda result: self.worker_queue.put(("done", result)),
             on_error=failed, replace=True,
         )
+
+    def cancel_task(self) -> None:
+        if not self.running or self.cancel_pending or not self.active_channel:
+            return
+        self.cancel_pending = True
+        self.background_tasks.cancel(self.active_channel)
+        self.cancel_button.configure(state="disabled")
+        self.status.set("正在取消；等待当前照片处理停止…")
 
     def _set_inputs_running(self, running: bool) -> None:
         def children(widget):
@@ -474,7 +552,11 @@ class AlignmentWorkspace(tk.Toplevel):
             while True:
                 item = self.worker_queue.get_nowait()
                 if item[0] == "scanned":
+                    if self.cancel_pending:
+                        continue
                     self.running = False
+                    self.active_channel = None
+                    self.cancel_button.configure(state="disabled")
                     self._set_inputs_running(False)
                     self.items, self.confirmed_tracks_by_file, rows, focal, source = item[1]
                     self.tree.delete(*self.tree.get_children())
@@ -482,15 +564,29 @@ class AlignmentWorkspace(tk.Toplevel):
                         self.tree.insert("", "end", iid=str(index), text=path.name, values=values)
                     self.run_button.configure(state="normal")
                     self.status.set(f"扫描完成：{len(self.items)} 张；参考图 {focal:.1f}mm（{source}）")
+                    if self.items:
+                        self.tree.selection_set("0")
                 elif item[0] == "progress":
+                    if self.cancel_pending:
+                        continue
                     _, value, text = item
                     self.progress["value"] = value
                     self.status.set(text)
+                elif item[0] == "item":
+                    if not self.cancel_pending:
+                        self._show_item(item[1], item[2])
                 elif item[0] == "done":
+                    if self.cancel_pending:
+                        continue
                     self.running = False
+                    self.active_channel = None
+                    self.cancel_button.configure(state="disabled")
                     self._set_inputs_running(False)
                     self.last_result = item[1]
                     self._show_result(self.last_result)
+                    review_count = sum(needs_alignment_review(row.status) for row in self.last_result.items)
+                    self.review_button.configure(state="normal" if review_count else "disabled")
+                    self.review_summary.set(f"待复查 {review_count} 张" if review_count else "全部已处理")
                     self.run_button.configure(state="normal")
                     has_layers = any(item.output_layer for item in self.last_result.items)
                     self.load_button.configure(state="normal" if has_layers else "disabled")
@@ -501,15 +597,13 @@ class AlignmentWorkspace(tk.Toplevel):
                         f"实验完成：{self.last_result.projection} · 画布 {self.last_result.canvas_scale:.0%}"
                         if self.last_result.laboratory else ("控制点工程处理完成" if not has_layers else "正式对齐完成")
                     )
-                    self.status.set(f"{mode}：{self.last_result.project_dir}")
-                    if messagebox.askyesno(
-                        "星空对齐与分层导出",
-                        f"{mode}。\n\n输出位置：\n{self.last_result.project_dir}\n\n是否打开文件夹？",
-                        parent=self,
-                    ):
-                        self._open_output_folder()
+                    self.status.set(f"{mode}：{len(self.last_result.items)} 张，待复查 {review_count} 张。可打开结果文件夹查看工程与日志。")
                 elif item[0] in {"error", "scan_error"}:
+                    if self.cancel_pending:
+                        continue
                     self.running = False
+                    self.active_channel = None
+                    self.cancel_button.configure(state="disabled")
                     self._set_inputs_running(False)
                     self.run_button.configure(state="normal")
                     if item[0] == "scan_error":
@@ -522,6 +616,14 @@ class AlignmentWorkspace(tk.Toplevel):
                     )
         except queue.Empty:
             pass
+        if self.cancel_pending and self.active_channel and self.background_tasks.active_count(self.active_channel) == 0:
+            self.running = False
+            self.cancel_pending = False
+            self.active_channel = None
+            self._set_inputs_running(False)
+            self.cancel_button.configure(state="disabled")
+            self.run_button.configure(state="normal" if self.items else "disabled")
+            self.status.set("任务已取消；可重新扫描或继续调整参数")
         if self.winfo_exists():
             self._poll_id = self.after(120, self._poll_queue)
 
@@ -531,10 +633,71 @@ class AlignmentWorkspace(tk.Toplevel):
             item = by_source.get(str(source))
             if item is None:
                 continue
-            error = "—" if item.median_error is None else f"{item.median_error:.2f}px"
-            focal = "—" if item.focal_length is None else f"{item.focal_length:.1f}mm"
-            sky = "—" if item.sky_coverage is None else f"{item.sky_coverage * 100:.1f}%"
-            self.tree.item(str(index), values=(item.status, focal, sky, item.control_points or "—", error, item.message))
+            self._show_item(index, item)
+
+    def _resize_tree_columns(self, _event=None) -> None:
+        # Keep filename and state visible together in compact windows; the
+        # numeric columns remain available by horizontal scrolling and detail.
+        available = self.tree.winfo_width()
+        if available > 100:
+            self.tree.column("#0", width=max(150, min(260, available - 145)))
+
+    def _show_item(self, index: int, item) -> None:
+        iid = str(index)
+        if not self.tree.exists(iid):
+            return
+        error = "—" if item.median_error is None else f"{item.median_error:.2f}px"
+        focal = "—" if item.focal_length is None else f"{item.focal_length:.1f}mm"
+        sky = "—" if item.sky_coverage is None else f"{item.sky_coverage * 100:.1f}%"
+        self.tree.item(iid, values=(item.status, focal, sky, item.control_points or "—", error, item.message))
+        tag = "review" if needs_alignment_review(item.status) else "ready" if "已导出" in item.status or "工程已生成" in item.status else ""
+        self.tree.item(iid, tags=(tag,) if tag else ())
+        if iid in self.tree.selection():
+            self._selection_changed()
+
+    def _selection_changed(self, _event=None) -> None:
+        selected = self.tree.selection()
+        if not selected:
+            return
+        iid = selected[0]
+        if not self.tree.exists(iid):
+            return
+        values = self.tree.item(iid, "values")
+        if len(values) < 6:
+            return
+        name = self.tree.item(iid, "text")
+        status, focal, sky, count, error, message = values
+        detail = f"{name} · {status}\n焦距 {focal}  |  星点有效区 {sky}  |  控制点 {count}  |  误差 {error}\n{message}"
+        if needs_alignment_review(status):
+            detail += "\n下一步：检查该张独立 PTGui 工程；对齐不可靠时保留原始素材供手动放置。"
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", detail)
+        self.detail.configure(state="disabled")
+        self.open_item_button.configure(state="normal" if self.last_result is not None else "disabled")
+
+    def open_selected_project(self) -> None:
+        if self.last_result is None or not self.tree.selection():
+            return
+        index = int(self.tree.selection()[0])
+        source = self.items[index]
+        projects = Path(self.last_result.project_dir) / "ptgui_project"
+        ready = projects / "ready_projects" / f"{source.stem}_READY.pts"
+        sky = projects / "sky_projects" / f"{source.stem}_sky.pts"
+        target = ready if ready.is_file() else sky if sky.is_file() else Path(self.last_result.project_dir)
+        try:
+            open_folder(str(target.parent if target.is_file() else target))
+        except Exception as exc:
+            show_copyable_error("打开工程文件夹", str(exc), parent=self)
+
+    def focus_review(self) -> None:
+        for iid in self.tree.get_children():
+            status = str(self.tree.set(iid, "status"))
+            if needs_alignment_review(status):
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+                self.tree.see(iid)
+                return
 
     def load_result(self) -> None:
         if self.last_result is None:
@@ -611,5 +774,6 @@ class AlignmentWorkspace(tk.Toplevel):
             self.status.set(f"已丢弃{len(selected)}张失败素材")
 
 
-def open_alignment_workspace(master, on_ready: Callable[[AlignmentResult], None], control_points_only: bool = False):
-    return AlignmentWorkspace(master, on_ready, control_points_only)
+def open_alignment_workspace(master, on_ready: Callable[[AlignmentResult], None], control_points_only: bool = False,
+                             source_paths=None, screening_handoff: dict | None = None):
+    return AlignmentWorkspace(master, on_ready, control_points_only, source_paths, screening_handoff)

@@ -6,14 +6,30 @@ from PIL import Image, ImageDraw, ImageTk
 
 TOOLS = {
     '流星批量筛选': 'search', '星空对齐': 'align', '流星合成功能': 'layers',
-    '视频动态': 'film', 'Siril + PTGui 控制点': 'nodes', '白平衡与改机校准': 'temperature',
+    '视频动态': 'film', '延时流星同屏': 'film', '视频流星剪辑': 'film_cut', 'Siril + PTGui 控制点': 'nodes', '白平衡与改机校准': 'temperature',
     '光污染渐变校正': 'horizon', '星轨叠加': 'trails', '已对齐降噪': 'stack', '批量画质体检': 'chart', '缩星': 'star_reduce',
 }
-TOGGLES = ('画笔', '橡皮擦', '手型平移', '查看原图', '原图精细预览', '候选标记', '取样', '最终效果', '来源标注', '保留音频', '拖框保护')
+TOGGLES = ('画笔', '橡皮擦', '手型平移')
+# Only familiar canvas and window controls may hide their label.  In
+# particular an explicit _action_icon_key cannot turn a business action into
+# an unlabeled button.
+ICON_ACTIONS = {
+    '设置', '日志', '打开文件夹', '撤销', '重做', '放大', '缩小',
+    '适合', '适合窗口', '适应', '适应窗口', '1:1', '100%',
+    '手型平移', '画笔', '橡皮擦', '+', '＋', '−', '-',
+}
+# These choices need their words to distinguish the consequence.
+TEXT_ACTIONS = ('取消', '关闭', '不是流星', '排除', '丢弃', '是流星',
+                '保留', '全选', '清除判断', '清除全部', '恢复自动判断')
 
 
 def action_key(text):
     plain = str(text).strip(' …')
+    if any(word in plain for word in TEXT_ACTIONS):
+        return None
+    if plain == '区域选择':return 'region_select'
+    if plain == '强制刷新融合':return 'refresh'
+    if plain == '重新测量自动蒙版':return 'refresh'
     if plain == '手型平移':return 'hand'
     if plain in TOOLS:
         return TOOLS[plain]
@@ -54,10 +70,10 @@ def action_key(text):
     ):
         if any(word in plain for word in words):
             return key
-    return {'+': 'plus', '−': 'minus', '◀': 'back', '▶': 'play'}.get(plain, 'sliders')
+    return {'+': 'plus', '−': 'minus', '◀': 'back', '▶': 'play'}.get(plain)
 
 
-def icon_image(key, size=22, color='#eeeeee'):
+def icon_image(key, size=22, color='#dce2e6'):
     """Draw at 4x resolution; no symbol font or third-party artwork required."""
     image = Image.new('RGBA', (96, 96))
     d = ImageDraw.Draw(image)
@@ -79,6 +95,8 @@ def icon_image(key, size=22, color='#eeeeee'):
     elif key in ('search','search_all'):
         oval((3,3,16,16));line([(15,15),(21,21)])
         if key=='search_all':line([(5,9),(14,9)]);line([(9.5,5),(9.5,14)])
+    elif key == 'filter':
+        line([(3,5),(21,5),(14,13),(14,20),(10,18),(10,13),(3,5)])
     elif key in ('open','folder'):
         line([(3,19),(3,6),(9,6),(11,9),(21,9),(18,19),(3,19)])
         if key=='open':line([(7,14),(17,14)]);line([(12,11),(12,17)])
@@ -113,6 +131,20 @@ def icon_image(key, size=22, color='#eeeeee'):
     elif key=='protect':
         line([(12,2),(21,6),(20,14),(12,22),(4,14),(3,6),(12,2)])
         line([(7,12),(10,15),(17,8)])
+    elif key=='region_select':
+        # A marquee plus a small pointer/crosshair, deliberately distinct from
+        # the four expanding corners used by the fit icon.
+        line([(3,9),(3,3),(9,3)], 2)
+        line([(15,3),(21,3),(21,9)], 2)
+        line([(3,15),(3,21),(9,21)], 2)
+        line([(15,21),(21,21),(21,15)], 2)
+        for x in (10, 13.5): line([(x,3),(x+1.5,3)], 1.4)
+        for x in (10, 13.5): line([(x,21),(x+1.5,21)], 1.4)
+        line([(10,8),(10,17)], 1.3); line([(7,12.5),(13,12.5)], 1.3)
+        line([(14,14),(20,20),(17,19),(16,22),(14,14)], 1.4)
+    elif key=='refresh':
+        d.arc((16,16,80,80),35,325,fill=color,width=7)
+        line([(19,5),(21,11),(15,11)],2)
     elif key in ('collapse','expand'):
         line([(5,15),(12,8),(19,15)] if key=='collapse' else [(5,8),(12,15),(19,8)])
     elif key=='grid':
@@ -159,6 +191,11 @@ def icon_image(key, size=22, color='#eeeeee'):
         box((2,4,22,20),1)
         for x in (5,11,17):line([(x,4),(x,7)]);line([(x,17),(x,20)])
         line([(9,9),(15,12),(9,15),(9,9)])
+    elif key=='film_cut':
+        box((2,4,22,20),1)
+        for x in (5,19):line([(x,4),(x,7)]);line([(x,17),(x,20)])
+        line([(9,6),(17,18)]);line([(17,6),(9,18)])
+        oval((5,8,8,11));oval((5,13,8,16))
     elif key=='horizon':
         line([(2,19),(22,19)]);d.arc((16,16,80,80),180,360,fill=color,width=6)
         for x in (5,12,19):line([(x,22),(x,20)])
@@ -189,26 +226,42 @@ def action_text(widget):
 def is_icon_action(widget):
     if getattr(widget, '_keep_text_action', False):
         return False
-    return isinstance(widget, (ttk.Button, ttk.Menubutton)) or (
+    candidate = isinstance(widget, (ttk.Button, ttk.Menubutton)) or (
         isinstance(widget, (ttk.Checkbutton, ttk.Radiobutton)) and
         any(word in action_text(widget) for word in TOGGLES))
+    if not candidate:
+        return False
+    label = action_text(widget).strip()
+    return label in ICON_ACTIONS and bool(
+        getattr(widget, '_action_icon_key', None) or action_key(label))
 
 
 def hint_text(widget):
+    custom = getattr(widget, '_action_hint_text', None)
     text = action_text(widget)
-    if text == '手型平移':
-        return '手型平移 · 拖动画布；空格或中键可临时平移'
-    if text == '恢复自动值':
-        return '恢复自动值 · 恢复自动优化参数'
-    if text == '恢复原始融合':
-        return '恢复原始融合 · 关闭自动优化，保留手动参数与位置'
-    if widget.instate(['disabled']) and getattr(widget, '_disabled_reason', ''):
-        return text + ' · ' + widget._disabled_reason
+    if custom:
+        result = custom
+    elif text == '手型平移':
+        result = '手型平移 · 拖动画布；空格或中键可临时平移'
+    elif text == '恢复自动值':
+        result = '恢复自动值 · 恢复自动优化参数'
+    elif text == '恢复原始融合':
+        result = '恢复原始融合 · 关闭自动优化，保留手动参数与位置'
+    elif text == '重新测量自动蒙版':
+        result = '重新测量自动蒙版 · 仅更新未锁定自动候选的宽度和羽化，可撤销'
+    else:
+        result = None
     names = {'+': '放大', '−': '缩小', '◀': '上一帧', '▶': '下一帧',
              '1:1': '原始大小', '100%': '原始大小', '取样': '在照片上选取中性参考点'}
-    if text in names:
-        return names[text]
-    return text.replace('B ✎ 画笔', '画笔 · B').replace('E ▱ 橡皮擦', '橡皮擦 · E').lstrip('✓✕×✦↶↷↺←＋ ').removeprefix('1. ').removeprefix('2. ').removeprefix('3. ')
+    if result is None:
+        result = names.get(text) or text.replace('B ✎ 画笔', '画笔 · B').replace('E ▱ 橡皮擦', '橡皮擦 · E').lstrip('✓✕×✦↶↷↺←＋ ').removeprefix('1. ').removeprefix('2. ').removeprefix('3. ')
+    shortcut = getattr(widget, '_action_shortcut', '')
+    if shortcut and shortcut not in result:
+        result += ' · ' + shortcut
+    reason = getattr(widget, '_disabled_reason', '')
+    if widget.instate(['disabled']) and reason:
+        result += ' · ' + reason
+    return result
 
 
 class ActionHint:
@@ -239,6 +292,11 @@ class ActionHint:
             self.popup=None
 
     def delay(self):
+        if getattr(self.widget, '_business_action_hint', False) and not (
+                getattr(self.widget, '_disabled_reason', '') or
+                getattr(self.widget, '_action_hint_text', '') or
+                getattr(self.widget, '_action_shortcut', '')):
+            return
         if self.popup:
             return
         self.hide()
@@ -247,11 +305,19 @@ class ActionHint:
     def update_text(self):
         if self.popup:
             text = self.text if self.text is not None else hint_text(self.widget)
+            reason = getattr(self.widget, '_disabled_reason', '')
+            if self.text is not None and self.widget.instate(['disabled']) and reason:
+                text += ' · ' + reason
             if isinstance(self.widget, ttk.Widget) and self.widget.instate(['disabled']):
                 text += '（当前不可用）'
             self.popup.winfo_children()[0].configure(text=text)
 
     def show(self, position=None):
+        if getattr(self.widget, '_business_action_hint', False) and not (
+                getattr(self.widget, '_disabled_reason', '') or
+                getattr(self.widget, '_action_hint_text', '') or
+                getattr(self.widget, '_action_shortcut', '')):
+            return
         self.hide()
         w=self.widget
         if not w.winfo_exists() or not w.winfo_ismapped():return
@@ -263,6 +329,9 @@ class ActionHint:
         popup.overrideredirect(True)
         popup.attributes('-topmost',True)
         text=self.text if self.text is not None else hint_text(w)
+        reason = getattr(w, '_disabled_reason', '')
+        if self.text is not None and isinstance(w, ttk.Widget) and w.instate(['disabled']) and reason:
+            text += ' · ' + reason
         if isinstance(w, ttk.Widget) and w.instate(['disabled']):text+='（当前不可用）'
         popup.configure(background='#101010')
         tk.Label(popup,text=text,background='#383838',foreground='#eeeeee',
@@ -295,20 +364,31 @@ def iconize_actions(parent):
 
 
 def _iconize_actions(parent):
-    """Convert actions, not parameter labels; retain hidden labels for access and tests."""
+    """Iconize familiar controls and retain disabled explanations on text actions."""
     for widget in (parent,*parent.winfo_children()):
         if widget is not parent:
             _iconize_actions(widget)
     if getattr(parent,'_action_icon',False):return
-    if not is_icon_action(parent):return
+    if not is_icon_action(parent):
+        if isinstance(parent, (ttk.Button, ttk.Menubutton)) and not getattr(parent, '_action_hint', None):
+            parent._business_action_hint = True
+            parent._action_hint = ActionHint(parent)
+        return
     is_toggle=isinstance(parent,(ttk.Checkbutton,ttk.Radiobutton))
     parent._action_icon=True
     original=parent.configure
+    original_style=parent.cget('style')
+    original_width=parent.cget('width')
     def refresh():
         hint = getattr(parent, '_action_hint', None)
         if hint:
             hint.update_text()
-        key=action_key(action_text(parent))
+        key=(getattr(parent, '_action_icon_key', None) or action_key(action_text(parent))) if is_icon_action(parent) else None
+        if key is None:
+            parent._action_key=None
+            parent._action_cache_key=None
+            original(image='', style=original_style, width=original_width)
+            return
         from dpi_support import pixels
         size = pixels(parent, 22)
         cache_key = (key, size)
@@ -320,7 +400,14 @@ def _iconize_actions(parent):
         if not hasattr(owner,'_action_images'):owner._action_images={}
         if cache_key not in owner._action_images:
             owner._action_images[cache_key]=ImageTk.PhotoImage(icon_image(key, size=size),master=owner)
-        original(image=owner._action_images[cache_key],compound='none',width=3)
+        disabled_key = (key, size, 'disabled')
+        if disabled_key not in owner._action_images:
+            owner._action_images[disabled_key]=ImageTk.PhotoImage(
+                icon_image(key, size=size, color='#82919b'), master=owner)
+        # Supply an explicit disabled bitmap. Tk otherwise stipples the active
+        # bitmap, turning small line icons into a dotted, hard-to-read pattern.
+        original(image=(owner._action_images[cache_key], 'disabled',
+                        owner._action_images[disabled_key]), compound='none', width=3)
     refresh()
     # Icon targets keep a consistent size rather than stretching into empty bars.
     if parent.winfo_manager() == 'pack':
@@ -334,7 +421,7 @@ def _iconize_actions(parent):
         original(style=style)
     def configure(cnf=None,**kwargs):
         result=original(cnf,**kwargs)
-        if 'text' in kwargs or 'textvariable' in kwargs or isinstance(cnf,dict) and ('text' in cnf or 'textvariable' in cnf):refresh()
+        if 'text' in kwargs or 'textvariable' in kwargs or 'state' in kwargs or isinstance(cnf,dict) and any(key in cnf for key in ('text', 'textvariable', 'state')):refresh()
         return result
     parent.configure=parent.config=configure
     variable=parent.cget('textvariable')
