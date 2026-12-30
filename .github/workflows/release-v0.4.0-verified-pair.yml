@@ -195,7 +195,7 @@ jobs:
     if: >-
       github.repository == 'WallfacerMajor/MeteorStudio' &&
       github.ref == 'refs/heads/main' &&
-      github.event.before == 'da86990e0170d450b1b9828d20402053150803d5' &&
+      github.event.before == 'f8e1fff75ca00de875c0edd59235148cb4712a39' &&
       contains(github.event.head_commit.message, '[v0.4.0-arm]') &&
       !contains(github.event.head_commit.message, '[release]')
     runs-on: macos-26
@@ -217,7 +217,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = 6c39923881b5157d63d1ceeba7bae7c3e818388d
           test "$(uname -m)" = arm64
-          gh api "repos/$GITHUB_REPOSITORY/compare/da86990e0170d450b1b9828d20402053150803d5...${GITHUB_SHA}" \
+          gh api "repos/$GITHUB_REPOSITORY/compare/f8e1fff75ca00de875c0edd59235148cb4712a39...${GITHUB_SHA}" \
             --jq '.status == "ahead" and .total_commits == 1 and
               ([.files[] | select(.status == "modified") | .filename] | sort) ==
               [".github/workflows/build-release.yml", ".github/workflows/release-v0.4.0-verified-pair.yml"] and

@@ -21,7 +21,7 @@ jobs:
     # The one-time v0.4.0 supplement builds ARM separately on this push.
     if: >-
       github.event_name != 'push' ||
-      github.event.before != 'da86990e0170d450b1b9828d20402053150803d5' ||
+      github.event.before != 'f8e1fff75ca00de875c0edd59235148cb4712a39' ||
       !contains(github.event.head_commit.message, '[v0.4.0-arm]')
     runs-on: ubuntu-latest
     steps:
@@ -179,10 +179,19 @@ jobs:
               cat > "$RUNNER_TEMP/meteor-ci-display.swift" <<'SWIFT'
           import CoreGraphics
 
+          func modePriority(_ mode: CGDisplayMode) -> Int {
+              if mode.width == 1920 && mode.height == 1080 { return 0 }
+              if mode.height >= 1000 { return 1 }
+              if mode.width == 1600 && mode.height == 900 { return 2 }
+              return 3
+          }
+
           let display = CGMainDisplayID()
           let wantedModes = (CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode] ?? [])
               .filter { $0.width >= 1440 && $0.height >= 900 && $0.isUsableForDesktopGUI() }
-              .sorted { $0.width * $0.height < $1.width * $1.height }
+              .sorted {
+                  (modePriority($0), $0.width * $0.height) < (modePriority($1), $1.width * $1.height)
+              }
           for mode in wantedModes {
               var request: CGDisplayConfigRef?
               if CGBeginDisplayConfiguration(&request) != .success { continue }
@@ -203,10 +212,12 @@ jobs:
             export QT_QPA_PLATFORM=cocoa
             if probe_cocoa_desktop 1; then
               export QT_SCALE_FACTOR=1
+            elif probe_cocoa_desktop 0.9; then
+              export QT_SCALE_FACTOR=0.9
             else
-              # Some VM displays expose only their initial resolution.
-              probe_cocoa_desktop 0.75
-              export QT_SCALE_FACTOR=0.75
+              # Both test window sizes map to whole native pixels at these scales.
+              probe_cocoa_desktop 0.8
+              export QT_SCALE_FACTOR=0.8
             fi
           fi
           report="$RUNNER_TEMP/meteor-release-smoke.log"
