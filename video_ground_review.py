@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from video_candidate_scoring import rebuild_intervals
-from video_ground_mask import sample_ground_evidence
+from video_ground_mask import ground_exclusion_bitmap, sample_ground_evidence, track_inside_ground
 from video_meteor_core import VideoInfo
 from video_review_windows import ReviewWindowCursor
 from sky_sequence import GroundEvidence, track_ground_evidence
@@ -262,6 +262,74 @@ def measure_live_track(source: Path, line, first: int, last: int, info: VideoInf
         capture.release()
 
 
+def _clip_review_evidence(windows, row, info):
+    from video_external_model import event_clip_features
+
+    first = max(0, int(row["frame"]) - 3)
+    end = min(info.frames, int(row.get("last_frame", row["frame"])) + 4)
+    if not 3 <= end - first <= 110:
+        return None
+    line = np.asarray(row["lines"][0][:4], dtype=np.float32)
+    if line.shape != (4,) or not np.isfinite(line).all():
+        return None
+    points = line.reshape(2, 2) * [info.width, info.height]
+    margin = round(np.clip(np.linalg.norm(points[0] - points[1]) * .22, 12, 48))
+    minimum = np.maximum(0, np.floor(points.min(axis=0)).astype(int) - margin)
+    maximum = np.minimum([info.width, info.height], np.ceil(points.max(axis=0)).astype(int) + margin + 1)
+    x0, y0 = minimum
+    x1, y1 = maximum
+    if x1 <= x0 or y1 <= y0:
+        return None
+    scale = min(1., 416. / max(x1 - x0, y1 - y0))
+    size = (max(1, round(scale * (x1 - x0))), max(1, round(scale * (y1 - y0))))
+
+    def project(frame):
+        crop = frame[y0:y1, x0:x1]
+        return cv2.resize(crop, size, interpolation=cv2.INTER_AREA) if scale < 1. else crop.copy()
+
+    samples = _collect_window(windows, first, end, project)
+    values = event_clip_features(samples, info.fps)
+    return None if values is None else {"clip_vector": values}
+
+
+def review_public_live_candidates(project_dict, video_path, model, progress=None, cancel_event=None):
+    # Score saved live candidates without changing edit decisions.
+    from video_external_model import public_track_review
+
+    project = copy.deepcopy(project_dict)
+    rows = project.get("candidates") or []
+    source = Path(video_path)
+    info = VideoInfo(**{key: project["info"][key] for key in
+                       ("width", "height", "fps", "frames", "duration")})
+    candidates = [row for row in rows if row.get("lines") and row.get("decision", "auto") == "auto"
+                  and row.get("category") in ("meteor", "suspected")]
+    candidates.sort(key=lambda row: (row["frame"], row.get("last_frame", row["frame"])))
+    capture = cv2.VideoCapture(str(source))
+    measured = low = 0
+    try:
+        if not capture.isOpened():
+            raise RuntimeError("无法只读打开视频以复核流星候选")
+        windows = _GroundWindows(ReviewWindowCursor(capture, source, info))
+        for row in rows:
+            row.pop("public_track_review", None)
+        for index, row in enumerate(candidates):
+            if cancel_event is not None and cancel_event.is_set():
+                return copy.deepcopy(project_dict), {"cancelled": True}
+            evidence = (_clip_review_evidence(windows, row, info) if model.mode == "live_clip" else
+                        _line_transient(windows, row, info.width, info.height, info.frames))
+            review = public_track_review(model, evidence)
+            if review is not None:
+                row["public_track_review"] = review
+                measured += 1
+                low += review["below_review_threshold"]
+            if progress is not None:
+                progress(100. * (index + 1) / len(candidates), f"模型复核 {index + 1}/{len(candidates)} 条轨迹")
+    finally:
+        capture.release()
+    return project, {"public_track_model": model.title, "eligible_candidates": len(candidates),
+                     "public_review_count": measured, "public_review_below_threshold": low}
+
+
 def review_ground_candidates(project_dict: dict, video_path: str | Path,
                              progress=None, *, scene_evidence=_UNSAMPLED) -> tuple[dict, dict]:
     """Review a saved scan without changing source decisions or intervals."""
@@ -368,14 +436,18 @@ def review_ground_candidates(project_dict: dict, video_path: str | Path,
     return project, report
 
 
-def apply_auto_ground_rejection(reviewed_project_dict: dict) -> dict:
+def apply_auto_ground_rejection(reviewed_project_dict: dict, *, use_saved_mask=False) -> dict:
     """Explicit, reversible removal of only auto-selected high-risk events."""
     result = copy.deepcopy(reviewed_project_dict)
     old_intervals = copy.deepcopy(result.get("intervals") or [])
+    info = result.get("info") or {}
+    mask = None
+    if use_saved_mask and result.get("ground_exclusion"):
+        mask = ground_exclusion_bitmap(result["ground_exclusion"], info["width"], info["height"])
     changed = False
     for item in result.get("candidates") or []:
         if (item.get("decision", "auto") == "auto" and item.get("accepted") and
-                is_ground_review_risk(item)):
+                (is_ground_review_risk(item) or (mask is not None and track_inside_ground(item, mask)))):
             item["ground_auto_removed_restore"] = {"accepted": True}
             item["accepted"] = False
             changed = True

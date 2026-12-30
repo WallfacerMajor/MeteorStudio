@@ -105,6 +105,17 @@ class VideoLifecycleScoringTest(unittest.TestCase):
         self.assertFalse(rows[0]["accepted"])
         self.assertTrue(rows[1]["accepted"])
 
+    def test_two_resolved_near_heads_are_not_demoted_as_a_single_candidate(self):
+        first = verified_track(100, LINE, 95., 24.)
+        nearby = verified_track(100, [.25, .403, .32, .403], 80., 17.)
+        duplicate = verified_track(100, LINE, 35., 10.)
+        for item, offset in ((first, 0.), (nearby, 1.7), (duplicate, .15)):
+            item.track_lifecycle["head_observations"] = [[frame, 250 + (frame - 100) * 5, 216 + offset]
+                                                          for frame in range(100, 109)]
+        rows = candidate_rows([first, nearby, duplicate], INFO, 50)
+        self.assertEqual([row["accepted"] for row in rows], [True, True, False])
+        self.assertEqual(rows[2]["duplicate_track_of"], 100)
+
     def test_synchronous_multiframe_light_stays_out_without_penalizing_brief_trails(self):
         lamp = event(100, 105, 95, LINE)
         single = event(120, 120, 95, LINE)

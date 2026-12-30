@@ -11,10 +11,12 @@ import copy
 import math
 import os
 import subprocess
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 from typing import Callable
 
 import cv2
@@ -24,12 +26,15 @@ import video_decode
 from video_candidate_scoring import candidate_meteor_ranges, rebuild_intervals
 from video_intervals import VideoInterval, partition_intervals
 from video_keyframes import source_streams
+from video_metrics import distinct_trajectory
 from video_meteor_core import VideoInfo, ffmpeg_executable, ffprobe_executable
 from video_review_windows import ReviewWindowCursor
 
 
 TIMING_VERSION = "r39-local-v1"
 _MAX_CROP_BYTES = 128 * 1024 * 1024
+_PARALLEL_GRAY_BYTES = 64 * 1024 * 1024
+_MIN_PARALLEL_FRAMES = 80
 
 
 @dataclass
@@ -40,6 +45,7 @@ class _Job:
     box: tuple[int, int, int, int]
     line: np.ndarray
     images: list[np.ndarray] = field(default_factory=list)
+    allowed: np.ndarray | None = None
 
 
 def _cancelled(cancel_event) -> bool:
@@ -59,20 +65,27 @@ def _check_cancel(cancel_event) -> None:
 
 
 class _DecodeCancellation:
-    def __init__(self, event):
+    def __init__(self, event, stop=None):
         self.event = event
+        self.stop = stop
 
     def is_set(self):
-        return _cancelled(self.event)
+        return _cancelled(self.event) or (self.stop is not None and self.stop.is_set())
 
 
 def _crop_decoder(window: ReviewWindowCursor) -> tuple[str, int] | None:
     """Match OpenCV's FFmpeg BGR conversion on standard progressive AVC."""
+    if not window.can_reuse():
+        return None
+    return _standard_crop_info(window.path, window.info)
+
+
+def _standard_crop_info(path: Path, info: VideoInfo) -> tuple[str, int] | None:
     ffmpeg = ffmpeg_executable()
-    if not ffmpeg or not window.can_reuse():
+    if not ffmpeg:
         return None
     try:
-        video = [stream for stream in source_streams(ffprobe_executable(), window.path)
+        video = [stream for stream in source_streams(ffprobe_executable(), path)
                  if stream.get("codec_type") == "video"]
         if len(video) != 1:
             return None
@@ -84,8 +97,10 @@ def _crop_decoder(window: ReviewWindowCursor) -> tuple[str, int] | None:
                 stream.get("tags", {}).get("rotate") not in (None, "0") or
                 any(row.get("side_data_type") == "Display Matrix" or row.get("rotation")
                     for row in stream.get("side_data_list", ())) or
-                (stream.get("width"), stream.get("height")) != (window.info.width, window.info.height) or
-                int(stream.get("nb_frames") or 0) != window.info.frames):
+                (stream.get("width"), stream.get("height")) != (info.width, info.height) or
+                int(stream.get("nb_frames") or 0) != info.frames or
+                Fraction(stream["avg_frame_rate"]) != Fraction(stream["r_frame_rate"]) or
+                abs(float(Fraction(stream["r_frame_rate"])) - info.fps) > .001):
             return None
         step = 1 / (Fraction(stream["time_base"]) * Fraction(stream["r_frame_rate"]))
         if step <= 0 or step.denominator != 1:
@@ -96,7 +111,7 @@ def _crop_decoder(window: ReviewWindowCursor) -> tuple[str, int] | None:
     return ffmpeg, step.numerator
 
 
-def _decode_crop_group(decoder, path, group, group_end, info, cancel_event):
+def _decode_crop_group(decoder, path, group, group_end, info, cancel_event, *, threads=None):
     """Read exact BGR crops, publishing the group only after all reads pass."""
     width, height = info.width, info.height
     ffmpeg, ticks_per_frame = decoder
@@ -110,6 +125,8 @@ def _decode_crop_group(decoder, path, group, group_end, info, cancel_event):
         return None
 
     crops = {}
+    decoder_threads = min(16, max(1, os.cpu_count() or 8)) if threads is None else threads
+    filter_threads = 2 if threads is None else 1
     cancellation = _DecodeCancellation(cancel_event) if cancel_event is not None else None
     for job in group:
         _check_cancel(cancel_event)
@@ -123,12 +140,12 @@ def _decode_crop_group(decoder, path, group, group_end, info, cancel_event):
         length = job.stop - job.first
         first_pts, last_pts = job.first * ticks_per_frame, (job.stop - 1) * ticks_per_frame
         command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                   "-threads", str(min(16, max(1, os.cpu_count() or 8))),
+                   "-threads", str(decoder_threads),
                    "-copyts", "-ss", f"{max(0, job.first - 2) / info.fps:.9f}", "-noautorotate",
                    "-i", str(path), "-map", "0:v:0", "-an", "-sn",
                    "-vf", f"select='between(pts,{first_pts},{last_pts})',crop={w}:{h}:{x0}:{y0},"
                           "scale=in_color_matrix=bt601:in_range=tv:flags=bicubic,format=bgr24",
-                   "-filter_threads", "2", "-threads:v", "1", "-fps_mode", "passthrough",
+                   "-filter_threads", str(filter_threads), "-threads:v", "1", "-fps_mode", "passthrough",
                    "-frames:v", str(length), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         images = []
         try:
@@ -306,6 +323,8 @@ def _same_trajectory(left: dict, right: dict, width: int, height: int, fps: floa
         return False
     if not left.get("accepted") or not right.get("accepted"):
         return False
+    if distinct_trajectory(left, right, width, height):
+        return False
     left_motion = left.get("timing_refinement", {})
     right_motion = right.get("timing_refinement", {})
     if (left_motion.get("version") != TIMING_VERSION or
@@ -338,6 +357,9 @@ def _same_trajectory(left: dict, right: dict, width: int, height: int, fps: floa
         return False
     a_lo, a_hi = min(projection[:2]), max(projection[:2])
     b_lo, b_hi = min(projection[2:]), max(projection[2:])
+    if right["frame"] > left.get("last_frame", left["frame"]) and (
+            ((b_lo + b_hi) - (a_lo + a_hi)) * float(np.dot(movement_a, axis)) <= 0.):
+        return False
     axis_gap = max(0.0, float(max(a_lo - b_hi, b_lo - a_hi)))
     if axis_gap > max(30.0, .22 * max(an, bn)):
         return False
@@ -353,10 +375,139 @@ def trajectory_groups(project: dict) -> dict[str, tuple[int, ...]]:
     return {key: tuple(value) for key, value in groups.items() if len(value) >= 2}
 
 
+class _RetrySerial(RuntimeError):
+    pass
+
+
+def _window_groups(jobs):
+    groups = []
+    for job in jobs:
+        if groups and job.first <= groups[-1][1]:
+            group, end = groups[-1]
+            group.append(job)
+            groups[-1] = group, max(end, job.stop)
+        else:
+            groups.append(([job], job.stop))
+    return groups
+
+
+def _review_group(group, end, candidates, path, info, cancel_event, *,
+                  window=None, crop_decoder=None, frame_buffer=None, threads=None):
+    first = group[0].first
+    crops = (_decode_crop_group(crop_decoder, path, group, end, info, cancel_event, threads=threads)
+             if crop_decoder else None)
+    if crops is None:
+        if window is None:
+            raise _RetrySerial("精确裁剪解码未覆盖本组")
+        reused_position = window.advance_to(first, lambda: _check_cancel(cancel_event))
+        if not reused_position and not window.seek(first):
+            raise RuntimeError(f"无法定位源视频第 {first} 帧")
+    active = []
+    next_job = 0
+    analyses = []
+    for frame_number in range(first, end):
+        _check_cancel(cancel_event)
+        if crops is None:
+            ok, frame = window.read(frame_buffer)
+            if not ok and reused_position and frame_number == first:
+                if not window.seek(first):
+                    raise RuntimeError(f"无法定位源视频第 {first} 帧")
+                ok, frame = window.read(frame_buffer)
+            if not ok:
+                raise RuntimeError(f"无法读取源视频第 {frame_number} 帧")
+            frame_buffer = frame
+        while next_job < len(group) and group[next_job].first <= frame_number:
+            active.append(group[next_job])
+            next_job += 1
+        remaining = []
+        for job in active:
+            if crops is None:
+                x0, y0, x1, y1 = job.box
+                crop = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            else:
+                crop = crops[job.index][frame_number - job.first]
+            job.images.append(cv2.bitwise_and(crop, job.allowed) if job.allowed is not None else crop)
+            if frame_number + 1 == job.stop:
+                analyses.append((job.index, job.stop, _profile(job, candidates[job.index])))
+                _check_cancel(cancel_event)
+                job.images.clear()
+            else:
+                remaining.append(job)
+        active = remaining
+    return analyses, frame_buffer
+
+
+def _parallel_plan(groups, window, crop_decoder, max_workers):
+    threads = min(16, max(1, os.cpu_count() or 8))
+    workers = min(3, threads // 4, len(groups), 3 if max_workers is None else max_workers)
+    if workers <= 1 or sum(end - group[0].first for group, end in groups) < _MIN_PARALLEL_FRAMES:
+        return 1, threads, "serial"
+    capacities = sorted((sum((x1 - x0) * (y1 - y0) * (job.stop - job.first)
+                             for job in group for x0, y0, x1, y1 in (job.box,))
+                         for group, _ in groups), reverse=True)
+    while workers > 1 and sum(capacities[:workers]) > _PARALLEL_GRAY_BYTES:
+        workers -= 1
+    if workers > 1 and crop_decoder is not None:
+        return workers, max(1, threads // workers - 2), "crop"
+    # This branch is safe only when the existing serial path seeks to every group,
+    # rather than advancing a verified continuous VideoCapture cursor.
+    if (workers > 1 and not window.may_reuse and hasattr(cv2, "CAP_PROP_N_THREADS") and
+            window.capture.getBackendName() == "FFMPEG" and _standard_crop_info(window.path, window.info)):
+        workers = min(2, workers)
+        return workers, max(1, (threads - workers) // workers), "seek"
+    return 1, threads, "serial"
+
+
+def _review_parallel(groups, candidates, path, info, crop_decoder, cancel_event, workers, threads, mode, notify):
+    abort = Event()
+    cancellation = _DecodeCancellation(cancel_event, abort)
+
+    def work(group, end):
+        capture = window = None
+        if mode == "seek":
+            capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads])
+            if not capture.isOpened():
+                capture.release()
+                raise _RetrySerial("限线程解码器无法开启")
+            window = ReviewWindowCursor(capture, path, info)
+        try:
+            values, _ = _review_group(group, end, candidates, path, info, cancellation,
+                                      window=window, crop_decoder=crop_decoder, threads=threads)
+            return values
+        finally:
+            if capture is not None:
+                capture.release()
+
+    results = []
+    ready = {}
+    pending = {}
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="meteor-refine")
+    try:
+        submitted = received = 0
+        while received < len(groups):
+            _check_cancel(cancel_event)
+            while submitted < len(groups) and submitted - received < workers:
+                pending[pool.submit(work, *groups[submitted])] = submitted
+                submitted += 1
+            done, _ = wait(pending, timeout=.05, return_when=FIRST_COMPLETED)
+            for future in done:
+                ready[pending.pop(future)] = future.result()
+            while received in ready:
+                values = ready.pop(received)
+                results.extend(values)
+                notify(values)
+                received += 1
+        return results
+    finally:
+        abort.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def refine_project_video_timing(project_dict: dict, video_path: str | Path,
                                 progress: Callable[[float, str], None] | None = None,
                                 cancel_event=None,
-                                candidate_indices: set[int] | None = None) -> tuple[dict, dict]:
+                                candidate_indices: set[int] | None = None, *,
+                                max_workers: int | None = None) -> tuple[dict, dict]:
     """Refine auto-selected events in a project copy using short raw windows."""
     result = copy.deepcopy(project_dict)
     candidates = result.get("candidates") or []
@@ -374,20 +525,35 @@ def refine_project_video_timing(project_dict: dict, video_path: str | Path,
     original_ranges = candidate_meteor_ranges(candidates, manual, info)
     expected = partition_intervals(original_ranges, total, fps)
     actual = [VideoInterval(**value) for value in result.get("intervals", [])]
-    if [(x.start, x.end, x.kind) for x in actual] != [
-            (x.start, x.end, x.kind) for x in expected]:
-        raise ValueError("项目含未归属的手工区间边界；保留原项目，需先人工核对")
+
+    def bounds(intervals):
+        return [(item.start, item.end, item.kind) for item in intervals]
+
+    if bounds(actual) != bounds(expected):
+        old_ranges = candidate_meteor_ranges(candidates, manual, info, saved_group_ids=True)
+        if bounds(actual) != bounds(partition_intervals(old_ranges, total, fps)):
+            raise ValueError("项目含未归属的手工区间边界；保留原项目，需先人工核对")
 
     protected = manual + [
         (int(item["frame"]), int(item.get("last_frame", item["frame"])) + 1)
         for item in candidates if item.get("decision", "auto") != "auto"]
     jobs: list[_Job] = []
     skipped = []
+    ground_mask = full_ground_mask = None
+    if result.get("ground_exclusion"):
+        from video_ground_mask import ground_exclusion_bitmap, track_inside_ground
+
+        ground_mask = ground_exclusion_bitmap(result["ground_exclusion"], width, height)
+        if ground_mask is not None:
+            full_ground_mask = cv2.resize(ground_mask, (width, height), interpolation=cv2.INTER_NEAREST)
     radius = max(8, min(20, round(.8 * fps)))
     for index, item in enumerate(candidates):
         if candidate_indices is not None and index not in candidate_indices:
             continue
         if not item.get("accepted") or item.get("decision", "auto") != "auto":
+            continue
+        if ground_mask is not None and track_inside_ground(item, ground_mask):
+            skipped.append({"index": index, "reason": "saved ground exclusion"})
             continue
         if item.get("timing_refinement", {}).get("version") == TIMING_VERSION:
             skipped.append({"index": index, "reason": "already refined"})
@@ -401,99 +567,81 @@ def refine_project_video_timing(project_dict: dict, video_path: str | Path,
             skipped.append({"index": index, "reason": "no usable track line"})
             continue
         box, line = geometry
-        jobs.append(_Job(index, max(0, start - radius), min(total, stop + radius), box, line))
+        allowed = None
+        if full_ground_mask is not None:
+            x0, y0, x1, y1 = box
+            excluded = full_ground_mask[y0:y1, x0:x1]
+            if excluded.any():
+                allowed = cv2.bitwise_not(excluded)
+        jobs.append(_Job(index, max(0, start - radius), min(total, stop + radius), box, line, allowed=allowed))
     jobs.sort(key=lambda value: (value.first, value.stop, value.index))
-    updates: list[dict] = []
+    groups = _window_groups(jobs)
+    video_info = VideoInfo(width, height, fps, total, total / fps)
     completed = 0
-    decoded_frames = 0
+    reported = 0
+
+    def notify(values):
+        nonlocal completed, reported
+        for _, frame, _ in values:
+            completed += 1
+            if progress is not None and completed > reported:
+                reported = completed
+                progress(100.0 * completed / max(1, len(jobs)),
+                         f"已核对轨迹 {completed}/{len(jobs)}，源帧 {frame}/{total}")
+
+    _check_cancel(cancel_event)
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
+        capture.release()
         raise RuntimeError(f"无法读取源视频：{path}")
     try:
-        window = ReviewWindowCursor(capture, path, VideoInfo(width, height, fps, total, total / fps))
-        crop_decoder = None
-        if jobs:
-            _check_cancel(cancel_event)
-            crop_decoder = _crop_decoder(window)
-        # Jobs retain only their grayscale crop, so the decoder can write
-        # each BGR frame into the same buffer.
-        frame_buffer = None
-        cursor = 0
-        while cursor < len(jobs):
-            _check_cancel(cancel_event)
-            group = [jobs[cursor]]
-            group_end = jobs[cursor].stop
-            cursor += 1
-            while cursor < len(jobs) and jobs[cursor].first <= group_end:
-                group.append(jobs[cursor])
-                group_end = max(group_end, jobs[cursor].stop)
-                cursor += 1
-            frame_start = group[0].first
-            crops = (_decode_crop_group(crop_decoder, path, group, group_end, window.info, cancel_event)
-                     if crop_decoder else None)
-            if crops is None:
-                reused_position = window.advance_to(
-                    frame_start, lambda: _check_cancel(cancel_event))
-                if not reused_position and not window.seek(frame_start):
-                    raise RuntimeError(f"无法定位源视频第 {frame_start} 帧")
-            active: list[_Job] = []
-            next_job = 0
-            for frame_number in range(frame_start, group_end):
+        window = ReviewWindowCursor(capture, path, video_info)
+        crop_decoder = _crop_decoder(window) if groups else None
+        workers, threads, decode_mode = _parallel_plan(groups, window, crop_decoder, max_workers)
+        analyses = []
+        if workers > 1:
+            try:
+                analyses = _review_parallel(groups, candidates, path, video_info, crop_decoder, cancel_event,
+                                            workers, threads, decode_mode, notify)
+            except _RetrySerial:
                 _check_cancel(cancel_event)
-                if crops is None:
-                    ok, frame = window.read(frame_buffer)
-                    if not ok and reused_position and frame_number == frame_start:
-                        if not window.seek(frame_start):
-                            raise RuntimeError(f"无法定位源视频第 {frame_start} 帧")
-                        ok, frame = window.read(frame_buffer)
-                    if not ok:
-                        raise RuntimeError(f"无法读取源视频第 {frame_number} 帧")
-                    frame_buffer = frame
-                decoded_frames += 1
-                while next_job < len(group) and group[next_job].first <= frame_number:
-                    active.append(group[next_job])
-                    next_job += 1
-                remaining = []
-                for job in active:
-                    if crops is None:
-                        x0, y0, x1, y1 = job.box
-                        job.images.append(cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY))
-                    else:
-                        job.images.append(crops[job.index][frame_number - job.first])
-                    if frame_number + 1 == job.stop:
-                        candidate = candidates[job.index]
-                        analysis = _profile(job, candidate)
-                        completed += 1
-                        if analysis.get("accepted"):
-                            old_start = int(candidate["frame"])
-                            old_stop = int(candidate.get("last_frame", old_start)) + 1
-                            candidate["frame"] = analysis["start"]
-                            candidate["last_frame"] = analysis["stop"] - 1
-                            candidate["duration_s"] = round((analysis["stop"] - analysis["start"]) / fps, 4)
-                            candidate["timing_refinement"] = {
-                                "version": TIMING_VERSION,
-                                "original_frame": old_start,
-                                "original_last_frame": old_stop - 1,
-                                "measured_start": analysis["measured_start"],
-                                "measured_stop": analysis["measured_stop"],
-                                "motion_px": analysis["motion_px"],
-                                "motion_xy": analysis["motion_xy"],
-                                "correlation": analysis["correlation"]}
-                            if analysis["start"] != old_start or analysis["stop"] != old_stop:
-                                updates.append({"index": job.index, "old": [old_start, old_stop],
-                                                "new": [analysis["start"], analysis["stop"]],
-                                                "motion_px": analysis["motion_px"]})
-                        else:
-                            skipped.append({"index": job.index, "reason": analysis["reason"]})
-                        job.images.clear()
-                        if progress is not None:
-                            progress(100.0 * completed / max(1, len(jobs)),
-                                     f"已核对轨迹 {completed}/{len(jobs)}，源帧 {frame_number + 1}/{total}")
-                    else:
-                        remaining.append(job)
-                active = remaining
+                for job in jobs:
+                    job.images.clear()
+                completed = 0
+                workers, decode_mode = 1, "serial"
+        if workers == 1:
+            frame_buffer = None
+            for group, end in groups:
+                _check_cancel(cancel_event)
+                values, frame_buffer = _review_group(group, end, candidates, path, video_info, cancel_event,
+                                                     window=window, crop_decoder=crop_decoder, frame_buffer=frame_buffer)
+                analyses.extend(values)
+                notify(values)
     finally:
         capture.release()
+
+    _check_cancel(cancel_event)
+    updates = []
+    for index, _, analysis in analyses:
+        _check_cancel(cancel_event)
+        candidate = candidates[index]
+        if not analysis.get("accepted"):
+            skipped.append({"index": index, "reason": analysis["reason"]})
+            continue
+        old_start = int(candidate["frame"])
+        old_stop = int(candidate.get("last_frame", old_start)) + 1
+        candidate["frame"] = analysis["start"]
+        candidate["last_frame"] = analysis["stop"] - 1
+        candidate["duration_s"] = round((analysis["stop"] - analysis["start"]) / fps, 4)
+        candidate["timing_refinement"] = {"version": TIMING_VERSION, "original_frame": old_start,
+                                          "original_last_frame": old_stop - 1,
+                                          "measured_start": analysis["measured_start"],
+                                          "measured_stop": analysis["measured_stop"],
+                                          "motion_px": analysis["motion_px"], "motion_xy": analysis["motion_xy"],
+                                          "correlation": analysis["correlation"]}
+        if analysis["start"] != old_start or analysis["stop"] != old_stop:
+            updates.append({"index": index, "old": [old_start, old_stop],
+                            "new": [analysis["start"], analysis["stop"]], "motion_px": analysis["motion_px"]})
 
     # Candidate indexes and user decisions stay intact.  Only strong, short,
     # near-collinear auto tracks receive a common persistent group ID.
@@ -523,8 +671,10 @@ def refine_project_video_timing(project_dict: dict, video_path: str | Path,
                 _same_trajectory(left, right, width, height, fps))
 
     for index in eligible:
-        matching = [group for group in grouped if
-                    safe_pair(group[-1], index)]
+        _check_cancel(cancel_event)
+        matching = [group for group in grouped if safe_pair(group[-1], index) and
+                    not any(distinct_trajectory(candidates[peer], candidates[index], width, height)
+                            for peer in group[:-1])]
         if matching:
             matching[0].append(index)
         else:
@@ -536,10 +686,13 @@ def refine_project_video_timing(project_dict: dict, video_path: str | Path,
             candidates[index]["trajectory_group_id"] = group_id
     result["intervals"] = rebuild_intervals(result.get("intervals", []), manual,
                                              candidates, info)
+    _check_cancel(cancel_event)
     report = {"version": TIMING_VERSION, "source": str(path),
               "subset_indices": sorted(candidate_indices) if candidate_indices is not None else None,
               "candidate_count": len(candidates), "eligible_jobs": len(jobs),
-              "decoded_frames": decoded_frames, "updated_count": len(updates),
+              "decoded_frames": sum(end - group[0].first for group, end in groups),
+              "decode_workers": workers if jobs else 0, "decode_mode": decode_mode, "window_groups": len(groups),
+              "updated_count": len(updates),
               "updates": updates, "skipped": skipped,
               "trajectory_groups": {f"r39:{min(group)}": group for group in pair_groups},
               "intervals_before": len(actual), "intervals_after": len(result["intervals"])}

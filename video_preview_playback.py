@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+from copy import copy
 import math
 import os
 import threading
@@ -90,8 +91,7 @@ class PreviewPlayback:
             return None, [start for start, _ in meteors], [end for _, end in meteors]
         if intervals is None:
             raise ValueError("rendered preview needs intervals")
-        copies = [VideoInterval(int(item.start), int(item.end), item.kind, float(item.peak))
-                  for item in intervals]
+        copies = [copy(item) for item in intervals]
         positions = source_positions(copies, int(self.info.frames), float(self.info.fps),
                                      float(transition_seconds))
         starts, ends = [], []

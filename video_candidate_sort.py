@@ -20,7 +20,7 @@ _SORT_FIELDS = {
     "score": "score", "visual": "visual_impact", "brightness": "detected_brightness",
     "bright_area": "bright_area_px", "length": "length_px",
 }
-_SORT_KEYS = frozenset(key for key, _ in SORT_OPTIONS)
+_SORT_KEYS = frozenset(key for key, _ in SORT_OPTIONS) | {"public_model"}
 
 
 def normalize_sort_key(key, default: str = "score") -> str:
@@ -67,6 +67,9 @@ def _flight_span(candidate: dict, fps: float) -> tuple[int, int] | None:
 
 def candidate_sort_metric(candidate: dict, key: str, info) -> float | None:
     """Read one sort measurement without altering the candidate or project."""
+    if key == "public_model":
+        review = candidate.get("public_track_review")
+        return finite_metric(review.get("score")) if isinstance(review, dict) else None
     if key in ("time", "duration"):
         fps = finite_metric(_info(info, "fps"))
         if not fps:

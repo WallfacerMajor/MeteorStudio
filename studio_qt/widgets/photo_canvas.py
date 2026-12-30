@@ -51,6 +51,7 @@ class PhotoCanvas(QWidget):
     imageReleased = Signal(QPointF, object, object)
     candidateAccepted = Signal(int)
     gradientMoved = Signal(object)
+    ellipseDrawn = Signal(object)
     gestureCancelled = Signal()
     _BAR = 12
 
@@ -61,6 +62,7 @@ class PhotoCanvas(QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._image = self._compare = None
+        self._frame_identity = self.presented_frame = None
         self._mipmap = self._compare_mipmap = None
         self._native_detail = None
         self._native_size = None
@@ -74,11 +76,15 @@ class PhotoCanvas(QWidget):
         self._anchor_points = ()
         self._guides = (None, ())
         self._gradient_handles = self._gradient_drag = None
+        self._ellipse_guides = ()
+        self._draw_ellipse = False
+        self._ellipse_drag = None
         self._pan = None
         self._gesture = None
         self._hand = False
         self._overlay = []
         self._candidates = []
+        self._direct_candidate_lines = False
         self._candidate_active = self._hover_candidate = None
         self._offer_candidates = False
         self._frame = {}
@@ -111,7 +117,9 @@ class PhotoCanvas(QWidget):
     def viewport_rect(self):
         return QRectF(0, 0, max(1, self.width() - self._BAR), max(1, self.height() - self._BAR))
 
-    def set_image(self, image, preserve_view=False, *, original=None, native_size=None, native_detail=None):
+    def set_image(self, image, preserve_view=False, *, original=None, native_size=None, native_detail=None,
+                  frame_identity=None):
+        self._frame_identity = frame_identity
         previous = self.image_size
         replacement = photo_image(image)
         if replacement is None or self._image is None or replacement.cacheKey() != self._image.cacheKey():
@@ -184,6 +192,25 @@ class PhotoCanvas(QWidget):
     def _gradient_position(self, point):
         width, height = self.image_size
         return self.widget_point((point.x() * width, point.y() * height))
+
+    def set_ellipse_guides(self, ellipses=(), *, drawing=False):
+        if self._ellipse_guides == ellipses and self._draw_ellipse == drawing:
+            return
+        self._ellipse_guides = ellipses
+        self._draw_ellipse = drawing
+        self._ellipse_drag = None
+        self._update_cursor()
+        self.update()
+
+    def _ellipse_point(self, position):
+        rect = self.display_rect()
+        return QPointF(min(1., max(0., (position.x() - rect.x()) / rect.width())),
+                       min(1., max(0., (position.y() - rect.y()) / rect.height())))
+
+    def _dragged_ellipse(self):
+        start, end = self._ellipse_drag
+        center = (start + end) * .5
+        return center.x(), center.y(), abs(end.x() - start.x()) / 2, abs(end.y() - start.y()) / 2
 
     def _gradient_handle_at(self, position):
         if (self._gradient_handles is None or self._image is None or self._comparison
@@ -386,14 +413,16 @@ class PhotoCanvas(QWidget):
         else:
             self._geometry_updated()
 
-    def set_candidates(self, lines, active=None, *, offer=False):
+    def set_candidates(self, lines, active=None, *, offer=False, direct=False):
         candidates = [(i, line) for i, value in enumerate(lines)
                       if (line := _candidate(value)) is not None]
-        if candidates == self._candidates and active == self._candidate_active and offer == self._offer_candidates:
+        if (candidates == self._candidates and active == self._candidate_active and
+                offer == self._offer_candidates and direct == self._direct_candidate_lines):
             return
         self._candidates = candidates
         self._candidate_active = active
         self._offer_candidates = offer
+        self._direct_candidate_lines = direct
         self._hover_candidate = None
         self.update()
 
@@ -500,7 +529,8 @@ class PhotoCanvas(QWidget):
                  Qt.CursorShape.OpenHandCursor if self._cursor_position is not None and
                  self._gradient_handle_at(self._cursor_position) is not None else
                  Qt.CursorShape.BlankCursor if self._tool in ("paint", "erase") else
-                 Qt.CursorShape.CrossCursor if self._tool == "remove" else Qt.CursorShape.ArrowCursor)
+                 Qt.CursorShape.CrossCursor if self._tool == "remove" or self._draw_ellipse else
+                 Qt.CursorShape.ArrowCursor)
         self.setCursor(shape)
 
     def _candidate_chip(self, start, end):
@@ -561,6 +591,12 @@ class PhotoCanvas(QWidget):
             self._pan = (position, QPointF(self._center))
             self._update_cursor()
             return
+        if (self._draw_ellipse and button == Qt.MouseButton.LeftButton and not mods and
+                self.display_rect().contains(position) and self.viewport_rect().contains(position)):
+            point = self._ellipse_point(position)
+            self._ellipse_drag = (point, point)
+            event.accept()
+            return
         if button == Qt.MouseButton.LeftButton and self._hover_candidate is not None:
             for index, (start, end, _state) in self._candidates:
                 if index == self._hover_candidate and (
@@ -580,6 +616,9 @@ class PhotoCanvas(QWidget):
         self._clear_cursor_area()
         if self._gradient_drag:
             self._move_gradient(position)
+        elif self._ellipse_drag:
+            self._ellipse_drag = (self._ellipse_drag[0], self._ellipse_point(position))
+            self.update()
         elif self._split_drag:
             self._move_split(position)
         elif self._pan is not None:
@@ -597,7 +636,7 @@ class PhotoCanvas(QWidget):
                 self._update_cursor()
 
     def mouseDoubleClickEvent(self, event):
-        if (self._split_drag or self._at_split_handle(event.position())
+        if (self._draw_ellipse or self._split_drag or self._at_split_handle(event.position())
                 or self._gradient_handle_at(event.position()) is not None):
             event.accept()
             return
@@ -615,6 +654,16 @@ class PhotoCanvas(QWidget):
             super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._ellipse_drag and event.button() == Qt.MouseButton.LeftButton:
+            self._ellipse_drag = (self._ellipse_drag[0], self._ellipse_point(event.position()))
+            ellipse = self._dragged_ellipse()
+            self._ellipse_drag = None
+            rect = self.display_rect()
+            if min(ellipse[2] * rect.width(), ellipse[3] * rect.height()) >= 3:
+                self.ellipseDrawn.emit(ellipse)
+            self.update()
+            event.accept()
+            return
         if self._gradient_drag and event.button() == Qt.MouseButton.LeftButton:
             index, _, endpoints = self._gradient_drag
             if self._gradient_handles[index] != endpoints[index]:
@@ -647,6 +696,9 @@ class PhotoCanvas(QWidget):
         self._gesture = self._pan = None
         if self._gradient_drag:
             self._gradient_drag = None
+            self.update()
+        if self._ellipse_drag:
+            self._ellipse_drag = None
             self.update()
         self._split_drag = False
         self._space = False
@@ -711,10 +763,12 @@ class PhotoCanvas(QWidget):
         original = self._comparison
         image = self._image_for_scale(original and self._compare is not None)
         if image is None:
+            self.presented_frame = None
             return
         painter.setClipRect(self.viewport_rect())
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(self.display_rect(), image)
+        self.presented_frame = self._frame_identity
         if not original and self._native_detail and self._zoom * self.devicePixelRatioF() >= 1 - 1e-6:
             (x, y, width, height), detail = self._native_detail
             position = self.widget_point((x, y))
@@ -745,6 +799,8 @@ class PhotoCanvas(QWidget):
             self._paint_split(painter, split, divide)
         if self._gradient_handles is not None and not original and not self._hide:
             self._paint_gradient_handles(painter)
+        if (self._ellipse_guides or self._ellipse_drag) and not self._hide:
+            self._paint_ellipse_guides(painter)
         cursor = self._fixed_cursor if self._fixed_cursor is not None else self._cursor_position
         if cursor is not None and self._tool in ("paint", "erase") and not original and not self._split_drag:
             radius = max(.8, self._diameter() / 2)
@@ -784,6 +840,23 @@ class PhotoCanvas(QWidget):
             painter.setPen(QPen(ink, 1))
             painter.drawEllipse(point, 6, 6)
 
+    def _paint_ellipse_guides(self, painter):
+        painter.save()
+        painter.setClipRect(self.display_rect(), Qt.ClipOperation.IntersectClip)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rect = self.display_rect()
+        guides = self._ellipse_guides
+        if self._ellipse_drag:
+            guides = (*guides, self._dragged_ellipse())
+        for cx, cy, rx, ry in guides:
+            center = self._gradient_position(QPointF(cx, cy))
+            radii = rx * rect.width(), ry * rect.height()
+            painter.setPen(QPen(QColor(12, 18, 24, 220), 3))
+            painter.drawEllipse(center, *radii)
+            painter.setPen(QPen(QColor("#c0f5f6"), 1, Qt.PenStyle.DashLine))
+            painter.drawEllipse(center, *radii)
+        painter.restore()
+
     def _paint_overlays(self, painter, dirty):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         for (x0, y0, x1, y1), image in self._overlay:
@@ -798,10 +871,14 @@ class PhotoCanvas(QWidget):
                 continue
             selected = index in (self._candidate_active, self._hover_candidate)
             color = "#5aa9f0" if selected else {
+                "focused_meteor": "#5aa9f0",
                 "confirmed": "#4caf7d", "meteor": "#4caf7d", "keep": "#4caf7d",
                 "rejected": "#d65c5c", "exclude": "#d65c5c", "not_meteor": "#d65c5c",
             }.get(state, "#dfb05c")
             painter.setPen(QPen(QColor(color), 1.5 if selected else 1))
+            if self._direct_candidate_lines:
+                painter.drawLine(a, b)
+                continue
             offset = QPointF(-vector.y(), vector.x()) / length * 5
             painter.drawLine(a + offset, b + offset)
             painter.drawLine(a - offset, b - offset)

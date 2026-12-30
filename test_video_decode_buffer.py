@@ -1,6 +1,8 @@
 """The FFmpeg scan pipe retains exact, immutable frames without cloning them."""
 import hashlib
 from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -8,7 +10,7 @@ import numpy as np
 
 from video_decode import _ffmpeg_frames, can_hybrid_decode, iter_segment_frames
 from video_encoding import supports_nvenc
-from video_meteor_core import VideoInfo, ffmpeg_executable
+from video_meteor_core import VideoInfo, ffmpeg_executable, ffmpeg_subprocess_options, probe_video
 
 
 class VideoDecodeBufferTests(unittest.TestCase):
@@ -48,6 +50,30 @@ class VideoDecodeBufferTests(unittest.TestCase):
         self.assertEqual([int(frame[0, 0]) for frame in output], [6, 7, 8, 9])
         self.assertEqual(status, ['nvidia', 'cpu_fallback'])
         self.assertEqual(ffmpeg.call_count, 2)
+
+    def test_cfr_half_frame_seek_preserves_display_order_across_dark_b_frames(self):
+        ffmpeg = ffmpeg_executable()
+        if ffmpeg is None:
+            self.skipTest("FFmpeg unavailable")
+        width, height = 96, 64
+        frames = np.full((100, height, width), 15, np.uint8)
+        for index in range(42, 76):
+            left = 8 + 2 * (index - 42)
+            frames[index, 34:37, left:left + 3] = 198
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fractional-cfr.mp4"
+            subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+                            "-pix_fmt", "gray", "-s", f"{width}x{height}", "-r", "24000/1001", "-i", "pipe:0",
+                            "-c:v", "libx264", "-bf", "3", "-g", "60", "-pix_fmt", "yuv420p", str(path)],
+                           input=frames.tobytes(), check=True, **ffmpeg_subprocess_options(ffmpeg))
+            info = probe_video(path)
+            entire = list(iter_segment_frames(path, info, width, height, mode="cpu"))
+            self.assertEqual(len(entire), 100)
+            for start in (29, 40, 43, 65):
+                with self.subTest(start=start):
+                    segment = list(iter_segment_frames(path, info, width, height, start, start + 16,
+                                                       "cpu", seek_half_frame=True))
+                    np.testing.assert_array_equal(segment, entire[start:start + 16])
 
     def test_hybrid_nvidia_failure_never_starts_standalone_cpu_restart(self):
         info = VideoInfo(4, 4, 25, 20, .8)

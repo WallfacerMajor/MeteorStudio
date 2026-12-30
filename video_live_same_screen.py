@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import math
 import hashlib
-from bisect import bisect_left
+import json
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
@@ -15,6 +17,9 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from video_live_overlay import extend_measured_glow, local_source_difference, remove_shifted_starlight
+from video_live_layer_cache import SourceLayerCache
+from video_metrics import distinct_trajectory, resolved_trajectory_ids
 from video_meteor_core import (EventClip, EventSettings, ResidualLayer, VideoInfo,
                                _CachedFrameReader, probe_video, render_video)
 
@@ -26,10 +31,12 @@ ONSET_DENSITY_PRESETS = {
     "middle": (.08, .30, 1.0, .30, .08),
     "waves": (.45, 1.0, .08, 1.0, .45),
 }
-OnsetDensity = str | list[float] | tuple[float, ...]
+DensityPoints = tuple[tuple[float, float], ...]
+DensityValues = tuple[float, ...] | DensityPoints
+OnsetDensity = str | Sequence[float | Sequence[float]]
 
 
-def normalize_onset_density(value: OnsetDensity | None) -> tuple[float, ...] | None:
+def normalize_onset_density(value: OnsetDensity | None) -> DensityValues | None:
     if value is None:
         return None
     if isinstance(value, str):
@@ -37,11 +44,34 @@ def normalize_onset_density(value: OnsetDensity | None) -> tuple[float, ...] | N
             return ONSET_DENSITY_PRESETS[value]
         except KeyError as exc:
             raise ValueError("未知的出场分布预设") from exc
-    if (not isinstance(value, (list, tuple)) or len(value) != 5 or
-            any(not isinstance(point, (int, float)) or isinstance(point, bool) or not 0 <= point <= 1
-                for point in value) or not any(value)):
-        raise ValueError("出场密度曲线需要 5 个 0 到 1 的控制点，且至少一个大于 0")
-    return tuple(float(point) for point in value)
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("出场密度曲线需要有效控制点")
+    if len(value) == 5 and all(type(point) in (int, float) and 0 <= point <= 1 for point in value):
+        if not any(value):
+            raise ValueError("出场密度至少有一个点大于 0")
+        return tuple(float(point) for point in value)
+    if not 2 <= len(value) <= 32:
+        raise ValueError("出场密度曲线需要 2–32 个控制点")
+    points = []
+    for point in value:
+        if (not isinstance(point, (list, tuple)) or len(point) != 2 or
+                any(type(coord) not in (int, float) or not 0 <= coord <= 1 for coord in point)):
+            raise ValueError("每个出场密度控制点需要 0–1 的横向位置和密度")
+        x, y = point
+        if points and x <= points[-1][0]:
+            raise ValueError("出场密度控制点必须按横向位置严格递增")
+        points.append((float(x), float(y)))
+    if points[0][0] != 0. or points[-1][0] != 1. or not any(y for _, y in points):
+        raise ValueError("出场密度曲线必须包含起点和终点，且至少一个点大于 0")
+    return tuple(points)
+
+
+def onset_density_points(value: OnsetDensity | None) -> DensityPoints | None:
+    """Return explicit horizontal positions for both current and legacy curves."""
+    density = normalize_onset_density(value)
+    if density is None or isinstance(density[0], tuple):
+        return density
+    return tuple((index / 4, height) for index, height in enumerate(density))
 
 
 def manual_candidate_spans(ranges) -> list[tuple[int, int, int]]:
@@ -112,6 +142,8 @@ def _spatial(row: dict) -> bool:
 def list_selected_tracks(project: dict) -> list[dict]:
     """List reviewed eligible tracks, joining only confirmed trajectory IDs."""
     rows = project.get("candidates") or []
+    info = project.get("info") or {}
+    identities = resolved_trajectory_ids(rows, info.get("width", 960), info.get("height", 540))
     spans = manual_candidate_spans(project.get("manual_ranges"))
     groups: dict[tuple, list[int]] = {}
     linked_manual = set()
@@ -121,7 +153,7 @@ def list_selected_tracks(project: dict) -> list[dict]:
         edited_span = _edited_manual_span(row, spans)
         if edited_span is not None:
             linked_manual.add(edited_span[2])
-        key = ("trajectory", str(row["trajectory_group_id"])) if row.get("trajectory_group_id") else ("row", index)
+        key = ("trajectory", identities[index]) if index in identities else ("row", index)
         groups.setdefault(key, []).append(index)
     result = []
     for members in groups.values():
@@ -161,6 +193,59 @@ def list_selected_tracks(project: dict) -> list[dict]:
     return sorted(result, key=lambda item: (item["start"], item["index"]))
 
 
+def snap_live_background_bounds(project: dict, base_index: int, info: VideoInfo,
+                                bounds: tuple[int, int], *, buffer_intervals=()) -> dict:
+    """Snap a manual half-open source range around independently reviewed meteors."""
+    tracks = list_selected_tracks(project)
+    base = next((track for track in tracks if track["index"] == base_index and track["eligible"]), None)
+    if base is None:
+        raise ValueError("请选择一颗有效流星作为底片")
+    if (not isinstance(bounds, (tuple, list)) or len(bounds) != 2 or
+            any(type(value) is not int for value in bounds)):
+        raise ValueError("底片起止必须使用原片帧")
+    start = max(0, min(bounds[0], base["start"]))
+    end = min(info.frames, max(bounds[1], base["end"]))
+    before, after = {}, {}
+    for interval in buffer_intervals:
+        if isinstance(interval, dict):
+            kind, left, right = interval["kind"], interval["start"], interval["end"]
+            side = interval.get("buffer_side")
+        else:
+            kind, left, right = interval.kind, interval.start, interval.end
+            side = getattr(interval, "buffer_side", None)
+        if kind == "buffer":
+            if side != "after":
+                before[right] = left
+            if side != "before":
+                after[left] = right
+    protected = sorted((before.get(track["start"], track["start"]),
+                        after.get(track["end"], track["end"]), track["index"], track["start"], track["end"])
+                       for track in tracks if track["index"] == base_index or track["overlay_eligible"])
+    clusters = []
+    for left, right, index, first, stop in protected:
+        member = (index, first, stop)
+        if clusters and left < clusters[-1][1]:
+            start_cluster, end_cluster, members = clusters[-1]
+            members.append(member)
+            clusters[-1] = (start_cluster, max(right, end_cluster), members)
+        else:
+            clusters.append((left, right, [member]))
+    for left, right, members in clusters:
+        if any(index == base_index for index, _, _ in members):
+            if len(members) > 1:
+                start, end = min(start, left), max(end, right)
+        elif left < start < right:
+            include = any(2 * max(0, stop - max(first, start)) > stop - first for _, first, stop in members)
+            start = left if include else right
+        elif left < end < right:
+            include = any(2 * max(0, min(stop, end) - first) > stop - first for _, first, stop in members)
+            end = right if include else left
+    native = {index for left, right, index, _, _ in protected
+              if index != base_index and start <= left and right <= end}
+    return {"source_bounds": (start, end),
+            "native_indices": tuple(track["index"] for track in tracks if track["index"] in native)}
+
+
 def _check_cancel(cancel_event) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("任务已取消")
@@ -185,14 +270,14 @@ def _clean_indices(rows: list[dict], count: int,
 
 
 def _nearest_clean(available: np.ndarray, start: int, end: int) -> tuple[int, int]:
-    before = available[available < start]
-    after = available[available >= end]
-    if len(before) and len(after):
-        return int(before[-1]), int(after[0])
-    if len(before):
-        return int(before[-1]), int(before[-1])
-    if len(after):
-        return int(after[0]), int(after[0])
+    before = int(available.searchsorted(start)) - 1
+    after = int(available.searchsorted(end))
+    if before >= 0 and after < len(available):
+        return int(available[before]), int(available[after])
+    if before >= 0:
+        return int(available[before]), int(available[before])
+    if after < len(available):
+        return int(available[after]), int(available[after])
     raise ValueError("所选轨迹附近没有干净参考帧")
 
 
@@ -200,20 +285,28 @@ def _corridor_width(width: int, height: int) -> int:
     return max(10, min(32, round(min(width, height) * .018)))
 
 
+def _track_lines(row: dict, width: int, height: int) -> tuple:
+    lines = []
+    for line in row.get("lines") or ():
+        try:
+            values = tuple(float(value) for value in line[:4])
+        except (TypeError, ValueError):
+            continue
+        if len(values) == 4 and all(math.isfinite(v) and 0 <= v <= 1 for v in values):
+            x0, y0, x1, y1 = (value * scale for value, scale in zip(values, (width - 1, height - 1) * 2))
+            if (x0, y0) != (x1, y1):
+                lines.append((x0, y0, x1, y1))
+    return tuple(lines)
+
+
 def _corridor(row: dict, width: int, height: int, *,
               bounds: tuple[int, int, int, int] | None = None) -> np.ndarray:
     x0, y0, x1, y1 = bounds or (0, 0, width, height)
     mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
     thickness = _corridor_width(width, height)
-    for line in row.get("lines") or ():
-        try:
-            values = [float(value) for value in line[:4]]
-            if len(values) != 4 or not all(math.isfinite(v) and 0 <= v <= 1 for v in values):
-                continue
-        except (TypeError, ValueError):
-            continue
-        p0 = (round(values[0] * (width - 1)) - x0, round(values[1] * (height - 1)) - y0)
-        p1 = (round(values[2] * (width - 1)) - x0, round(values[3] * (height - 1)) - y0)
+    for left, top, right, bottom in _track_lines(row, width, height):
+        p0 = (round(left) - x0, round(top) - y0)
+        p1 = (round(right) - x0, round(bottom) - y0)
         if p0 == p1:
             continue
         # A selected track is a corridor, not a complete pre-painted trail.
@@ -222,9 +315,52 @@ def _corridor(row: dict, width: int, height: int, *,
     return mask
 
 
+def _head_points(row: dict, width: int, height: int) -> dict:
+    lifecycle = row.get("track_lifecycle") or {}
+    sx = (width - 1) / max(1, lifecycle.get("analysis_width", width) - 1)
+    sy = (height - 1) / max(1, lifecycle.get("analysis_height", height) - 1)
+    return {int(frame): (sx * x, sy * y) for frame, x, y in lifecycle.get("head_observations") or ()}
+
+
+def _distance_to_lines(x, y, lines):
+    def distance(line):
+        x0, y0, x1, y1 = line
+        dx, dy = x1 - x0, y1 - y0
+        position = np.clip(((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy), 0., 1.)
+        return np.square(x - x0 - position * dx) + np.square(y - y0 - position * dy)
+
+    distances = iter(lines)
+    result = distance(next(distances))
+    for line in distances:
+        np.minimum(result, distance(line), out=result)
+    return result
+
+
+def _exclusive_pixels(bounds, own, rivals):
+    """Assign shared source pixels to the closest measured trajectory or head."""
+    x0, y0, x1, y1 = bounds
+    y, x = np.ogrid[y0:y1, x0:x1]
+    index, lines, heads = own
+    own_distance = _distance_to_lines(x, y, lines)
+    allowed = np.ones(own_distance.shape, np.bool_)
+    for rival_index, rival_lines, rival_heads in rivals:
+        rival_distance = _distance_to_lines(x, y, rival_lines)
+        equal = np.abs(rival_distance - own_distance) <= .2
+        if heads and rival_heads:
+            def head_distance(points):
+                return np.minimum.reduce([np.square(x - cx) + np.square(y - cy) for cx, cy in points])
+
+            a, b = head_distance(heads), head_distance(rival_heads)
+            rival_wins_tie = (b < a) | ((a == b) & (rival_index < index))
+        else:
+            rival_wins_tie = rival_index < index
+        allowed &= (own_distance < rival_distance - .2) | (equal & np.logical_not(rival_wins_tie))
+    return allowed
+
+
 def _confirmed_bridges(rows: list[dict], members: tuple[int, ...],
                        effective_rows: list[tuple[int, int, int]],
-                       width: int, height: int, fps: float) -> list[tuple[int, int, np.ndarray]]:
+                       width: int, height: int, fps: float) -> list[tuple[int, int, np.ndarray, tuple]]:
     """Fill only short gaps between explicitly linked same-trajectory rows."""
     ordered = sorted(members, key=lambda index: effective_rows[index][0])
     result = []
@@ -253,7 +389,7 @@ def _confirmed_bridges(rows: list[dict], members: tuple[int, ...],
         cv2.line(mask, first, last, 255, _corridor_width(width, height), cv2.LINE_AA)
         seam = max(2, round(.25 * fps))
         result.append((max(left[0], left[1] - seam),
-                       min(right[1], right[0] + seam), mask))
+                       min(right[1], right[0] + seam), mask, (*first, *last)))
     return result
 
 
@@ -283,15 +419,14 @@ def _aligned_weak_signal(labels: np.ndarray, count: int, area: np.ndarray,
 
 
 def _follow_track_signal(luma: np.ndarray, anchor: np.ndarray, threshold: float,
-                         thickness: int, recent: np.ndarray | None) -> np.ndarray:
+                         thickness: int, recent: np.ndarray | None, distance: np.ndarray) -> np.ndarray:
     # The saved line locates the track; the source pixels define its shape.
     # Limit the search to a local band, including room at each line end.
-    distance = cv2.distanceTransform(np.uint8(~anchor), cv2.DIST_L2, cv2.DIST_MASK_5)
     weak = luma > threshold
     if recent is not None:
         # A previous footprint can lower the local evidence threshold. Every
         # kept pixel still has to be brighter in this actual source frame.
-        weak |= recent & (luma > max(5.0, .65 * threshold))
+        weak |= recent & (luma > max(3.0, .65 * threshold))
     weak &= distance <= 3 * thickness
     if not np.any(weak):
         return weak
@@ -395,46 +530,54 @@ def _remove_static_point_residuals(delta: np.ndarray, luma: np.ndarray, referenc
 def _layer(frame_index: int, source: np.ndarray, clean: np.ndarray,
            mask: np.ndarray, settings: EventSettings, first: int, *,
            follow_signal: bool = False, previous: ResidualLayer | None = None,
-           boundary: bool = False) -> ResidualLayer | None:
+           boundary: bool = False, ownership=None) -> ResidualLayer | None:
     left, top, width, height = cv2.boundingRect(mask)
     if not width or not height:
         return None
-    def read_region(pad: int):
-        x0, x1 = max(0, left - pad), min(source.shape[1], left + width + pad)
-        y0, y1 = max(0, top - pad), min(source.shape[0], top + height + pad)
-        delta = source[y0:y1, x0:x1].astype(np.float32) - clean[y0:y1, x0:x1].astype(np.float32)
-        luma = delta[..., 0] * .114 + delta[..., 1] * .587 + delta[..., 2] * .299
-        return x0, y0, x1, y1, delta, luma, mask[y0:y1, x0:x1] > 0
-
-    x0, y0, x1, y1, delta, luma, local_mask = read_region(8)
-    outside = luma[~local_mask]
+    thickness = _corridor_width(source.shape[1], source.shape[0])
+    pad = 3 * thickness + 4 if follow_signal else 8
+    x0, x1 = max(0, left - pad), min(source.shape[1], left + width + pad)
+    y0, y1 = max(0, top - pad), min(source.shape[0], top + height + pad)
+    donor = source[y0:y1, x0:x1]
+    clean_region = clean[y0:y1, x0:x1]
+    local_mask = mask[y0:y1, x0:x1] > 0
+    delta = donor.astype(np.float32) - clean_region.astype(np.float32)
+    donor_background = None
+    if follow_signal:
+        distance = cv2.distanceTransform(np.uint8(~local_mask), cv2.DIST_L2, cv2.DIST_MASK_5)
+        donor_background = local_source_difference(delta, donor, distance, thickness)
+    luma = delta[..., 0] * .114 + delta[..., 1] * .587 + delta[..., 2] * .299
+    outside = luma[::2, ::2][~local_mask[::2, ::2]] if follow_signal else luma[~local_mask]
     noise = float(np.median(np.abs(outside - np.median(outside)))) if outside.size else 0.0
     threshold = max(6.0, noise * 5.0)
-    thickness = _corridor_width(source.shape[1], source.shape[0])
-    if follow_signal:
-        x0, y0, x1, y1, delta, luma, local_mask = read_region(3 * thickness + 4)
-    active = np.uint8((luma > threshold) & local_mask)
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(active, 8)
-    valid = stats[:, cv2.CC_STAT_AREA] >= 3
-    valid[0] = False
-    keep = valid[labels]
     tracked_signal = False
     if follow_signal:
         # Glows are positive increments. Noise measured on the negative side
         # does not mistake a wide bright halo for background variation.
-        outer = luma[::2, ::2][~local_mask[::2, ::2]]
-        negative = -outer[outer < 0]
-        shadow_noise = float(np.percentile(negative, 75)) if negative.size >= 8 else 0.0
+        negative = np.maximum(-outside, 0.)
+        shadow_noise = float(np.percentile(negative, 89)) if negative.size >= 8 else 0.0
         weak_threshold = max(5.0, 2.8 * shadow_noise)
-        _remove_static_point_residuals(delta, luma, clean[y0:y1, x0:x1], local_mask, weak_threshold, thickness,
+        remove_shifted_starlight(delta, luma, clean_region, distance, thickness, weak_threshold)
+        _remove_static_point_residuals(delta, luma, clean_region, local_mask, weak_threshold, thickness,
                                        protect_axis=not boundary)
+    if ownership is not None:
+        owned = _exclusive_pixels((x0, y0, x1, y1), *ownership)
+        delta[~owned] = 0.
+        luma[~owned] = 0.
+    if follow_signal:
         recent = _recent_track_pixels(previous, frame_index, x0, y0, x1, y1, thickness)
-        tracked = _follow_track_signal(luma, local_mask, weak_threshold, thickness, recent)
+        tracked = _follow_track_signal(luma, local_mask, weak_threshold, thickness, recent, distance)
         tracked_signal = bool(np.any(tracked))
         if tracked_signal:
-            keep = tracked
+            keep = extend_measured_glow(luma, tracked, distance, recent, weak_threshold, thickness)
         elif boundary:
             return None
+    if not tracked_signal:
+        active = np.uint8((luma > threshold) & local_mask)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(active, 8)
+        valid = stats[:, cv2.CC_STAT_AREA] >= 3
+        valid[0] = False
+        keep = valid[labels]
     if not np.any(keep):
         return None
     if follow_signal:
@@ -453,7 +596,8 @@ def _layer(frame_index: int, source: np.ndarray, clean: np.ndarray,
         alpha[~keep & (luma > weak_threshold)] = 0.0
         alpha[keep] = 1.0
     residual = np.maximum(delta, 0) * alpha[..., None]
-    return ResidualLayer(frame_index, x0, y0, x1, y1, residual, settings, frame_index - first)
+    return ResidualLayer(frame_index, x0, y0, x1, y1, residual, settings, frame_index - first,
+                         live_background=donor_background)
 
 
 def _margin_frame_count(fps: float) -> int:
@@ -473,10 +617,10 @@ def _continue_margin(layer: ResidualLayer, previous: ResidualLayer,
     if left >= right or top >= bottom:
         return None
     rest = previous.residual[top-previous.y0:bottom-previous.y0, left-previous.x0:right-previous.x0]
-    support[top-y0+radius:bottom-y0+radius, left-x0+radius:right-x0+radius] = rest.max(axis=2) >= 5
+    support[top-y0+radius:bottom-y0+radius, left-x0+radius:right-x0+radius] = rest.max(axis=2) >= 3
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
     nearby = cv2.dilate(support, kernel)[radius:radius + height, radius:radius + width] > 0
-    active = layer.residual.max(axis=2) >= 5
+    active = layer.residual.max(axis=2) >= 3
     for row in conflicts:
         conflict = _corridor(row, info.width, info.height, bounds=(x0, y0, x1, y1))
         active &= conflict == 0
@@ -519,9 +663,25 @@ def _onset_track_hash(seed: tuple, track: dict) -> bytes:
     return hashlib.sha256(repr((seed, identity)).encode("ascii")).digest()
 
 
-def _density_integral(density: tuple[float, ...]) -> Callable[[float], float]:
-    # The four segments have equal widths. Their common width cancels when
-    # comparing cumulative weight with a quantile of the feasible weight.
+def _density_integral(density: DensityValues) -> Callable[[float], float]:
+    if isinstance(density[0], tuple):
+        positions, heights = zip(*density)
+        if positions != (0., .25, .5, .75, 1.):
+            cumulative = [0.]
+            widths = [right - left for left, right in zip(positions, positions[1:])]
+            for width, left, right in zip(widths, heights, heights[1:]):
+                cumulative.append(cumulative[-1] + width * (left + right) * .5)
+
+            def weight_at(fraction: float) -> float:
+                segment = min(len(widths) - 1, bisect_right(positions, fraction) - 1)
+                local = fraction - positions[segment]
+                left, right = heights[segment:segment + 2]
+                return cumulative[segment] + local * (left + .5 * (right - left) * (local / widths[segment]))
+
+            return weight_at
+        density = heights
+    # Preserve the former calculation for five equally spaced heights so
+    # existing saved schedules keep the same floating-point frame choices.
     prefix = [0.0]
     for left, right in zip(density, density[1:]):
         prefix.append(prefix[-1] + .5 * (left + right))
@@ -554,7 +714,7 @@ def _density_onset_slot(weight_at: Callable[[float], float], quantile: float,
 def _random_same_screen_offsets(base: dict, overlays: list[dict], info: VideoInfo,
                                 source_start: int, source_end: int,
                                 first: int, last: int,
-                                density: tuple[float, ...] | None = None) -> dict[int, int]:
+                                density: DensityValues | None = None) -> dict[int, int]:
     available = source_end - source_start
     if overlays:
         longest = max(overlays, key=lambda track: track["end"] - track["start"])
@@ -637,8 +797,10 @@ def live_same_screen_timing(project: dict, selected_indices: list[int], base_ind
                             last_onset_seconds: float | None = None, *,
                             onset_min_seconds: float | None = None,
                             onset_max_seconds: float | None = None,
-                            onset_density: OnsetDensity | None = None) -> dict:
-    """Plan source bounds by selected candidate identity, before pixel work."""
+                            onset_density: OnsetDensity | None = None,
+                            native_indices: tuple[int, ...] = (),
+                            manual_onsets: dict[int, float] | None = None) -> dict:
+    """Plan source bounds by candidate identity and compact the visible render slots."""
     info = info or probe_video(Path(project["video_path"]))
     tracks = {item["index"]: item for item in list_selected_tracks(project)}
     if (not isinstance(selected_indices, list) or len(set(selected_indices)) != len(selected_indices) or
@@ -647,8 +809,14 @@ def live_same_screen_timing(project: dict, selected_indices: list[int], base_ind
         raise ValueError("只能选择不重复的已入选流星轨迹")
     if base_index not in selected_indices or base_index not in tracks:
         raise ValueError("请从已选流星中指定一颗作为原片背景")
-    if len(selected_indices) < 2:
+    if not isinstance(native_indices, (tuple, list)) or any(type(index) is not int for index in native_indices):
+        raise ValueError("底片原位流星索引无效")
+    native = tuple(dict.fromkeys(native_indices))
+    if len(selected_indices) < 2 and not native:
         raise ValueError("实拍同屏至少需要两颗已入选流星")
+    if native and (background_bounds is None or any(index == base_index or index not in tracks or
+                                                    not tracks[index]["overlay_eligible"] for index in native)):
+        raise ValueError("原位流星必须有效，且有明确的底片范围")
     if any(not tracks[index]["overlay_eligible"] for index in selected_indices if index != base_index):
         raise ValueError("只有时间范围的手动区间不能叠加；请把它设为原片背景或选择有轨迹位置的流星")
     base = tracks[base_index]
@@ -667,25 +835,51 @@ def live_same_screen_timing(project: dict, selected_indices: list[int], base_ind
         if background_seconds:
             raise ValueError("背景时长与背景片段两端不能同时指定")
         fixed_end = background_bounds[1]
+        if any(tracks[index]["start"] < start or tracks[index]["end"] > fixed_end for index in native):
+            raise ValueError("底片范围未包含完整的原位流星")
     elif background_seconds:
         duration = background_seconds * info.fps
         if not math.isfinite(duration) or max(1, round(duration)) > info.frames - start:
             raise ValueError(f"底片段到视频结尾最多可播放 {(info.frames - start) / info.fps:.2f} 秒")
         fixed_end = start + max(1, round(duration))
-    overlays = [tracks[index] for index in selected_indices if index != base_index]
+    native_set = set(native)
+    overlays = [tracks[index] for index in selected_indices if index != base_index and index not in native_set]
     minimum = first_onset_seconds if onset_min_seconds is None else onset_min_seconds
     maximum = last_onset_seconds if onset_max_seconds is None else onset_max_seconds
     density = normalize_onset_density(onset_density)
     if density is not None and minimum is None and maximum is None:
         minimum, maximum = 0.0, stagger_seconds
     random_range = minimum is not None or maximum is not None
+    if manual_onsets is not None and not isinstance(manual_onsets, dict):
+        raise ValueError("流星手动出场时间无效")
+    requests = manual_onsets or {}
+    offsets, manual, outside_random = {}, {}, []
+    random_overlays = []
+    for position, track in enumerate(overlays, start=1):
+        index = track["index"]
+        if index not in requests:
+            random_overlays.append((position, track))
+            continue
+        seconds = requests[index]
+        if (type(seconds) not in (int, float) or not math.isfinite(seconds) or
+                not math.isfinite(seconds * info.fps)):
+            raise ValueError(f"流星 #{index + 1} 的手动出场时间无效")
+        frame = round(seconds * info.fps)
+        manual[index] = frame
+        offsets[position] = start + frame - base["start"]
+    randomized = [track for _, track in random_overlays]
     if random_range:
         first, last = onset_range_frames(minimum, maximum, info.fps)
-        offsets = _random_same_screen_offsets(base, overlays, info, start, fixed_end or info.frames, first, last, density)
+        random_offsets = _random_same_screen_offsets(base, randomized, info, start, fixed_end or info.frames,
+                                                     first, last, density)
+        outside_random = [index for index in manual if not minimum <= requests[index] <= maximum]
     else:
-        offsets = live_same_screen_offsets(project, selected_indices, base_index, stagger_seconds, info)
+        random_offsets = live_same_screen_offsets(project, [base_index, *(track["index"] for track in randomized)],
+                                                  base_index, stagger_seconds, info)
+    offsets.update({position: random_offsets[index] for index, (position, _) in enumerate(random_overlays, start=1)
+                    if index in random_offsets})
     required_span = max(track["end"] - track["start"] + offsets.get(position, 0)
-                        for position, track in enumerate([base, *overlays]))
+                        for position, track in enumerate([base, *overlays]) if track["index"] not in manual)
     required_end = base["start"] + required_span
     if required_end > info.frames:
         raise ValueError("所选底片段接近视频结尾，无法播完其他流星的原始飞行；请改选更早的底片段")
@@ -701,12 +895,38 @@ def live_same_screen_timing(project: dict, selected_indices: list[int], base_ind
         margin = _margin_frame_count(info.fps)
         tail_end = max(base["start"] + offsets.get(position, 0) + track["end"] - track["start"] +
                        min(margin, info.frames - track["end"])
-                       for position, track in enumerate([base, *overlays]))
+                       for position, track in enumerate([base, *overlays]) if track["index"] not in manual)
         end = min(info.frames, max(end, tail_end))
+    output_frames = end - start
+    # Editable overlays keep their slots and requested times. The renderer
+    # assigns consecutive slots to the bodies that intersect the output.
+    visibility, warnings = [], {}
+    for position, track in enumerate(overlays, 1):
+        index = track["index"]
+        if index in manual:
+            first_frame = manual[index]
+            end_frame = first_frame + track["end"] - track["start"]
+            visible = first_frame < output_frames and end_frame > 0
+            warnings[index] = {
+                "before_seconds": max(0, -first_frame) / info.fps,
+                "after_seconds": max(0, end_frame - output_frames) / info.fps,
+                "outside_random_before_seconds": max(0., minimum - requests[index]) if random_range else 0.,
+                "outside_random_after_seconds": max(0., requests[index] - maximum) if random_range else 0.,
+                "visible": visible,
+            }
+            if not visible:
+                continue
+        visibility.append((position, index))
     return {"source_start": start, "source_end": end,
-            "onset": base["start"] - start, "output_frames": end - start,
+            "onset": base["start"] - start, "output_frames": output_frames,
             "required_source_end": required_end,
             "base_index": base_index, "overlay_offsets": offsets,
+            "native_indices": native, "overlay_indices": tuple(track["index"] for track in overlays),
+            "rendered_overlay_indices": tuple(index for _, index in visibility),
+            "render_overlay_offsets": {slot: offsets[position] for slot, (position, _) in enumerate(visibility, 1)
+                                       if position in offsets},
+            "manual_onsets": manual, "manual_outside_random": tuple(outside_random),
+            "manual_onset_warnings": warnings,
             "stagger_seconds": float(stagger_seconds),
             "background_seconds": float(background_seconds),
             "background_bounds": background_bounds}
@@ -723,8 +943,11 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                              onset_min_seconds: float | None = None,
                              onset_max_seconds: float | None = None,
                              onset_density: OnsetDensity | None = None,
+                             native_indices: tuple[int, ...] = (),
+                             manual_onsets: dict[int, float] | None = None,
                              preview_batch: Callable[[VideoInfo, list[EventClip], list[EventClip],
-                                                      dict, int, int], None] | None = None
+                                                      dict, int, int], None] | None = None,
+                             preview_track_hits: bool = False
                              ) -> tuple[VideoInfo, list[EventClip], None, list[EventClip]]:
     """Decode only selected frame spans and nearby clean references.
 
@@ -732,13 +955,20 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
     only once. Other selected clips keep their original flight durations.
     Preview batches use the full plan's timing. Their offsets index the clips
     in that batch, and the counts describe prepared and selected overlays.
-    The function returns the complete, export-ready result as usual.
+    Native hit evidence is opt-in and never changes the rendered source pixels.
     """
     progress = progress or (lambda *_: None)
     video = Path(project.get("video_path") or "")
     if not video.is_file():
         raise ValueError("区间项目中的原视频不存在")
     info = probe_video(video)
+    def source_identity():
+        stat = video.stat()
+        return (str(video.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                info.width, info.height, info.fps, info.frames)
+
+    source = source_identity() if layer_cache is not None else None
+    cache = SourceLayerCache(layer_cache, source)
     saved_info = project.get("info") or {}
     if any(saved_info.get(key) is not None and abs(float(saved_info[key]) - float(getattr(info, key))) >
            (.01 if key == "fps" else 0) for key in ("width", "height", "fps", "frames")):
@@ -753,10 +983,11 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                                      first_onset_seconds, last_onset_seconds,
                                      onset_min_seconds=onset_min_seconds,
                                      onset_max_seconds=onset_max_seconds,
-                                     onset_density=onset_density)
+                                     onset_density=onset_density, native_indices=native_indices,
+                                     manual_onsets=manual_onsets)
     # The established same-screen renderer picks the first clip with a given
     # start frame. Ordering by explicit identity disambiguates same-start rows.
-    selected = [tracks[index] for index in [base_index, *[x for x in selected_indices if x != base_index]]]
+    selected = [tracks[index] for index in [base_index, *timing["rendered_overlay_indices"]]]
     if any(not item["eligible"] for item in selected):
         raise ValueError("所选流星缺少轨迹位置；请先在原剪辑项目中确认空间轨迹")
     settings = EventSettings("延长并淡出", 100.0, 0.0, 0.0, 1.0, 16, 3,
@@ -764,15 +995,17 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
     selected_positions = {item["index"]: position for position, item in enumerate(selected)}
     overlay_total = len(selected) - 1
     preview_clips: dict[int, EventClip] = {}
+    native_tracks = ([tracks[index] for index in timing["native_indices"]] if preview_track_hits else [])
     suppressed: list[EventClip] = []
 
     def publish_preview() -> None:
         _check_cancel(cancel_event)
         positions = sorted(preview_clips)
-        offsets = {index: timing["overlay_offsets"].get(position, 0)
+        offsets = {index: timing["render_overlay_offsets"].get(position, 0)
                    for index, position in enumerate(positions) if position}
         preview_batch(info, [preview_clips[position] for position in positions], list(suppressed),
-                      {**timing, "overlay_offsets": offsets}, len(positions) - 1, overlay_total)
+                      {**timing, "overlay_offsets": offsets, "render_overlay_offsets": offsets},
+                      len(positions) - 1, overlay_total)
 
     def empty_layer(frame: int, first: int) -> ResidualLayer:
         return ResidualLayer(frame, 0, 0, 1, 1, np.zeros((1, 1, 3), np.float32), settings, frame - first)
@@ -780,42 +1013,48 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
     if preview_batch is not None:
         first, end = selected[0]["start"], selected[0]["end"]
         frames = (first,) if end - first == 1 else (first, end - 1)
-        preview_clips[0] = EventClip(first, [empty_layer(frame, first) for frame in frames], settings)
+        preview_clips[0] = EventClip(first, [empty_layer(frame, first) for frame in frames], settings,
+                                     track_index=base_index)
         publish_preview()
     rows = project["candidates"]
+    resolved_ids = resolved_trajectory_ids(rows, info.width, info.height)
     manual_spans = manual_candidate_spans(project.get("manual_ranges"))
     effective_rows = [(_edited_manual_span(row, manual_spans) or
                        (int(row["frame"]), int(row.get("last_frame", row["frame"])) + 1, -1))
                       for row in rows]
+    displayed = [*selected, *(tracks[key] for key in timing["native_indices"])]
     bridges_by_item = {item["index"]: _confirmed_bridges(rows, item["members"], effective_rows,
                                                           info.width, info.height, info.fps)
-                       for item in selected}
-    available = _clean_indices(rows, info.frames, manual_spans)
-    if any(bridges_by_item.values()):
-        blocked = np.zeros(info.frames, np.bool_)
-        for bridges in bridges_by_item.values():
-            for first, end, _ in bridges:
-                blocked[first:end] = True
-        available = available[~blocked[available]]
-        if not len(available):
-            raise ValueError("确认轨迹之外没有干净参考帧")
-    selected_members = {index for item in selected for index in item["members"]}
-    base_primary_frames = {int(rows[index]["frame"]) for index in selected[0]["members"]}
+                       for item in displayed}
+    selected_members = {index for item in displayed for index in item["members"]}
     base_manual = (selected[0]["start"], selected[0]["end"]) if selected[0]["base_only"] else None
-    bridge_regions = [bridge for bridges in bridges_by_item.values() for bridge in bridges]
+    bridge_regions = [(left, right, mask, item["members"]) for item in displayed
+                      for left, right, mask, _ in bridges_by_item[item["index"]]]
+
+    def duplicate_of(index, members):
+        row = rows[index]
+        parent = row.get("source_bridge_duplicate_of")
+        if parent is None:
+            parent = row.get("duplicate_track_of")
+        return parent is not None and any(rows[peer]["frame"] == parent and
+                                          not distinct_trajectory(rows[peer], row, info.width, info.height)
+                                          for peer in members)
+
     def belongs_to_confirmed_bridge(index: int, row: dict) -> bool:
         first, end, _ = effective_rows[index]
-        if not any(first < right and end > left for left, right, _ in bridge_regions):
+        relevant = [(area, members) for left, right, area, members in bridge_regions if first < right and end > left]
+        if not relevant:
             return False
         mask = _corridor(row, info.width, info.height)
         area = cv2.countNonZero(mask)
-        return bool(area and any(first < right and end > left and
-                                 cv2.countNonZero(cv2.bitwise_and(mask, bridge_mask)) >= area * .35
-                                 for left, right, bridge_mask in bridge_regions))
+        return bool(area and any(cv2.countNonZero(cv2.bitwise_and(mask, bridge_mask)) >= area * .35 and
+                                 not all(distinct_trajectory(rows[member], row, info.width, info.height)
+                                         for member in members)
+                                 for bridge_mask, members in relevant))
 
     suppressed_rows = [(index, row) for index, row in enumerate(rows)
                        if index not in selected_members and
-                       row.get("source_bridge_duplicate_of") not in base_primary_frames and
+                       not duplicate_of(index, selected_members) and
                        effective_rows[index][0] < timing["source_end"] and
                        effective_rows[index][1] > timing["source_start"] and
                        (base_manual is None or effective_rows[index][1] <= base_manual[0] or
@@ -823,12 +1062,100 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                         not belongs_to_confirmed_bridge(index, row)]
     if any(not _spatial(row) for _, row in suppressed_rows):
         raise ValueError("底片段中还有缺少轨迹位置的候选，无法保证只显示所选流星；请换一颗底片段")
-    selected_cache = layer_cache.setdefault("selected", {}) if layer_cache is not None else {}
-    suppressed_cache = layer_cache.setdefault("suppressed", {}) if layer_cache is not None else {}
-    native_cache = layer_cache.setdefault("native", {}) if layer_cache is not None else {}
+    can_render_without_layers = len(selected) == 1 and not suppressed_rows
+
+    def original_only():
+        first, end = selected[0]["start"], selected[0]["end"]
+        frames = (first,) if end - first == 1 else (first, end - 1)
+        clip = EventClip(first, [empty_layer(frame, first) for frame in frames], settings, track_index=base_index)
+        progress(25., "底片流星按原片保留")
+        _check_cancel(cancel_event)
+        if layer_cache is not None and source_identity() != source:
+            raise ValueError("原视频在准备期间发生变化，请重新预览")
+        cache.commit()
+        return info, [clip], None, suppressed
+
+    if can_render_without_layers and not preview_track_hits:
+        return original_only()
+    try:
+        available = _clean_indices(rows, info.frames, manual_spans)
+    except ValueError:
+        if can_render_without_layers:
+            return original_only()
+        raise
+    if any(bridges_by_item.values()):
+        blocked = np.zeros(info.frames, np.bool_)
+        for bridges in bridges_by_item.values():
+            for first, end, _, _ in bridges:
+                blocked[first:end] = True
+        available = available[~blocked[available]]
+        if not len(available):
+            if can_render_without_layers:
+                return original_only()
+            raise ValueError("确认轨迹之外没有干净参考帧")
+    selected_cache = cache.data["selected"]
+    suppressed_cache = cache.data["suppressed"]
+    native_cache = cache.data["native"]
     margin_frames = _margin_frame_count(info.fps)
-    pending_margin_frames = sorted({frame for item in selected
-                                    if not item["base_only"] and item["index"] not in selected_cache
+    axes = [_track_lines(row, info.width, info.height) for row in rows]
+    heads = {}
+    reach = 4 * _corridor_width(info.width, info.height)
+    boxes = [(min(min(a, c) for a, _, c, _ in lines), min(min(b, d) for _, b, _, d in lines),
+              max(max(a, c) for a, _, c, _ in lines), max(max(b, d) for _, b, _, d in lines))
+             if lines else None for lines in axes]
+    nearby: dict[int, list[int]] = {}
+    work_members = selected_members | {index for index, _ in suppressed_rows}
+    nearby_time = max(margin_frames, round(info.fps)) if bridge_regions else margin_frames
+
+    def boxes_near(box, other):
+        return (box is not None and other is not None and
+                box[0] <= other[2] + reach and other[0] <= box[2] + reach and
+                box[1] <= other[3] + reach and other[1] <= box[3] + reach)
+
+    active = []
+    for index in sorted(range(len(rows)), key=lambda i: effective_rows[i][0]):
+        box = boxes[index]
+        if box is None:
+            continue
+        first = effective_rows[index][0]
+        active = [peer for peer in active if effective_rows[peer][1] + nearby_time > first]
+        for peer in active:
+            if (index not in work_members and peer not in work_members or
+                    index in resolved_ids and resolved_ids[index] == resolved_ids.get(peer)):
+                continue
+            other = boxes[peer]
+            if not boxes_near(box, other):
+                continue
+            if distinct_trajectory(rows[index], rows[peer], info.width, info.height):
+                nearby.setdefault(index, []).append(peer)
+                nearby.setdefault(peer, []).append(index)
+        active.append(index)
+
+    def ownership(item, frame, guide_frame=None):
+        guide_frame = frame if guide_frame is None else guide_frame
+        bridge_axes = tuple(axis for left, right, _, axis in bridges_by_item.get(item["index"], ())
+                            if left <= guide_frame < right)
+        occupants = tuple(index for index in item["members"]
+                          if axes[index] and (bridge_axes or
+                              effective_rows[index][0] <= guide_frame < effective_rows[index][1]))
+        peers = {peer for index in occupants for peer in nearby.get(index, ())
+                 if peer not in item["members"] and effective_rows[peer][0] <= frame < effective_rows[peer][1]}
+        if not peers:
+            return None
+
+        def data(indices, bridge_lines=()):
+            positions = []
+            for index in indices:
+                if index not in heads:
+                    heads[index] = _head_points(rows[index], info.width, info.height)
+                if frame in heads[index]:
+                    positions.append(heads[index][frame])
+            lines = bridge_lines or tuple(line for index in indices for line in axes[index])
+            return min(indices), lines, positions
+
+        return data(occupants, bridge_axes), [data((index,)) for index in sorted(peers)]
+
+    pending_margin_frames = sorted({frame for item in selected if not item["base_only"]
                                     for span in (range(max(0, item["start"] - margin_frames), item["start"]),
                                                  range(item["end"], min(info.frames, item["end"] + margin_frames)))
                                     for frame in span})
@@ -838,7 +1165,50 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
             lo, hi = bisect_left(pending_margin_frames, first), bisect_left(pending_margin_frames, end)
             for frame in pending_margin_frames[lo:hi]:
                 claims[frame].append(index)
-    total = sum(item["end"] - item["start"] for item in selected if item["index"] not in selected_cache)
+
+    to_suppress = [{"start": effective_rows[index][0], "end": effective_rows[index][1],
+                    "members": (index,), "index": index, "label": f"候选 {index}"}
+                   for index, _ in suppressed_rows]
+
+    def margin_conflicts(item, frame):
+        members = item["members"]
+        own_ids = {resolved_ids[index] for index in members if index in resolved_ids}
+        return [index for index in claims.get(frame, ()) if index not in members and
+                resolved_ids.get(index) not in own_ids and
+                any(boxes_near(boxes[member], boxes[index]) for member in members) and
+                not any(index in nearby.get(member, ()) for member in members) and not duplicate_of(index, members)]
+
+    row_keys = {}
+    for index, row in enumerate(rows):
+        lifecycle = row.get("track_lifecycle") or {}
+        values = (effective_rows[index], axes[index], resolved_ids.get(index),
+                  lifecycle.get("analysis_width"), lifecycle.get("analysis_height"), lifecycle.get("head_observations"),
+                  row.get("source_bridge_duplicate_of"), row.get("duplicate_track_of"))
+        row_keys[index] = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+    def layer_key(item, *, margins):
+        first, end = item["start"], item["end"]
+        members = item["members"]
+        left, right = (max(0, first - margin_frames), min(info.frames, end + margin_frames)) if margins else (first, end)
+        references = _nearest_clean(available, first, end)
+        margin_refs = (_nearest_clean(available, left, right) if margins and
+                       (available[0] < left or available[-1] >= right) else None)
+        conflicts = tuple((frame, tuple((index, row_keys[index]) for index in margin_conflicts(item, frame)))
+                          for frame in (*range(left, first), *range(end, right))) if margin_refs else ()
+        peers = tuple((member, tuple((peer, row_keys[peer]) for peer in nearby.get(member, ())
+                                     if effective_rows[peer][0] < right and effective_rows[peer][1] > left))
+                      for member in members)
+        bridges = tuple((start, stop, axis) for start, stop, _, axis in bridges_by_item.get(item["index"], ()))
+        return (first, end, tuple((index, row_keys[index]) for index in members), references,
+                bridges, peers, margin_refs, conflicts)
+
+    measured = [*selected, *native_tracks]
+    selection_keys = {item["index"]: layer_key(item, margins=not item["base_only"]) for item in measured}
+    for index, key in selection_keys.items():
+        cache.touch("selected", index, key)
+    for item in to_suppress:
+        cache.touch("suppressed", item["index"], layer_key(item, margins=False))
+    total = sum(item["end"] - item["start"] for item in measured if item["index"] not in selected_cache)
     for index, _ in suppressed_rows:
         left = max(effective_rows[index][0], timing["source_start"])
         right = min(effective_rows[index][1], timing["source_end"])
@@ -847,14 +1217,22 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
             total += right - left
         else:
             covered_left, covered_right, _ = cached_record
-            total += max(0, covered_left - left) + max(0, right - covered_right)
+            total += right - left - max(0, min(right, covered_right) - max(left, covered_left))
     done = 0
     reader = None
+
+    def picture_at(frame):
+        nonlocal reader
+        if reader is None:
+            reader = _CachedFrameReader(video, capacity=5)
+        if frame not in getattr(reader, "cache", ()):
+            cache.stats["decoded_frames"] += 1
+        return reader.read(frame)
 
     def track_guide(item: dict) -> list[tuple[int, int, np.ndarray]]:
         guides = [(effective_rows[index][0], effective_rows[index][1],
                    _corridor(rows[index], info.width, info.height)) for index in item["members"]]
-        return guides + list(bridges_by_item.get(item["index"], ()))
+        return guides + [(left, right, mask) for left, right, mask, _ in bridges_by_item.get(item["index"], ())]
 
     def frame_guide(guides: list[tuple[int, int, np.ndarray]], frame: int) -> np.ndarray | None:
         mask = None
@@ -865,7 +1243,7 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
 
     def clean_for(first: int, end: int) -> np.ndarray:
         before, after = _nearest_clean(available, first, end)
-        return ((reader.read(before).astype(np.uint16) + reader.read(after).astype(np.uint16)) // 2).astype(np.uint8)
+        return ((picture_at(before).astype(np.uint16) + picture_at(after).astype(np.uint16)) // 2).astype(np.uint8)
 
     def read_margins(item: dict, layers: list[ResidualLayer],
                      guides: list[tuple[int, int, np.ndarray]]) -> list[ResidualLayer]:
@@ -877,9 +1255,6 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
             # A short source can cover the entire margin window without
             # having a clean comparison beyond it. The reviewed clip still plays.
             return []
-        members = set(item["members"])
-        own_trajectory = {rows[index].get("trajectory_group_id") for index in members} - {None, ""}
-        own_starts = {int(rows[index]["frame"]) for index in members}
         clean = None
         margins = []
         for boundary, previous, frames in ((first, layers[0], range(first - 1, left - 1, -1)),
@@ -897,16 +1272,15 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                     except ValueError:
                         return margins
                 try:
-                    picture = reader.read(frame)
+                    picture = picture_at(frame)
                 except ValueError:
                     break
                 layer = _layer(frame, picture, clean, guide, settings, first,
-                               follow_signal=True, previous=previous, boundary=True)
+                               follow_signal=True, previous=previous, boundary=True,
+                               ownership=ownership(item, frame, boundary))
                 if layer is None:
                     continue
-                conflicts = [rows[index] for index in claims.get(frame, ()) if index not in members and
-                             rows[index].get("trajectory_group_id") not in own_trajectory and
-                             rows[index].get("source_bridge_duplicate_of") not in own_starts]
+                conflicts = [rows[index] for index in margin_conflicts(item, frame)]
                 layer = _continue_margin(layer, previous, conflicts, info)
                 if layer is not None:
                     margins.append(layer)
@@ -914,57 +1288,76 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
         return sorted(margins, key=lambda layer: layer.frame)
 
     def with_native_removal(item: dict, clip: EventClip) -> EventClip:
-        nonlocal reader
         first, end = item["start"], item["end"]
         visible = range(max(first, timing["source_start"]), min(end, timing["source_end"]))
-        cache = native_cache.setdefault(item["index"], {}) if visible else {}
-        missing = [frame for frame in visible if frame not in cache]
+        if not visible:
+            return replace(clip, native_removal_layers=[])
+        index = item["index"]
+        cache.touch("native", index, selection_keys[index])
+        stored = native_cache.get(index, {})
+        missing = [frame for frame in visible if frame not in stored]
         if missing:
-            if reader is None:
-                reader = _CachedFrameReader(video, capacity=5)
+            stored = stored.copy()
+            native_cache[index] = stored
             clean = clean_for(first, end)
             guides = track_guide(item)
+            isolated = {layer.frame: layer for layer in clip.layers}
             for frame_index in missing:
                 _check_cancel(cancel_event)
+                cache.stats["native_frames"] += 1
                 mask = frame_guide(guides, frame_index)
-                cache[frame_index] = (_layer(frame_index, reader.read(frame_index), clean, mask, settings, first)
-                                      if mask is not None else None)
-        return replace(clip, native_removal_layers=[cache[frame] for frame in visible if cache[frame] is not None])
+                owners = ownership(item, frame_index)
+                if owners is not None:
+                    # The isolated source layer has already assigned each
+                    # pixel to at most one of the simultaneous tracks.
+                    stored[frame_index] = isolated.get(frame_index)
+                else:
+                    stored[frame_index] = (_layer(frame_index, picture_at(frame_index), clean, mask, settings, first)
+                                           if mask is not None else None)
+        return replace(clip, native_removal_layers=[stored[frame] for frame in visible if stored[frame] is not None])
 
     def preview_track(item: dict, clip: EventClip) -> None:
         position = selected_positions[item["index"]]
         preview_clips[position] = with_native_removal(item, clip) if position else clip
+        if item["index"] in timing["manual_onsets"]:
+            preview_clips[position] = replace(preview_clips[position], allow_boundary_clip=True)
         ready = len(preview_clips) - 1
         if position and ready < overlay_total and (ready in (1, 3, 24) or ready % 96 == 0):
             publish_preview()
 
-    to_suppress = [{"start": effective_rows[index][0], "end": effective_rows[index][1],
-                    "members": (index,), "index": index, "label": f"候选 {index}"}
-                   for index, _ in suppressed_rows]
-    work = [*selected, *to_suppress]
+    work = [*selected, *to_suppress, *native_tracks]
     if preview_batch is not None:
         # Prepare a few short, early overlays first without changing their
         # eventual order or start frames. Clear a small number of distractions
         # from the background before the first overlay batch when inexpensive.
         priority = sorted(selected[1:], key=lambda item: (
-            timing["overlay_offsets"].get(selected_positions[item["index"]], 0) // max(1, round(info.fps / 2)),
+            timing["render_overlay_offsets"].get(selected_positions[item["index"]], 0) // max(1, round(info.fps / 2)),
             item["end"] - item["start"], abs(item["start"] - selected[0]["start"])))[:3]
         suppress_frames = sum(min(item["end"], timing["source_end"]) -
                               max(item["start"], timing["source_start"]) for item in to_suppress)
         work = [*priority, *(item for item in selected if item not in priority)]
         work = [*to_suppress, *work] if suppress_frames <= 18 else [*work, *to_suppress]
+        work.extend(native_tracks)
 
+    def visible_suppression(clip, first, end):
+        visible = [layer for layer in clip.layers if first <= layer.frame < end]
+        if visible:
+            suppressed.append(clip if len(visible) == len(clip.layers) else replace(clip, layers=visible))
+
+    unmeasured_base = None
     try:
         for item in work:
             _check_cancel(cancel_event)
-            is_selected = item in selected
+            is_selected = item in measured
+            required = item in selected and not (can_render_without_layers and item["index"] == base_index)
             first, end = int(item["start"]), int(item["end"])
             if first < 0 or end > info.frames or first >= end:
                 raise ValueError("已入选流星的帧范围无效")
             if is_selected:
                 cached = selected_cache.get(item["index"])
                 if cached is not None:
-                    if preview_batch is not None:
+                    cache.stats["reused_tracks"] += 1
+                    if preview_batch is not None and item["index"] in selected_positions:
                         preview_track(item, cached)
                     continue
                 ranges = [(first, end)]
@@ -973,6 +1366,8 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                 visible_start = max(first, timing["source_start"])
                 visible_end = min(end, timing["source_end"])
                 cached_record = suppressed_cache.get(item["index"])
+                if cached_record is not None and (visible_end < cached_record[0] or visible_start > cached_record[1]):
+                    cached_record = None
                 if cached_record is None:
                     ranges = [(visible_start, visible_end)]
                     layers = []
@@ -980,8 +1375,7 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                 else:
                     covered_start, covered_end, cached_clip = cached_record
                     if covered_start <= visible_start and covered_end >= visible_end:
-                        if cached_clip.layers:
-                            suppressed.append(cached_clip)
+                        visible_suppression(cached_clip, visible_start, visible_end)
                         continue
                     ranges = []
                     if visible_start < covered_start:
@@ -991,8 +1385,6 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                     layers = list(cached_clip.layers)
                     covered_start = min(visible_start, covered_start)
                     covered_end = max(visible_end, covered_end)
-            if reader is None:
-                reader = _CachedFrameReader(video, capacity=5)
             clean = clean_for(first, end)
             guides = track_guide(item)
             previous = None
@@ -1001,16 +1393,20 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                     _check_cancel(cancel_event)
                     mask = frame_guide(guides, frame_index)
                     if mask is not None:
-                        layer = _layer(frame_index, reader.read(frame_index), clean, mask, settings, first,
-                                       follow_signal=is_selected, previous=previous)
+                        layer = _layer(frame_index, picture_at(frame_index), clean, mask, settings, first,
+                                       follow_signal=is_selected, previous=previous,
+                                       ownership=ownership(item, frame_index))
                         if layer is not None:
                             layers.append(layer)
                             previous = layer
                     done += 1
+                    if not is_selected:
+                        cache.stats["suppression_frames"] += 1
                     progress(done / max(1, total) * 25.0, f"提取实拍流星 {done}/{total} 帧")
-            if not layers and is_selected and not item["base_only"]:
+            if not layers and required and not item["base_only"]:
                 raise ValueError(f"{item['label']} 在原片中没有可分离的逐帧亮度；请检查轨迹位置和时间范围")
-            if layers or is_selected and item["base_only"] or not is_selected:
+            if layers or item["index"] == base_index or not is_selected:
+                has_measurements = bool(layers)
                 margins = read_margins(item, layers, guides) if is_selected else None
                 if is_selected:
                     # Preserve the reviewed effective time span even when the
@@ -1021,22 +1417,39 @@ def prepare_live_same_screen(project: dict, selected_indices: list[int], base_in
                             layers.append(empty_layer(boundary, first))
                     layers.sort(key=lambda layer: layer.frame)
                 layers.sort(key=lambda layer: layer.frame)
-                clip = EventClip(first, layers, settings, margin_layers=margins)
+                clip = EventClip(first, layers, settings, margin_layers=margins, track_index=item["index"])
                 if is_selected:
-                    selected_cache[item["index"]] = clip
-                    if preview_batch is not None:
+                    cache.stats["extracted_tracks"] += 1
+                    if has_measurements or item["base_only"]:
+                        selected_cache[item["index"]] = clip
+                    elif item["index"] == base_index:
+                        # Keep this fallback only for the current original-only
+                        # preview, where sky reference extraction is optional.
+                        unmeasured_base = clip
+                    if preview_batch is not None and item["index"] in selected_positions:
                         preview_track(item, clip)
                 else:
-                    if layers:
-                        suppressed.append(clip)
+                    visible_suppression(clip, visible_start, visible_end)
                     suppressed_cache[item["index"]] = (covered_start, covered_end, clip)
         # Only the narrow original footprint is subtracted from native
         # background footage. The adaptive footprint is for the overlay.
-        clips = [selected_cache[base_index], *(with_native_removal(item, selected_cache[item["index"]])
-                                              for item in selected[1:])]
+        hits_native = tuple(selected_cache[item["index"]] for item in native_tracks
+                            if item["index"] in selected_cache)
+        base_clip = selected_cache.get(base_index, unmeasured_base)
+        if hits_native:
+            base_clip = replace(base_clip, preview_native_tracks=hits_native)
+        clips = [base_clip, *(
+            replace(with_native_removal(item, selected_cache[item["index"]]),
+                    allow_boundary_clip=item["index"] in timing["manual_onsets"])
+            for item in selected[1:])]
     finally:
         if reader is not None:
             reader.close()
+    progress(25., f"复用 {cache.stats['reused_tracks']} 条 · 新提取 {cache.stats['extracted_tracks']} 条")
+    _check_cancel(cancel_event)
+    if layer_cache is not None and source_identity() != source:
+        raise ValueError("原视频在准备期间发生变化，请重新预览")
+    cache.commit()
     return info, clips, None, suppressed
 
 
@@ -1053,7 +1466,9 @@ def render_selected_same_screen(project: dict, selected_indices: list[int], base
                                 onset_min_seconds: float | None = None,
                                 onset_max_seconds: float | None = None,
                                 onset_density: OnsetDensity | None = None,
-                                use_nvenc: bool = False) -> Path:
+                                native_indices: tuple[int, ...] = (),
+                                manual_onsets: dict[int, float] | None = None,
+                                use_nvenc: bool = False, resolution: int | None = None) -> Path:
     progress = progress or (lambda *_: None)
     info, clips, background, suppressed = prepare_live_same_screen(project, selected_indices,
                                                                    base_index, progress, cancel_event,
@@ -1062,19 +1477,21 @@ def render_selected_same_screen(project: dict, selected_indices: list[int], base
                                                                    first_onset_seconds, last_onset_seconds,
                                                                    onset_min_seconds=onset_min_seconds,
                                                                    onset_max_seconds=onset_max_seconds,
-                                                                   onset_density=onset_density)
+                                                                   onset_density=onset_density, native_indices=native_indices,
+                                                                   manual_onsets=manual_onsets)
     _check_cancel(cancel_event)
     timing = live_same_screen_timing(project, selected_indices, base_index, info,
                                      stagger_seconds, background_seconds, background_bounds,
                                      first_onset_seconds, last_onset_seconds,
                                      onset_min_seconds=onset_min_seconds,
                                      onset_max_seconds=onset_max_seconds,
-                                     onset_density=onset_density)
+                                     onset_density=onset_density, native_indices=native_indices,
+                                     manual_onsets=manual_onsets)
     return render_video(Path(project["video_path"]), Path(output_path), info, clips, 1.0, False,
                         progress, encoding_quality, same_screen=True,
                         fixed_background=background, retain_finished=False,
                         base_clip_frame=clips[0].start_frame, suppressed_clips=suppressed,
                         cancel_event=cancel_event,
-                        overlay_offsets=timing["overlay_offsets"],
+                        overlay_offsets=timing["render_overlay_offsets"],
                         base_source_bounds=(timing["source_start"], timing["source_end"]),
-                        use_nvenc=use_nvenc)
+                        use_nvenc=use_nvenc, resolution=resolution)

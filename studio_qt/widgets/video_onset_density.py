@@ -1,46 +1,39 @@
-"""Compact five-point onset-density curve for real-footage same-screen video."""
+"""Editable onset-density curve for real-footage same-screen video."""
 from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from studio_qt.history import HistoryGesture
 from studio_qt.theme import ACCENT, CANVAS, LINE, MUTED, STATE_COLORS, TEXT
+from studio_qt.widgets.video_curve_points import CurvePointEditor
+from video_live_same_screen import onset_density_points
 
 
-class OnsetDensityEditor(QWidget):
+class OnsetDensityEditor(CurvePointEditor):
     pointsChanged = Signal(tuple)
-
-    _DEFAULT_POINTS = (1.0,) * 5
+    _DEFAULT_POINTS = tuple((index / 4, 1.) for index in range(5))
     _BIN_COUNT = 16
-    _HIT_RADIUS = 10
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("videoOnsetDensity")
         self.setAccessibleName("流星出场密度曲线")
-        self.setAccessibleDescription("左右键选择圆点，上下键调整密度。点越高，流星出场越密。")
-        self.setToolTip("拖动圆点调整出场密度。点越高，流星出场越密。柱条表示实际安排的流星数量。")
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMouseTracking(True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(108)
-        self._points = self._DEFAULT_POINTS
+        self.setAccessibleDescription("左右键选择节点，上下键调整密度。点越高，流星出场越密。")
+        self.setToolTip("点击加点，拖动调整。右键或 Delete 删除中间点，Esc 取消拖动。柱条表示实际安排的流星数量。")
+        self.set_control_points(self._DEFAULT_POINTS)
         self._bins = (0,) * self._BIN_COUNT
         self._time_range = (0.0, 0.0)
-        self._active = 0
-        self._hover = None
-        self._drag_offset = None
-        self.history_gesture = None
+        self.pointsEdited.connect(self.pointsChanged)
 
     def set_points(self, points, *, actual_onsets=()) -> None:
-        """Set five heights and normalized positions of the scheduled onsets."""
-        values = self._DEFAULT_POINTS if points is None else tuple(float(value) for value in points)
-        if len(values) == 5 and all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in values) and any(values):
-            self._points = values
+        """Set the curve and the normalized positions of the scheduled onsets."""
+        try:
+            values = onset_density_points(points)
+        except (TypeError, ValueError):
+            values = self.points
+        self.set_control_points(values or self._DEFAULT_POINTS)
         bins = [0] * self._BIN_COUNT
         for fraction in actual_onsets:
             if math.isfinite(fraction):
@@ -54,90 +47,12 @@ class OnsetDensityEditor(QWidget):
         self.update()
 
     def _plot(self) -> QRectF:
-        return QRectF(12, 10, max(1, self.width() - 24), self.height() - 46)
+        return QRectF(14, 13, max(1, self.width() - 28), self.height() - 44)
 
-    def _point_position(self, index: int) -> QPointF:
-        plot = self._plot()
-        return QPointF(plot.left() + index * plot.width() / 4,
-                       plot.bottom() - self._points[index] * plot.height())
+    _curve_rect = _plot
 
-    def _hit_point(self, position: QPointF) -> int | None:
-        distance, index = min(((position - self._point_position(index)).manhattanLength(), index)
-                              for index in range(5))
-        return index if distance <= self._HIT_RADIUS else None
-
-    def _set_height(self, value: float) -> None:
-        points = list(self._points)
-        points[self._active] = round(max(0.0, min(1.0, value)), 2)
-        changed = tuple(points)
-        if any(changed) and changed != self._points:
-            self._points = changed
-            self.pointsChanged.emit(changed)
-            self.update()
-
-    def _drag_to(self, position: QPointF) -> None:
-        plot = self._plot()
-        self._set_height((plot.bottom() - position.y() + self._drag_offset) / plot.height())
-
-    def mousePressEvent(self, event):
-        index = self._hit_point(event.position())
-        if event.button() != Qt.MouseButton.LeftButton or index is None:
-            super().mousePressEvent(event)
-            return
-        self._active = index
-        self.history_gesture = HistoryGesture()
-        self._drag_offset = event.position().y() - self._point_position(index).y()
-        self.setFocus(Qt.FocusReason.MouseFocusReason)
-        self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self.update()
-        event.accept()
-
-    def mouseMoveEvent(self, event):
-        if self._drag_offset is not None:
-            self._drag_to(event.position())
-            event.accept()
-            return
-        self._hover = self._hit_point(event.position())
-        self.setCursor(Qt.CursorShape.SizeVerCursor if self._hover is not None else Qt.CursorShape.ArrowCursor)
-        self.update()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
-            self._drag_to(event.position())
-            self._drag_offset = None
-            self.history_gesture = None
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def leaveEvent(self, event):
-        self._hover = None
-        if self._drag_offset is None:
-            self.unsetCursor()
-        self.update()
-        super().leaveEvent(event)
-
-    def focusOutEvent(self, event):
-        self._drag_offset = None
-        self.history_gesture = None
-        self.unsetCursor()
-        self.update()
-        super().focusOutEvent(event)
-
-    def keyPressEvent(self, event):
-        key = event.key()
-        QtKey = Qt.Key
-        if key in (QtKey.Key_Left, QtKey.Key_Right):
-            self._active = max(0, min(4, self._active + (1 if key == QtKey.Key_Right else -1)))
-            self.update()
-        elif key in (QtKey.Key_Up, QtKey.Key_Down):
-            step = .01 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else .05
-            self._set_height(self._points[self._active] + (step if key == QtKey.Key_Up else -step))
-        else:
-            super().keyPressEvent(event)
-            return
-        event.accept()
+    def _valid_points(self, points):
+        return any(height for _, height in points)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -157,25 +72,25 @@ class OnsetDensityEditor(QWidget):
                 painter.fillRect(QRectF(plot.left() + index * bar_width + .5, plot.bottom() - height,
                                         max(0.0, bar_width - 1), height), bar)
 
-        points = [self._point_position(index) for index in range(5)]
+        points = [self._point_position(index) for index in range(len(self.points))]
         fill = QColor(ACCENT)
         fill.setAlpha(35)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(fill)
         painter.drawPolygon(QPolygonF([plot.bottomLeft(), *points, plot.bottomRight()]))
         accent = QColor(STATE_COLORS["selected"] if self.isEnabled() else MUTED)
-        painter.setPen(QPen(accent, 1.6))
+        painter.setPen(QPen(accent, 2.))
         painter.drawPolyline(QPolygonF(points))
         for index, point in enumerate(points):
-            active = index == self._hover or (self.hasFocus() and index == self._active)
+            active = self._point_is_highlighted(index)
             painter.setPen(QPen(QColor(TEXT) if active else accent, 1.5))
             painter.setBrush(accent if active else QColor(CANVAS))
-            size = 4.5 if active else 3.5
+            size = 6.5 if active else 5.5
             painter.drawEllipse(point, size, size)
 
         painter.setPen(QColor(MUTED))
         caption = "点越高，出场越密 · 柱条为实际出场"
-        width = max(1, self.width() - 24)
+        width = plot.width()
         first, last = self._time_range
         ticks = QRectF(plot.left(), plot.bottom() + 4, width, 15)
         if first == last:

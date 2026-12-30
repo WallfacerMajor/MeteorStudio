@@ -115,6 +115,7 @@ class ResidualLayer:
     residual: np.ndarray
     settings: EventSettings
     source_offset: int = 0
+    live_background: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -124,6 +125,9 @@ class EventClip:
     settings: EventSettings
     native_removal_layers: list[ResidualLayer] | None = None
     margin_layers: list[ResidualLayer] | None = None
+    track_index: int | None = None
+    allow_boundary_clip: bool = False
+    preview_native_tracks: tuple[EventClip, ...] = ()
 
 
 def unique_path(path: Path) -> Path:
@@ -732,7 +736,8 @@ def analyze_video(
     clean_video_path: Path | None,
     ignore_bottom_percent: float,
     progress: Callable[[float, str], None],
-    *, use_gpu: bool = True, diagnostics: dict | None = None,
+    *, use_gpu: bool = True, diagnostics: dict | None = None, use_personal_model: bool = True,
+    public_track_model=None,
 ) -> tuple[VideoInfo, list[VideoEvent]]:
     info = probe_video(video_path)
     clean_info = probe_video(clean_video_path) if clean_video_path else None
@@ -829,7 +834,7 @@ def analyze_video(
     from meteor_track_physics import physical_penalty
     from video_track_learning import load_model, personal_probability
 
-    model = load_model("timelapse")
+    model = load_model("timelapse") if use_personal_model else None
     physically_rejected = 0
     raw_events: list[tuple[int, float, list[list[float]]]] = []
     for frame, candidates in by_frame.items():
@@ -883,6 +888,19 @@ def analyze_video(
     # Keep the review list bounded while preserving high-recall candidates.
     normalized.sort(key=lambda event: event.score, reverse=True)
     normalized = normalized[: min(400, len(normalized))]
+    if public_track_model is not None:
+        from video_external_model import public_track_review
+
+        for event in normalized:
+            for evidence in event.track_evidence:
+                review = public_track_review(public_track_model, evidence)
+                if review is not None:
+                    evidence["public_track_review"] = review
+        if diagnostics is not None:
+            diagnostics["public_review_count"] = sum(
+                any("public_track_review" in facts for facts in event.track_evidence)
+                for event in normalized
+            )
     normalized.sort(key=lambda event: event.frame)
     progress(100.0, f"分析完成：{len(normalized)} 个候选")
     return info, normalized
@@ -1271,17 +1289,27 @@ def same_clip_frame(source: np.ndarray, source_index: int, output_index: int,
                     overlay_schedule: dict[int, list[ResidualLayer]],
                     natural_layers: dict[int, list[ResidualLayer]],
                     retain_finished: bool = False,
-                    persistent_layers: list[ResidualLayer] | None = None) -> np.ndarray:
+                    persistent_layers: list[ResidualLayer] | None = None,
+                    *, observe_overlay=None, observe_background=None) -> np.ndarray:
     """Keep the moving source clip and its meteor; relocate other accepted meteors."""
     frame = source.copy()
     for layer in natural_layers.get(source_index, ()):
         roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
         roi[:] = np.clip(roi.astype(np.float32) -
                          layer.residual / max(.05, layer.settings.brightness), 0, 255).astype(np.uint8)
+    if observe_background is not None:
+        observe_background(frame)
     age = output_index - onset
     for layer in overlay_schedule.get(age, ()):
         roi = frame[layer.y0:layer.y1, layer.x0:layer.x1]
-        roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+        before = roi.copy() if observe_overlay is not None else None
+        if layer.live_background is not None:
+            from video_live_overlay import add_live_overlay
+            add_live_overlay(frame, source, layer)
+        else:
+            roi[:] = np.clip(roi.astype(np.float32) + layer.residual, 0, 255).astype(np.uint8)
+        if observe_overlay is not None:
+            observe_overlay(layer, before, roi)
     if retain_finished:
         base_last = max(layer.frame for layer in base_clip.layers) - min(layer.frame for layer in base_clip.layers)
         if age > base_last:
@@ -1351,16 +1379,19 @@ def same_screen_frame(background: np.ndarray, clips: list[EventClip],
     return overlay_residual_layers(background, samples)
 
 
+def fixed_background_frame_indices(info: VideoInfo, clips: list[EventClip], has_clean: bool):
+    excluded = set() if has_clean else {layer.frame for clip in clips for layer in clip.layers}
+    available = [index for index in range(info.frames) if index not in excluded]
+    if not available:
+        raise ValueError("没有可用于同屏播放的无流星背景帧；请提供干净参考视频")
+    return tuple(available[round((len(available) - 1) * fraction)] for fraction in (0.15, 0.5, 0.85))
+
+
 def fixed_video_background(video_path: Path, clean_video_path: Path | None,
                            info: VideoInfo, clips: list[EventClip]) -> np.ndarray:
     """Use the reference clip, or a temporal median of non-meteor source frames."""
     probe_path = clean_video_path or video_path
-    excluded = ({layer.frame for clip in clips for layer in clip.layers}
-                if clean_video_path is None else set())
-    available = [index for index in range(info.frames) if index not in excluded]
-    if not available:
-        raise ValueError("没有可用于同屏播放的无流星背景帧；请提供干净参考视频")
-    choices = [available[round((len(available) - 1) * fraction)] for fraction in (0.15, 0.5, 0.85)]
+    choices = fixed_background_frame_indices(info, clips, clean_video_path is not None)
     frames = [read_video_frame(probe_path, index) for index in choices]
     if any(frame.shape != frames[0].shape for frame in frames):
         raise ValueError("背景帧尺寸不一致")
@@ -1439,8 +1470,10 @@ def render_video(
     overlay_offsets: dict[int, int] | None = None,
     base_source_bounds: tuple[int, int] | None = None,
     use_nvenc: bool = False,
+    transition_curve: str = "smooth",
+    resolution: int | None = None,
 ) -> Path:
-    from video_encoding import h264_arguments, supports_nvenc
+    from video_encoding import h264_arguments, output_size_filters, supports_nvenc
 
     ffmpeg = ffmpeg_executable()
     if ffmpeg is None:
@@ -1462,7 +1495,8 @@ def render_video(
                                 retain_finished, overlay_offsets, base_source_bounds) if same_screen else None)
     if intervals is not None and keep_audio:
         raise ValueError("区间曲线变速当前输出无声视频，请取消保留音频")
-    positions = source_positions(intervals, info.frames, info.fps, transition_seconds) if intervals is not None else None
+    positions = (source_positions(intervals, info.frames, info.fps, transition_seconds, transition_curve)
+                 if intervals is not None else None)
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{info.width}x{info.height}",
@@ -1472,10 +1506,12 @@ def render_video(
         command += ["-i", str(video_path), "-map", "0:v:0", "-map", "1:a?"]
     else:
         command += ["-map", "0:v:0", "-an"]
-    video_filter = "scale=out_color_matrix=bt601:out_range=tv"
-    if info.width % 2 or info.height % 2:
-        video_filter = "pad=ceil(iw/2)*2:ceil(ih/2)*2," + video_filter
-    command += ["-vf", video_filter, "-colorspace", "smpte170m", "-color_range", "tv"]
+    filters = output_size_filters(info.width, info.height, resolution)
+    if filters and filters[0].startswith("scale="):
+        filters[0] += ":out_color_matrix=bt601:out_range=tv"
+    else:
+        filters.append("scale=out_color_matrix=bt601:out_range=tv")
+    command += ["-vf", ",".join(filters), "-colorspace", "smpte170m", "-color_range", "tv"]
     command += h264_arguments(encoding_quality, info.bitrate, nvenc, cpu_preset="medium", fps=info.fps)
     if keep_audio:
         if abs(background_speed - 1.0) < 1e-6:
@@ -1699,7 +1735,7 @@ def render_video(
                 video_path, output_path, info, clips, background_speed, keep_audio, progress,
                 encoding_quality, intervals, transition_seconds, same_screen, fixed_background,
                 retain_finished, base_clip_frame, suppressed_clips, log_error, cancel_event,
-                overlay_offsets, base_source_bounds, use_nvenc=False)
+                overlay_offsets, base_source_bounds, use_nvenc=False, transition_curve=transition_curve)
         if log_error is not None:
             log_error("视频编码失败", details)
         raise RuntimeError(f"FFmpeg 编码失败：\n{details}") from render_error

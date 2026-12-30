@@ -26,6 +26,23 @@ class VideoGroundSamples:
         with self.lock:
             self.variance.update(frame, bgr=True)
 
+    def merge(self, other):
+        """Combine completed, disjoint frame ranges without replaying their pixels."""
+        target, source = self.variance, other.variance
+        if not source.count:
+            return
+        with self.lock:
+            if not target.count:
+                target.count = source.count
+                target.mean = source.mean.copy()
+                target.sum_sq = source.sum_sq.copy()
+                return
+            count = target.count + source.count
+            delta = source.mean - target.mean
+            target.mean += delta * (source.count / count)
+            target.sum_sq += source.sum_sq + delta * delta * (target.count * source.count / count)
+            target.count = count
+
     def finish(self, path, info, cancel_event=None):
         if self.variance.count < 3 or not path.is_file():
             return None
@@ -131,12 +148,93 @@ def decode_mask(spec: dict | None, width: int, height: int) -> np.ndarray:
     if not isinstance(spec, dict) or spec.get("version") != 1:
         raise ValueError("地景蒙版版本无效")
     raw = base64.b64decode(spec["png_base64"], validate=True)
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("地景蒙版必须是 PNG 图像")
     mask = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
     if mask is None or mask.shape != (int(spec["height"]), int(spec["width"])):
         raise ValueError("地景蒙版内容无效")
     if mask.shape != (height, width):
         mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
     return np.where(mask > 0, 255, 0).astype(np.uint8)
+
+
+def saved_ground_exclusion(state: dict):
+    """The editable mask wins over the snapshot from the previous scan."""
+    mask = state.get("ground_exclusion")
+    return (state.get("scan") or {}).get("ground_exclusion") if mask is None else mask
+
+
+def confirmed_ground_exclusion(spec):
+    """Return a valid saved PNG, including an explicitly empty mask."""
+    if not isinstance(spec, dict) or not spec:
+        return None
+    try:
+        decode_mask(spec, 1, 1)
+    except (KeyError, TypeError, ValueError, OverflowError, cv2.error):
+        return None
+    return spec
+
+
+def ground_exclusion_bitmap(spec: dict | None, width: int, height: int):
+    if not spec:
+        return None
+    scaled_width = min(960, width)
+    scaled_height = max(2, round(height * scaled_width / width / 2) * 2)
+    mask = decode_mask(spec, scaled_width, scaled_height)
+    return mask if mask.any() else None
+
+
+def track_inside_ground(candidate: dict, mask: np.ndarray) -> bool:
+    """Require the whole track to be inside the saved exclusion, allowing pixel rounding."""
+    lines = candidate.get("lines") or ()
+    if not lines:
+        return False
+    height, width = mask.shape
+    heads = (candidate.get("track_lifecycle") or {}).get("head_observations") or ()
+    try:
+        if heads:
+            positions = np.asarray(heads, dtype=float)[:, 1:3]
+            if positions.shape[1] != 2 or not np.isfinite(positions).all():
+                return False
+            x, y = np.rint(positions).astype(np.intp).T
+            if ((x < 0) | (x >= width) | (y < 0) | (y >= height)).any() or not mask[y, x].all():
+                return False
+        for x0, y0, x1, y1 in lines:
+            coords = np.asarray((x0, y0, x1, y1), dtype=float)
+            if not ((0 <= coords) & (coords <= 1)).all():
+                return False
+            span = max(abs(x1 - x0) * width, abs(y1 - y0) * height)
+            count = max(2, int(np.ceil(span)) + 1)
+            x = np.rint(np.linspace(x0, x1, count) * (width - 1)).astype(np.intp)
+            y = np.rint(np.linspace(y0, y1, count) * (height - 1)).astype(np.intp)
+            if np.count_nonzero(mask[y, x]) / count < (.99 if heads else 1.):
+                return False
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+    return True
+
+
+def filter_confirmed_ground(candidates, spec, width, height, threshold):
+    """Apply the hand-confirmed mask while preserving independent judgments."""
+    mask = ground_exclusion_bitmap(spec, width, height)
+    rows = []
+    for candidate in candidates:
+        if candidate.get("decision", "auto") != "auto":
+            rows.append(candidate)
+            continue
+        prior = candidate.get("ground_mask_excluded")
+        if mask is not None and track_inside_ground(candidate, mask):
+            candidate = {**candidate, "accepted": False,
+                         "ground_mask_excluded": prior or {"was_accepted": bool(candidate.get("accepted"))}}
+        elif prior:
+            candidate = dict(candidate)
+            candidate.pop("ground_mask_excluded", None)
+            if prior.get("was_accepted"):
+                candidate["accepted"] = bool(candidate.get("auto_eligible", True)
+                                             and (candidate.get("score") or 0) >= threshold
+                                             and not candidate.get("ground_auto_removed_restore"))
+        rows.append(candidate)
+    return rows
 
 
 def paint_mask(spec: dict | None, points: list[tuple[float, float]],
@@ -166,7 +264,7 @@ def paint_mask(spec: dict | None, points: list[tuple[float, float]],
     return encode_mask(mask)
 
 
-def suggest_mask(video_path: str | Path, frame_index: int) -> tuple[dict, str]:
+def suggest_mask(video_path: str | Path, frame_index: int, cancel_event=None) -> tuple[dict, str]:
     """Offer high-confidence ground for editing, with the skyline left open."""
     from video_meteor_core import probe_video
 
@@ -175,7 +273,7 @@ def suggest_mask(video_path: str | Path, frame_index: int) -> tuple[dict, str]:
     height = max(2, round(info.height * width / info.width / 2) * 2)
     empty = encode_mask(np.zeros((height, width), np.uint8))
     try:
-        evidence = video_ground_evidence(video_path, info=info, frame_index=frame_index)
+        evidence = video_ground_evidence(video_path, info=info, frame_index=frame_index, cancel_event=cancel_event)
     except (OSError, ValueError, RuntimeError, cv2.error):
         evidence = None
     if evidence is None:

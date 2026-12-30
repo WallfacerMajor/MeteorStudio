@@ -107,7 +107,7 @@ def scan_review(path: Path, ignore_bottom_percent: float, decode_mode: str,
 
 def initial_interval_project(path: Path, info, events: list, risks: list,
                              sensitivity: int, ignore_bottom_percent: float,
-                             decode_mode: str, ground_exclusion: dict | None = None) -> dict:
+                             decode_mode: str, ground_exclusion: dict | None = None, *, nonmeteor_peak=8.) -> dict:
     from video_candidate_scoring import SCORE_VERSION, candidate_meteor_ranges
     from video_ground_review import apply_auto_ground_rejection
     from video_intervals import partition_intervals
@@ -122,7 +122,8 @@ def initial_interval_project(path: Path, info, events: list, risks: list,
                "transition_seconds": "1", "before_seconds": "2", "after_seconds": "2"}
     project = apply_auto_ground_rejection(project)
     ranges = candidate_meteor_ranges(project["candidates"], [], info)
-    project["intervals"] = [asdict(item) for item in partition_intervals(ranges, info.frames, info.fps)]
+    project["intervals"] = [asdict(item) for item in partition_intervals(ranges, info.frames, info.fps,
+                                                                       nonmeteor_peak=nonmeteor_peak)]
     return project
 
 

@@ -18,7 +18,7 @@ from studio_qt.modules.timelapse_edit import (clean_reference, defaults, event_f
                                              merge_rows, retain_review, review_frame, row_with_strokes,
                                              split_row)
 from studio_qt.modules.video_base import (VideoBase, _time, export_destination, export_progress,
-                                         staged_video_export)
+                                         staged_video_export, video_audio_stage)
 from studio_qt.modules.workflow_widgets import button, filter_for, label, section
 from studio_qt.shortcuts import is_delete_key
 from studio_qt.video_project import initial_timelapse_video
@@ -80,9 +80,8 @@ class TimelapseVideoModule(VideoBase):
     def _build_controls(self):
         self.toolbar.addWidget(label("延时流星"))
         self.toolbar.addStretch()
-        self.toolbar.addWidget(button(self.import_caption, self._choose_files))
-        self.toolbar.addWidget(button("导入文件夹", self._choose_folder))
-        self.set_empty_action(self.import_caption, self._choose_files, "可以拖入延时视频或文件夹")
+        self.toolbar.addWidget(button("添加视频", self._choose_files))
+        self.set_empty_action("导入视频", self._choose_files)
         self.canvas.imagePressed.connect(self._press_mask)
         self.canvas.imageDragged.connect(self._drag_mask)
         self.canvas.imageReleased.connect(self._release_mask)
@@ -120,6 +119,9 @@ class TimelapseVideoModule(VideoBase):
         self.gpu_inference.setToolTip("支持 DirectML 时使用 GPU 复核，运行失败时自动改用 CPU。")
         self.gpu_inference.toggled.connect(lambda checked: self.window_api.settings.setValue("timelapseDirectML", checked))
         recognition.addWidget(self.gpu_inference)
+        self.public_model_scan = button("用公开模型复核延时…", self._scan_with_public_model)
+        self.public_model_scan.setToolTip("用实拍事件投影训练的实验模型，仅供非商业研究。")
+        recognition.addWidget(self.public_model_scan)
         self.input_mode = QComboBox()
         self.input_mode.setAccessibleName("提取流星时的背景来源")
         self.input_mode.addItems(("用原片前后帧估算背景", "用干净参考视频提取"))
@@ -156,7 +158,7 @@ class TimelapseVideoModule(VideoBase):
         self.candidate_filter.addItems(("全部事件", "待复核", "已保留", "已排除", "已锁定"))
         self.candidate_sort = QComboBox()
         self.candidate_sort.setAccessibleName("排序流星事件")
-        self.candidate_sort.addItems(("按时间排序", "按分数排序"))
+        self.candidate_sort.addItems(("按时间排序", "按分数排序", "按模型复核分排序"))
         for control in (self.candidate_filter, self.candidate_sort):
             control.currentIndexChanged.connect(self._candidate_filter_changed)
             controls.addWidget(control, 1)
@@ -196,7 +198,6 @@ class TimelapseVideoModule(VideoBase):
         self.split = button("拆分多帧事件", self._split_event)
         for action in (self.lock, self.add_frame, self.merge, self.split):
             actions.addWidget(action)
-        self._build_track_learning(self.panel)
 
     def _track_clean_path(self):
         if self.current and self.data and self.data["input_mode"] == "clean" and self.data["clean"]:
@@ -276,9 +277,9 @@ class TimelapseVideoModule(VideoBase):
     def status_message(self):
         if self._scan_pending:
             return "正在识别延时流星"
-        if self.paths:
+        if self.source_ready():
             return "扫描流星，或在当前帧描画流星轨迹"
-        return "导入由连续照片合成的延时视频"
+        return ""
 
     def _current_row(self):
         rows, active = self._rows(), self._active()
@@ -297,10 +298,13 @@ class TimelapseVideoModule(VideoBase):
         return self._scan_pending or self._prepare_pending
 
     def _refresh_bound(self):
+        ready = self.source_ready()
+        self.toolbar.parentWidget().setVisible(ready)
+        self._transport.parentWidget().setVisible(ready)
         data = self.data or self.initial_state()
         self.summary.setText(Path(self.current).name if self.current else "等待导入延时视频")
         self._refresh_candidates()
-        self.scan_button.setEnabled(bool(self.info and not self._busy()))
+        self.scan_button.setEnabled(ready and not self._busy())
         self.info_label.setText(f"{self.info.width} × {self.info.height} · {self.info.fps:.2f} 帧/秒"
                                 if self.info else "")
         clean = data["clean"]
@@ -319,7 +323,8 @@ class TimelapseVideoModule(VideoBase):
         for key, control in fields.items():
             control.setValue(data[key])
             control.setEnabled(bool(self.info and not self._busy()))
-        for control in (self.clean, self.background, self.retain, self.input_mode, self.quality):
+        for control in (self.clean, self.background, self.retain, self.input_mode, self.quality,
+                        self.public_model_scan):
             control.setEnabled(bool(self.info and not self._busy()))
         self._update_selection_controls()
         self._sync_cursor()
@@ -335,8 +340,11 @@ class TimelapseVideoModule(VideoBase):
         scope = self.candidate_filter.currentIndex()
         visible = [(index, row) for index, row in enumerate(self._rows())
                    if scope == 0 or (scope == 4 and row.get("locked")) or self._review_state(row) == scope]
-        by_score = self.candidate_sort.currentIndex() == 1
-        return sorted(visible, key=lambda entry: (-entry[1]["score"] if by_score else entry[1]["frame"],
+        order = self.candidate_sort.currentIndex()
+        if order == 2:
+            return sorted(visible, key=lambda entry: (-(entry[1].get("public_track_review") or {}).get("score", -1),
+                                                      entry[1]["frame"]))
+        return sorted(visible, key=lambda entry: (-entry[1]["score"] if order == 1 else entry[1]["frame"],
                                                   entry[1]["frame"]))
 
     def _selected_indices(self):
@@ -359,6 +367,11 @@ class TimelapseVideoModule(VideoBase):
                                         {1: "待复核", 2: "保留", 3: "排除"}[state],
                                         "已锁" if row.get("locked") else "—"))
                 item.setData(0, Qt.ItemDataRole.UserRole, index)
+                review = row.get("public_track_review")
+                if review:
+                    item.setToolTip(2, f"延时模型复核分 {review['score']:.1f}")
+                    if self.candidate_sort.currentIndex() == 2:
+                        item.setText(2, f"{review['score']:.1f} 模型")
                 item.setForeground(3, QColor({1: "#dfb05c", 2: "#62b88a", 3: "#dc8f8f"}[state]))
                 self.candidates.addTopLevelItem(item)
                 if index == self._active():
@@ -405,7 +418,6 @@ class TimelapseVideoModule(VideoBase):
         self.timeline.update()
 
     def _update_selection_controls(self):
-        self._refresh_track_learning()
         row = self._current_row()
         editable = bool(self.info and not self._busy())
         source = editable and self._play_kind == "source"
@@ -699,8 +711,6 @@ class TimelapseVideoModule(VideoBase):
         rows[active] = row_with_strokes(row, strokes)
         if created and len(normalized) > 1:
             rows[active]["lines"] = [[*normalized[0], *normalized[-1]]]
-            if points[0] != points[-1]:
-                self._queue_track_label(frame, frame, rows[active]["lines"][0], "meteor", manual=True)
         self._identity_edit(active=active, selected={active})
         if created:
             self.window_api.show_status("已添加流星轨迹并入选", module=self)
@@ -739,11 +749,6 @@ class TimelapseVideoModule(VideoBase):
         self.original.hide()
 
     def _overlay(self, index):
-        if self._show_learning_guide(index):
-            self.canvas.set_mask_tiles([])
-            self._review_key = self._painted_review = None
-            self._update_selection_controls()
-            return
         self.canvas.set_candidates([])
         row = self._current_row()
         if (not self.info or not row or self._play_kind != "source" or
@@ -799,9 +804,12 @@ class TimelapseVideoModule(VideoBase):
         self._operation = name, token
         self._scan_pending = name == "timelapse-scan"
         self._prepare_pending = name == "timelapse-preview"
-        self._refresh()
         phase = self._phase_names[name]
-        self.window_api.show_progress(phase, 0, 100, module=self, phase=phase, cancel=self.cancel_operation)
+        if self._scan_pending:
+            self._show_scan_dialog(phase, "timelapseVideo")
+        self._refresh()
+        self.window_api.show_progress(phase, 0, 100, module=self, phase=phase,
+                                      cancel=None if self.has_modal_scan() else self.cancel_operation)
 
         def progress(value, message):
             token.raise_if_cancelled()
@@ -821,15 +829,27 @@ class TimelapseVideoModule(VideoBase):
             return
         generation, name, token, value, message = data
         if generation == self._generation and self._operation == (name, token) and not token.cancelled:
+            if self._scan_dialog is not None:
+                self._scan_dialog.update_progress(value, message)
             self.window_api.show_progress(message, round(value), 100, module=self, phase=self._phase_names[name],
-                                          cancel=self.cancel_operation)
+                                          cancel=None if self.has_modal_scan() else self.cancel_operation)
 
     def cancel_operation(self):
         if self._operation is not None:
             self._operation[1].cancel()
+            if self._scan_dialog is not None:
+                self._scan_dialog.cancelling()
 
-    def scan(self):
-        if self._busy() or not self.info:
+    def _scan_with_public_model(self):
+        if self._busy() or not self.source_ready():
+            return
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "选择延时复核模型（非商业研究）", "", "视频复核模型 (*.json)")
+        if picked:
+            self.scan(public_model_path=picked)
+
+    def scan(self, *, public_model_path=None):
+        if self._busy() or not self.source_ready():
             return
         self._return_to_source()
         source, state = self.current, deepcopy(self.data)
@@ -840,11 +860,23 @@ class TimelapseVideoModule(VideoBase):
 
             path = Path(source)
             diagnostics = {}
+            extra = {}
+            if public_model_path:
+                from video_external_model import read_public_model
+                model = read_public_model(public_model_path, "timelapse")
+                extra["public_track_model"] = model
+                diagnostics["public_track_model"] = model.title
             _, detected = analyze_video(path, clean_reference(path, state), state["ignore"], update,
-                                        use_gpu=use_gpu, diagnostics=diagnostics)
+                                        use_gpu=use_gpu, diagnostics=diagnostics, use_personal_model=False, **extra)
             rows = [{"frame": event.frame, "score": event.score, "lines": event.lines, "decision": "auto",
                      "track_evidence": event.track_evidence,
                      "accepted": event.score >= state["threshold"]} for event in detected]
+            if public_model_path:
+                for row in rows:
+                    reviews = [facts["public_track_review"] for facts in row["track_evidence"]
+                               if "public_track_review" in facts]
+                    if reviews:
+                        row["public_track_review"] = max(reviews, key=lambda review: review["score"])
             return source, rows, diagnostics
 
         self._start_operation("timelapse-scan", work)
@@ -870,6 +902,7 @@ class TimelapseVideoModule(VideoBase):
         self._scan_pending = self._prepare_pending = False
         self.window_api.finish_progress(message, module=self, phase=self._phase_names[name])
         self._refresh()
+        self._close_scan_dialog()
         return True
 
     def _job_result(self, key, result):
@@ -922,6 +955,11 @@ class TimelapseVideoModule(VideoBase):
         summary = f"识别完成 · {len(candidates)} 条事件"
         if backend:
             summary += f" · {backend} 复核 {len(diagnostics['ai_reviewed_frames'])} 帧"
+        if diagnostics.get("public_track_model"):
+            count = sum(bool(row.get("public_track_review")) for row in candidates)
+            summary += f" · 实验模型复核 {count} 条"
+            if count:
+                self.candidate_sort.setCurrentIndex(2)
         self.window_api.show_status(summary, module=self)
         self.window_api.changed()
 
@@ -935,7 +973,7 @@ class TimelapseVideoModule(VideoBase):
             self.window_api.show_error(f"{message}：{error}", details, module=self)
 
     def handle_key(self, event):
-        if event.modifiers() != Qt.KeyboardModifier.NoModifier:
+        if not self.source_ready() or event.modifiers() != Qt.KeyboardModifier.NoModifier:
             return False
         key = event.key()
         if key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3) and self.info:
@@ -957,7 +995,7 @@ class TimelapseVideoModule(VideoBase):
         return super().handle_key(event)
 
     def can_export(self):
-        return bool(self.info and not self._busy() and any(
+        return bool(self.source_ready() and not self._busy() and any(
             row.get("accepted") and (row.get("lines") or any(not stroke.get("erase") for stroke in row.get("strokes", [])))
             for row in self._rows()))
 
@@ -969,7 +1007,7 @@ class TimelapseVideoModule(VideoBase):
             return ""
         background = "固定静止背景" if self.data["background"] == "fixed" else "延时片段背景"
         retain = "保留已结束的轨迹" if self.data["retain"] else "轨迹随流星划过而结束"
-        return f"同屏使用{background} · {retain}。动态效果沿原片时间播放。两种成片均无声。"
+        return f"同屏使用{background} · {retain}。动态效果沿原片时间播放。"
 
     def export_snapshot(self):
         snapshot = super().export_snapshot()
@@ -979,15 +1017,21 @@ class TimelapseVideoModule(VideoBase):
         return snapshot
 
     def export(self, snapshot, directory, options, progress=None, cancel_event=None):
-        from video_meteor_core import render_video
+        from video_export_names import video_output_names
+        from video_meteor_core import fixed_background_frame_indices, render_video
+        from video_playback_plan import build_playback_plan
 
         update = export_progress(progress, cancel_event)
         update(0, "准备延时视频")
         state, path = snapshot["state"], Path(snapshot["source"])
         quality = self._quality_for(state, options)
         nvenc = bool(options.get("nvenc"))
+        resolution = options.get("resolution")
+        include_audio = bool(options.get("include_audio", False))
         destination = export_destination(directory, snapshot, options)
-        choices = [choice for choice in ("same", "dynamic") if options.get(choice, choice == "same")]
+        kind = options.get("output_kind")
+        choices = ([kind] if kind in ("same", "dynamic") else
+                   [choice for choice in ("same", "dynamic") if options.get(choice, choice == "same")])
         if not choices:
             raise ValueError("请选择延时视频的导出方式")
         prepared = _prepared_layers(path, state, lambda value, message: update(value * .8, message))
@@ -996,20 +1040,45 @@ class TimelapseVideoModule(VideoBase):
                 def render_progress(value, message):
                     update(20 + (index + max(0, value - 25) / 75) * 80 / len(choices), message)
 
+                if "output_name" in options:
+                    filename = video_output_names(snapshot, choice, options)[0]
+                else:
+                    suffix = "同屏" if choice == "same" else "动态"
+                    filename = f"{path.stem}_{suffix}.mp4"
                 if choice == "same":
                     info, clips, background, base, suppressed = _same_screen_inputs(path, state, render_progress, prepared)
-                    render_video(path, working / f"{path.stem}_同屏.mp4", info, clips, 1., False, render_progress,
-                                 quality, same_screen=True, fixed_background=background, retain_finished=state["retain"],
-                                 base_clip_frame=base, suppressed_clips=suppressed, cancel_event=cancel_event,
-                                 use_nvenc=nvenc)
+                    start, end = 0, None
+                    if include_audio:
+                        plan = build_playback_plan(info, clips, base, suppressed, state["retain"])
+                        if base is None:
+                            start = fixed_background_frame_indices(info, clips, prepared[0] is not None)[1]
+                            end = min(info.frames, start + plan.output_frames)
+                        else:
+                            start, end = plan.base_start, plan.base_end
+                    with video_audio_stage(working / filename, path, info, include_audio,
+                                           source_start=start, source_end=end, cancel_event=cancel_event,
+                                           progress=update) as target:
+                        render_video(path, target, info, clips, 1., False, render_progress, quality,
+                                     same_screen=True, fixed_background=background, retain_finished=state["retain"],
+                                     base_clip_frame=base, suppressed_clips=suppressed, cancel_event=cancel_event,
+                                     use_nvenc=nvenc, resolution=resolution)
                 else:
                     _, _, _, info, clips = prepared
-                    render_video(path, working / f"{path.stem}_动态.mp4", info, clips,
-                                 state["background_speed"] / 100, False, render_progress, quality,
-                                 cancel_event=cancel_event, use_nvenc=nvenc)
+                    speed = state["background_speed"] / 100
+                    positions = None
+                    if include_audio:
+                        from video_export_audio import dynamic_audio_positions
+
+                        positions = dynamic_audio_positions(info, speed)
+                    with video_audio_stage(working / filename, path, info, include_audio, positions=positions,
+                                           cancel_event=cancel_event, progress=update) as target:
+                        render_video(path, target, info, clips, speed, False, render_progress, quality,
+                                     cancel_event=cancel_event, use_nvenc=nvenc, resolution=resolution)
         return destination
 
     def load_state(self, state):
+        if self.has_modal_scan():
+            return False
         if self._operation is not None:
             name, token = self._operation
             self.cancel_operation()
@@ -1026,6 +1095,8 @@ class TimelapseVideoModule(VideoBase):
         super().load_state(values)
 
     def restore_history_clip(self, state):
+        if self.has_modal_scan():
+            return False
         if self._operation is not None:
             name, token = self._operation
             self.cancel_operation()

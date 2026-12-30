@@ -27,7 +27,7 @@ DecodeStatus = Callable[[str], None]
 
 def _ffmpeg_command(ffmpeg: str, path: Path, width: int, height: int,
                     start_frame: int, end_frame: int | None, fps: float,
-                    kind: str) -> list[str]:
+                    kind: str, *, seek_half_frame: bool = False) -> list[str]:
     command = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error']
     if kind == 'nvidia':
         command += ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
@@ -36,7 +36,10 @@ def _ffmpeg_command(ffmpeg: str, path: Path, width: int, height: int,
         command += ['-threads', str(min(16, max(1, os.cpu_count() or 8))),
                     '-filter_threads', '2']
     if start_frame:
-        command += ['-ss', f'{start_frame / fps:.9f}']
+        # For CFR sources, seek between display timestamps. Rounding an exact
+        # frame timestamp to FFmpeg's microseconds can otherwise skip it.
+        seek = (start_frame - .5 if seek_half_frame else start_frame) / fps
+        command += ['-ss', f'{seek:.9f}']
     command += ['-i', str(path), '-an', '-sn']
     filters = f'scale={width}:{height},format=gray'
     if kind == 'nvidia':
@@ -127,7 +130,7 @@ def iter_segment_frames(path: Path, info: VideoInfo, width: int, height: int,
                         start_frame: int = 0, end_frame: int | None = None,
                         mode: str = 'auto', cancel_event=None,
                         decode_status: DecodeStatus | None = None, *,
-                        allow_fallback: bool = True) -> Iterator[np.ndarray]:
+                        allow_fallback: bool = True, seek_half_frame: bool = False) -> Iterator[np.ndarray]:
     """Yield display-order frames in the half-open ``[start_frame,end_frame)``.
 
     ``end_frame=None`` reads through EOF, which matters for MOV files whose
@@ -160,7 +163,7 @@ def iter_segment_frames(path: Path, info: VideoInfo, width: int, height: int,
     delivered = 0
     try:
         command = _ffmpeg_command(ffmpeg, path, width, height, start_frame,
-                                  end_frame, info.fps, kind)
+                                  end_frame, info.fps, kind, seek_half_frame=seek_half_frame)
         for frame in _ffmpeg_frames(command, width, height, cancel_event):
             if delivered == 0 and decode_status:
                 decode_status(status)

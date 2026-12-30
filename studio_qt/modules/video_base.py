@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from math import ceil
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,9 +20,12 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCo
 
 from output_paths import new_output_dir
 from studio_qt.jobs import Job, JobSignals
-from studio_qt.modules.workflow_widgets import WorkflowModule, button, discover_paths, filter_for, label, section, show_folder
+from studio_qt.modules.workflow_widgets import WorkflowModule, button, discover_paths, filter_for, label, show_folder
 from studio_qt.widgets.photo_canvas import photo_image
 from video_meteor_core import ENCODING_QUALITIES, VIDEO_SUFFIXES
+
+
+_QUALITY_LABELS = ("沿用原片码率", "保留更多细节，文件较大", "优先压缩体积")
 
 
 def video_setting_caption(_module, key, value):
@@ -61,8 +65,46 @@ def staged_video_export(destination, cancel_event):
         staged = Path(temporary)
         yield staged
         export_progress(None, cancel_event)(100, "")
-        for output in staged.iterdir():
-            output.rename(destination / output.name)
+        published = []
+        try:
+            for output in staged.iterdir():
+                target = destination / output.name
+                if os.name == "nt":
+                    output.rename(target)
+                    published.append(target)
+                    continue
+                try:
+                    target.hardlink_to(output)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    with output.open("rb") as reader, target.open("xb") as writer:
+                        published.append(target)
+                        while chunk := reader.read(1024 * 1024):
+                            export_progress(None, cancel_event)(100, "")
+                            writer.write(chunk)
+                    continue
+                published.append(target)
+        except BaseException:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+
+
+@contextmanager
+def video_audio_stage(target, source, info, enabled, *, source_start=0, source_end=None,
+                      positions=None, cancel_event=None, progress=None):
+    """Encode video once, then attach audio to its unchanged video stream."""
+    if not enabled:
+        yield target
+        return
+    silent_path = target.with_name(f".silent-{target.name}")
+    yield silent_path
+    from video_export_audio import mux_video_audio
+
+    mux_video_audio(source, silent_path, target, info, source_start=source_start, source_end=source_end,
+                    positions=positions, cancel_event=cancel_event, progress=progress)
+    silent_path.unlink()
 
 
 def _time(frame, fps):
@@ -207,7 +249,10 @@ class VideoTimeline(QSlider):
 
 
 class VideoBase(WorkflowModule):
+    judgment_keys = {Qt.Key.Key_1: True, Qt.Key.Key_2: False, Qt.Key.Key_P: True, Qt.Key.Key_X: False}
+    judgment_labels = ("P", "X")
     exportQualityChanged = Signal()
+    sourceLoadFinished = Signal(bool)
     preview_parameters = frozenset()
 
     def __init__(self, window):
@@ -217,8 +262,10 @@ class VideoBase(WorkflowModule):
         self.current = ""
         self.states = {}
         self.info = None
+        self.quality = None
         self._binding = False
         self._scan_pending = False
+        self._scan_dialog = None
         self._prepare_pending = False
         self._history = deque(maxlen=40)
         self._redo = deque(maxlen=40)
@@ -237,12 +284,6 @@ class VideoBase(WorkflowModule):
         self._poster_pending = set()
         self._frame_pool = QThreadPool(self)
         self._frame_pool.setMaxThreadCount(1)
-        self._track_jobs = 0
-        self._track_pool = QThreadPool(self)
-        self._track_pool.setMaxThreadCount(1)
-        self._track_signals = JobSignals(self)
-        self._track_signals.result.connect(self._track_learning_done, Qt.ConnectionType.QueuedConnection)
-        self._track_signals.error.connect(self._track_learning_error, Qt.ConnectionType.QueuedConnection)
         self._frames = JobSignals(self)
         self._frames.result.connect(self._display_frame, Qt.ConnectionType.QueuedConnection)
         self._frames.error.connect(self._frame_error, Qt.ConnectionType.QueuedConnection)
@@ -258,6 +299,9 @@ class VideoBase(WorkflowModule):
     def data(self):
         return self.states.get(self.current)
 
+    def source_ready(self):
+        return self.info is not None and bool(self.current) and self._canvas_path == self.current
+
     def _build_transport(self):
         transport = QWidget()
         transport.setProperty("panel", True)
@@ -266,7 +310,7 @@ class VideoBase(WorkflowModule):
         controls.setContentsMargins(8, 2, 8, 2)
         controls.setSpacing(6)
         self.play = button("播放原片", self._toggle_play)
-        self.timeline = VideoTimeline()
+        self.timeline = self._create_timeline()
         self.timeline.valueChanged.connect(self._seek)
         self.timeline.candidateClicked.connect(self._review_candidate)
         self.timeline.seekStarted.connect(self._pause_review)
@@ -282,6 +326,9 @@ class VideoBase(WorkflowModule):
         controls.addWidget(self.timeline_scale)
         controls.addWidget(self.time)
         self.display.addWidget(transport)
+
+    def _create_timeline(self):
+        return VideoTimeline()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -315,23 +362,26 @@ class VideoBase(WorkflowModule):
         layout.addLayout(filter_grid)
         self.candidate_count = label("", muted=True)
         layout.addWidget(self.candidate_count)
-        self.candidates = QListWidget()
-        self.candidates.setMinimumHeight(78)
-        self.candidates.setAccessibleName("流星候选复核")
-        self.candidates.currentItemChanged.connect(self._select_candidate_item)
-        self.candidates.itemClicked.connect(self._preview_candidate_item)
-        self.candidates.itemActivated.connect(self._preview_candidate_item)
-        layout.addWidget(self.candidates, 1)
+        if manual_caption:
+            self.candidates = QListWidget()
+            self.candidates.setMinimumHeight(78)
+            self.candidates.setAccessibleName("流星候选复核")
+            self.candidates.currentItemChanged.connect(self._select_candidate_item)
+            self.candidates.itemClicked.connect(self._preview_candidate_item)
+            self.candidates.itemActivated.connect(self._preview_candidate_item)
+            layout.addWidget(self.candidates, 1)
         decisions = QHBoxLayout()
-        self.keep = button("入选片段 (P)", lambda: self._judge(True))
+        keep_key, reject_key = self.judgment_labels
+        self.keep = button(f"入选片段 ({keep_key})", lambda: self._judge(True))
         self.keep.setToolTip("P 或 1。将候选用于剪辑和导出。")
-        self.reject = button("排除候选 (X)", lambda: self._judge(False))
+        self.reject = button(f"排除候选 ({reject_key})", lambda: self._judge(False))
         self.reject.setToolTip("X 或 2。将候选移出剪辑和导出。")
         decisions.addWidget(self.keep)
         decisions.addWidget(self.reject)
         layout.addLayout(decisions)
-        self.manual = button(manual_caption, self._manual)
-        layout.addWidget(self.manual)
+        self.manual = button(manual_caption, self._manual) if manual_caption else None
+        if self.manual is not None:
+            layout.addWidget(self.manual)
         self.details = label("", muted=True, wrap=True)
         layout.addWidget(self.details)
         self.boundaries = QWidget()
@@ -343,150 +393,6 @@ class VideoBase(WorkflowModule):
         self.start_seconds.editingFinished.connect(lambda: self._edit_boundary(True))
         self.end_seconds.editingFinished.connect(lambda: self._edit_boundary(False))
         layout.addWidget(self.boundaries)
-        self._build_track_learning(layout)
-
-    def _build_track_learning(self, layout):
-        self.track_learning_section, controls = section(layout, "轨迹学习")
-        self.track_learning_section.setToolTip("单条轨迹的标记只用于训练个人模型。")
-        self.track_learning_section.toggled.connect(lambda _opened: self._overlay(self._source_frame))
-        self.track_line = QComboBox()
-        self.track_line.setAccessibleName("选择要标记的单条轨迹")
-        self.track_line.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.track_line.activated.connect(self._show_learning_track)
-        self.track_line.currentIndexChanged.connect(lambda index: self.track_line.setToolTip(
-            self.track_line.itemData(index, Qt.ItemDataRole.ToolTipRole) or ""))
-        controls.addWidget(self.track_line)
-        self.track_is_meteor = button("标记这条是流星", lambda: self._label_track("meteor"))
-        self.track_not_meteor = button("标记这条不是流星", lambda: self._label_track("not_meteor"))
-        self.train_tracks = button("训练个人模型", self._train_tracks)
-        for control in (self.track_is_meteor, self.track_not_meteor):
-            control.setToolTip("只将所选轨迹作为学习样本。")
-        for control in (self.track_is_meteor, self.track_not_meteor, self.train_tracks):
-            controls.addWidget(control)
-        self.train_tracks.setToolTip("每类至少 8 条轨迹，来自共至少 3 个视频")
-        self.track_learning_summary = label("", muted=True, wrap=True)
-        controls.addWidget(self.track_learning_summary)
-        self._track_key = None
-
-    def _show_learning_track(self, index):
-        choices = self._track_choices()
-        if not 0 <= index < len(choices):
-            return
-        self._pause_review()
-        self._return_to_source()
-        first, last, _line, _evidence = choices[index]
-        if not first <= self._source_frame <= last:
-            self.timeline.setValue(first)
-        self._overlay(self._source_frame)
-
-    def _show_learning_guide(self, frame):
-        if not hasattr(self, "track_line") or not self.track_learning_section.isChecked() or self._play_kind != "source":
-            return False
-        self._refresh_track_learning()
-        choice = self.track_line.currentIndex()
-        choices = self._track_choices()
-        if not 0 <= choice < len(choices):
-            return False
-        first, last, line, _ = choices[choice]
-        if not first <= frame <= last:
-            return False
-        width, height = self.info.width, self.info.height
-        x1, y1, x2, y2 = (v * limit for v, limit in zip(line, (width, height, width, height)))
-        self.canvas.set_candidates([{"points": ((x1, y1), (x2, y2)), "state": "meteor"}], active=0)
-        return True
-
-    def _track_mode(self):
-        return "timelapse" if self.module_id == "timelapse_video" else "live"
-
-    def _track_review_row(self):
-        active = self._active()
-        rows = self._rows()
-        return rows[active] if 0 <= active < len(rows) else None
-
-    def _track_choices(self):
-        row = self._track_review_row()
-        if row is None or self.info is None:
-            return []
-        frame, lines = row["frame"], row.get("lines") or []
-        evidence = row.get("track_evidence") or []
-        if lines:
-            return [(frame, row.get("last_frame", frame), tuple(line),
-                     (evidence[index] if index < len(evidence) and evidence[index].get("vector")
-                      else row.get("ground_review_evidence") if index == 0 else None))
-                    for index, line in enumerate(lines)]
-        if self._track_mode() == "timelapse":
-            return [(frame + stroke.get("frame_offset", 0), frame + stroke.get("frame_offset", 0),
-                     (*stroke["points"][0], *stroke["points"][-1]), None)
-                    for stroke in row.get("strokes", ()) if not stroke.get("erase") and len(stroke["points"]) >= 2]
-        return []
-
-    def _refresh_track_learning(self):
-        if not hasattr(self, "track_line"):
-            return
-        choices = self._track_choices()
-        key = (self.current, tuple((frame, last, line) for frame, last, line, _ in choices))
-        if key != self._track_key:
-            self._track_key = key
-            self.track_line.clear()
-            for index, (frame, _last, line, _) in enumerate(choices):
-                x1, y1, x2, y2 = (round(pos * dim) for pos, dim in zip(line, (self.info.width, self.info.height) * 2))
-                self.track_line.addItem(f"第 {frame} 帧 · 轨迹 {index + 1}/{len(choices)}")
-                coordinates = f"({x1}, {y1}) → ({x2}, {y2})"
-                self.track_line.setItemData(index, coordinates, Qt.ItemDataRole.ToolTipRole)
-                if index == self.track_line.currentIndex():
-                    self.track_line.setToolTip(coordinates)
-        ready = bool(choices and self._review_enabled() and self._track_jobs == 0 and not self._scan_pending)
-        self.track_line.setEnabled(ready)
-        self.track_is_meteor.setEnabled(ready)
-        self.track_not_meteor.setEnabled(ready)
-        self.train_tracks.setEnabled(self._track_jobs == 0 and not self._scan_pending)
-
-    def _track_clean_path(self):
-        return None
-
-    def _label_track(self, mark):
-        choices = self._track_choices()
-        index = self.track_line.currentIndex()
-        if 0 <= index < len(choices):
-            frame, last, line, evidence = choices[index]
-            self._queue_track_label(frame, last, line, mark, evidence=evidence)
-
-    def _queue_track_label(self, frame, last, line, mark, *, evidence=None, manual=False):
-        from video_track_learning import record_label
-
-        path, mode = Path(self.current), self._track_mode()
-        clean = self._track_clean_path()
-        self._submit_track_work("label", lambda: record_label(path, mode, frame, line, mark, last_frame=last,
-                                                             evidence=evidence if evidence and evidence.get("vector") else None,
-                                                             clean_path=clean, manual=manual))
-
-    def _train_tracks(self):
-        from video_track_learning import train_feedback
-
-        mode = self._track_mode()
-        self._submit_track_work("train", lambda: train_feedback(mode))
-
-    def _submit_track_work(self, action, work):
-        self._track_jobs += 1
-        self._refresh_track_learning()
-        self.track_learning_summary.setText("正在读取轨迹" if action == "label" else "正在验证个人模型")
-        self._track_pool.start(Job(action, work, self._track_signals))
-
-    def _track_learning_done(self, action, result):
-        self._track_jobs -= 1
-        if action == "train":
-            score = f"{result['validation']['recall']:.0%}"
-            headline = f"模型已更新 · 留出召回 {score}" if result["installed"] else f"验证未通过 · 留出召回 {score}"
-        else:
-            headline = "已标记流星轨迹" if result["label"] == "meteor" else "已标记非流星轨迹"
-        self.track_learning_summary.setText(f"{headline} · 流星 {result['positive']} · 非流星 {result['negative']}")
-        self._refresh_track_learning()
-
-    def _track_learning_error(self, _action, message, details):
-        self._track_jobs -= 1
-        self.track_learning_summary.setText(message)
-        self.track_learning_summary.setToolTip(details)
-        self._refresh_track_learning()
 
     def _build_video_info(self, layout):
         self.info_label = label("", muted=True, wrap=True)
@@ -497,13 +403,13 @@ class VideoBase(WorkflowModule):
     def _build_quality(self, layout):
         self.quality = QComboBox()
         self.quality.setAccessibleName("编码画质")
-        self.quality.addItems(ENCODING_QUALITIES)
+        self.quality.addItems(_QUALITY_LABELS)
         self.quality.currentIndexChanged.connect(self.set_export_quality)
         layout.addWidget(label("编码画质"))
         layout.addWidget(self.quality)
 
     def export_quality_options(self):
-        return [(caption, index) for index, caption in enumerate(ENCODING_QUALITIES)]
+        return [(caption, index) for index, caption in enumerate(_QUALITY_LABELS)]
 
     def export_quality(self):
         return self.data["quality"] if self.data else 0
@@ -511,6 +417,10 @@ class VideoBase(WorkflowModule):
     def set_export_quality(self, value):
         if isinstance(value, int) and 0 <= value < len(ENCODING_QUALITIES):
             self._set_value("quality", value)
+            self._sync_export_quality()
+
+    def _sync_export_quality(self):
+        if self.quality is not None:
             with QSignalBlocker(self.quality):
                 self.quality.setCurrentIndex(self.export_quality())
 
@@ -563,8 +473,11 @@ class VideoBase(WorkflowModule):
         self.paths = list(dict.fromkeys([*self.paths, *selected]))
         for path in selected:
             self.states.setdefault(path, self.initial_state())
-        if not self.current:
-            self.select_photo(selected[0])
+        if not self.source_ready():
+            if selected[0] == self.current:
+                self._probe()
+            else:
+                self.select_photo(selected[0])
         self._queue_posters()
         self._refresh()
         self._show_workflow_status()
@@ -684,8 +597,10 @@ class VideoBase(WorkflowModule):
         self.timeline.setEnabled(self.info is not None)
         self._mark_timeline()
         self.refresh_filmstrip()
-        self._refresh_track_learning()
         self.window_api.update_export_action()
+        refresh_layout = getattr(self.window_api, "refresh_video_layout", None)
+        if refresh_layout is not None:
+            refresh_layout(self)
 
     def _refresh_review(self):
         name = Path(self.current).name if self.current else f"等待导入{self.module_caption}"
@@ -693,12 +608,12 @@ class VideoBase(WorkflowModule):
         self._refresh_candidates()
         self._update_selection_controls()
         self.scan_button.setEnabled(self.info is not None and not self._scan_pending)
-        self.manual.setEnabled(self.info is not None and self._play_kind == "source")
+        if self.manual is not None:
+            self.manual.setEnabled(self.info is not None and self._play_kind == "source")
         self.info_label.setText(f"{self.info.width} × {self.info.height} · {self.info.fps:.2f} 帧/秒\n"
                                 f"源码率 {self.info.bitrate / 1e6:.2f} Mbps" if self.info else "")
         self.ignore.setValue(self.data["ignore"] if self.data else 0)
-        with QSignalBlocker(self.quality):
-            self.quality.setCurrentIndex(self.export_quality())
+        self._sync_export_quality()
 
     def _refresh_export_actions(self, export_button, preview, original, result):
         ready = self.can_export()
@@ -712,7 +627,6 @@ class VideoBase(WorkflowModule):
         return True
 
     def _update_selection_controls(self):
-        self._refresh_track_learning()
         rows, active = self._rows(), self._active()
         selected = bool(self.info and 0 <= active < len(rows))
         self.keep.setEnabled(selected)
@@ -834,8 +748,6 @@ class VideoBase(WorkflowModule):
             self._update_play_caption()
 
     def _overlay(self, index):
-        if self._show_learning_guide(index):
-            return
         active = self._active()
         rows = self._rows()
         if (not self._review_enabled() or self.info is None or self._play_kind != "source" or
@@ -904,6 +816,9 @@ class VideoBase(WorkflowModule):
         if self._play_kind == "same" and self._same_preview:
             return self._same_preview.total - 1
         return self.info.frames - 1 if self.info else 0
+
+    def _initial_source_frame(self):
+        return self.data["frame"]
 
     def _set_timeline(self, frame):
         self.timeline.fps = self.info.fps if self.info else 1.0
@@ -986,13 +901,19 @@ class VideoBase(WorkflowModule):
             self.window_api.show_error(f"无法播放视频：{error}", details, module=self)
             self._timer.stop()
             self._update_play_caption()
+            if not self.source_ready():
+                self.sourceLoadFinished.emit(False)
         self._request_frame()
 
-    def _place_frame(self, image):
+    def _place_frame(self, image, *, frame_identity=None):
+        first_frame = self._canvas_path != self.current
         self.canvas.set_image(image, self._canvas_path == self.current,
-                              native_size=(self.info.width, self.info.height))
+                              native_size=(self.info.width, self.info.height), frame_identity=frame_identity)
         self._canvas_path = self.current
         self.window_api.set_image_info(self, self.info.width, self.info.height)
+        if first_frame:
+            self._refresh()
+            self.sourceLoadFinished.emit(True)
 
     def _toggle_play(self):
         if not self.info:
@@ -1026,12 +947,16 @@ class VideoBase(WorkflowModule):
             self.window_api.show_error(f"同屏预览失败：{self._same_preview.error}", module=self)
             self._return_to_source()
             return
-        pixels = self._same_preview.get(self.timeline.value())
+        index = self.timeline.value()
+        pixels = self._same_preview.get(index)
         if pixels is not None:
             import cv2
 
             self._same_timer.stop()
-            self._place_frame(photo_image(cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)))
+            self._place_same_frame(index, photo_image(cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)))
+
+    def _place_same_frame(self, _index, image):
+        self._place_frame(image)
 
     def _stop_playback(self):
         self._timer.stop()
@@ -1052,7 +977,7 @@ class VideoBase(WorkflowModule):
         self._play_kind = "source"
         if previous != "source" and self.info:
             self._serial += 1
-            self._set_timeline(self.data["frame"])
+            self._set_timeline(self._initial_source_frame())
         self._hide_return_action()
         self._update_play_caption()
 
@@ -1069,7 +994,7 @@ class VideoBase(WorkflowModule):
             if source == self.current:
                 self.info = info
                 self._refresh()
-                self._set_timeline(min(self.data["frame"], info.frames - 1))
+                self._set_timeline(min(self._initial_source_frame(), info.frames - 1))
         elif key[1] == "scan":
             source, project = result
             self._scan_pending = False
@@ -1104,6 +1029,8 @@ class VideoBase(WorkflowModule):
             self._prepare_pending = False
         self._refresh()
         self.window_api.show_error(f"视频处理未完成：{error}", details, module=self)
+        if key[1] == "probe" and not self.source_ready():
+            self.sourceLoadFinished.emit(False)
 
     def _checkpoint(self):
         if self.data:
@@ -1129,7 +1056,7 @@ class VideoBase(WorkflowModule):
             self._return_to_source()
             self._refresh()
             if self.info:
-                self._set_timeline(self.data["frame"])
+                self._set_timeline(self._initial_source_frame())
                 self._overlay(self._source_frame)
             else:
                 self._probe()
@@ -1179,10 +1106,10 @@ class VideoBase(WorkflowModule):
             self._refresh()
             return True
         if not self._review_enabled():
-            return key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_P, Qt.Key.Key_X, Qt.Key.Key_N)
-        if key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_P, Qt.Key.Key_X) and 0 <= self._active() < len(self._rows()):
+            return key == Qt.Key.Key_N or key in self.judgment_keys
+        if key in self.judgment_keys and 0 <= self._active() < len(self._rows()):
             if not event.isAutoRepeat():
-                self._judge(key in (Qt.Key.Key_1, Qt.Key.Key_P))
+                self._judge(self.judgment_keys[key])
             return True
         if key == Qt.Key.Key_N and self.info:
             if not event.isAutoRepeat():
@@ -1263,13 +1190,30 @@ class VideoBase(WorkflowModule):
         self._probe()
         self._queue_posters()
 
+    def has_modal_scan(self):
+        return self._scan_dialog is not None
+
+    def _show_scan_dialog(self, title, prefix, **labels):
+        from studio_qt.widgets.video_scan_dialog import VideoScanDialog
+
+        self._stop_playback()
+        self._scan_dialog = VideoScanDialog(self.window(), title, prefix, **labels)
+        self._scan_dialog.cancelRequested.connect(self.cancel_operation)
+        self._scan_dialog.show()
+
+    def _close_scan_dialog(self):
+        dialog, self._scan_dialog = self._scan_dialog, None
+        if dialog is not None:
+            dialog.hide()
+            dialog.deleteLater()
+
     def shutdown(self):
+        self._close_scan_dialog()
         super().shutdown()
         self._stop_playback()
         self._serial += 1
         self._frame_wanted = None
         self._frame_pool.waitForDone(1000)
-        self._track_pool.waitForDone(1000)
         if self._capture is not None and self._frame_pool.activeThreadCount() == 0:
             self._capture.release()
             self._capture = None

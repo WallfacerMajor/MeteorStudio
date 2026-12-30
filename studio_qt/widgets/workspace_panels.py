@@ -3,19 +3,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-                               QPushButton, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from studio_qt.shortcuts import shortcut_text
 
-PANEL_NAMES = {"left": "左侧功能区", "right": "右侧参数栏", "bottom": "底部功能区"}
+PANEL_NAMES = {"left": "左侧功能区", "right": "右侧参数栏", "bottom": "胶片带"}
 PANEL_KEYS = {"left": "Ctrl+B / F7", "right": "Ctrl+Alt+B / F8", "bottom": "Ctrl+J / F6"}
 SIDE_LIMITS = {"left": (220, 420), "right": (250, 440)}
 GUTTER_WIDTH = 11
 SASH_WIDTH = 5
-FILMSTRIP_TAB, HISTORY_TAB, LOG_TAB = range(3)
 
 
 def panel_hint(side, opened):
@@ -29,7 +28,7 @@ class PanelState:
     right_open: bool = True
     right_width: int = 285
     bottom_open: bool = True
-    log_height: int = 180
+    filmstrip_height: int = 0
 
 
 class LayoutButton(QToolButton):
@@ -197,12 +196,16 @@ class PanelSash(QWidget):
 class WorkspacePanels:
     """Add edge controls to a module's existing horizontal layout in place."""
 
-    def __init__(self, module, window, key, left=None, right=None, *, right_width=285):
+    def __init__(self, module, window, key, left=None, right=None, *, right_width=285, left_width=None,
+                 left_limits=None):
         self.widgets = {"right": right}
         if left is not None:
             self.widgets["left"] = left
         self.defaults = PanelState(left_open=left is not None, right_width=right_width,
-                                   left_width=44 if key == "composite" else 274)
+                                   left_width=left_width or (44 if key == "composite" else 274))
+        self.limits = {**SIDE_LIMITS, **({"left": (44, 84)} if key == "composite" else {})}
+        if left_limits is not None:
+            self.limits["left"] = left_limits
         self.gutters = {}
         self.sashes = {}
         self.row = module.layout()
@@ -211,8 +214,6 @@ class WorkspacePanels:
             gutter.clicked.connect(lambda checked=False, side=side: window.toggle_panel(side))
             gutter.inwardDragged.connect(lambda side=side: window.set_panel_open(side, True))
             self.row.insertWidget(0 if side == "left" else self.row.count(), gutter)
-            if side == "left" and key == "composite":
-                continue
             sash = self.sashes[side] = PanelSash(side)
             self.row.insertWidget(self.row.indexOf(panel) + (side == "left"), sash)
             sash.dragStarted.connect(lambda side=side: window.start_panel_drag(side))
@@ -229,11 +230,8 @@ class WorkspacePanels:
         for side in self.widgets:
             if not getattr(state, f"{side}_open"):
                 continue
-            if side not in self.sashes:
-                budget -= self.defaults.left_width
-                continue
             budget -= SASH_WIDTH
-            minimums[side] = SIDE_LIMITS[side][0]
+            minimums[side] = self.limits[side][0]
             widths[side] = getattr(state, f"{side}_width")
         minimum_total = sum(minimums.values())
         if minimum_total > budget:
@@ -259,9 +257,9 @@ class WorkspacePanels:
 
 
 class BottomPanel(QWidget):
-    """One docked region, with controls for the selected tab in its header."""
+    """The docked filmstrip and its search and filter controls."""
 
-    def __init__(self, filmstrip, history, window):
+    def __init__(self, filmstrip, window):
         super().__init__()
         self.setObjectName("bottomPanel")
         layout = QVBoxLayout(self)
@@ -277,67 +275,23 @@ class BottomPanel(QWidget):
         bar = QHBoxLayout(self.header)
         bar.setContentsMargins(8, 0, 8, 0)
         bar.setSpacing(9)
-        self.tabs = QTabBar()
-        self.tabs.setObjectName("bottomPanelTabs")
-        self.tabs.setAccessibleName("底部功能区")
-        self.tabs.setDrawBase(False)
-        self.tabs.setExpanding(False)
-        self.tabs.addTab("胶片带")
-        self.tabs.addTab("操作历史")
-        self.tabs.addTab("运行日志")
-        self.tabs.currentChanged.connect(window.select_bottom_tab)
-        bar.addWidget(self.tabs)
-        self.filmstrip_controls = filmstrip.controls
-        bar.addWidget(self.filmstrip_controls, 1)
-        self.history_controls = history.controls
-        bar.addWidget(self.history_controls, 1)
-        self.log_controls = QWidget()
-        buttons = QHBoxLayout(self.log_controls)
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.addStretch()
-        copy = QPushButton("复制日志")
-        copy.setObjectName("copyRuntimeLogButton")
-        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.log_text.toPlainText()))
-        buttons.addWidget(copy)
-        bar.addWidget(self.log_controls, 1)
+        bar.addWidget(QLabel("胶片带"))
+        bar.addWidget(filmstrip.controls, 1)
         collapse = QToolButton()
         collapse.setText("▾")
         collapse.setObjectName("bottomPanelCollapseButton")
-        collapse.setAccessibleName("收起底部功能区")
+        collapse.setAccessibleName("收起胶片带")
         collapse.setToolTip(panel_hint("bottom", True))
         collapse.setFixedWidth(25)
         collapse.clicked.connect(lambda: window.set_panel_open("bottom", False))
         bar.addWidget(collapse)
         layout.addWidget(self.header)
-        self.pages = QStackedWidget()
         self.filmstrip = filmstrip
-        self.pages.addWidget(filmstrip)
-        self.pages.addWidget(history)
-        self.log_text = QPlainTextEdit()
-        self.log_text.setObjectName("runtimeLogText")
-        self.log_text.setAccessibleName("运行日志")
-        self.log_text.setReadOnly(True)
-        self.pages.addWidget(self.log_text)
-        layout.addWidget(self.pages, 1)
-        self.apply(False, FILMSTRIP_TAB, 180)
+        layout.addWidget(filmstrip)
+        self.apply(False)
 
-    def apply(self, opened, index, log_height, *, home=False):
-        with QSignalBlocker(self.tabs):
-            self.tabs.setTabEnabled(FILMSTRIP_TAB, not home)
-            self.tabs.setCurrentIndex(index)
-        self.pages.setCurrentIndex(index)
-        is_filmstrip = index == FILMSTRIP_TAB
-        self.filmstrip_controls.setVisible(is_filmstrip)
-        self.history_controls.setVisible(index == HISTORY_TAB)
-        self.log_controls.setVisible(index == LOG_TAB)
-        self.sash.setVisible(not is_filmstrip and not home)
-        if not is_filmstrip:
-            self.pages.setMinimumHeight(0)
-            self.pages.setMaximumHeight(16777215)
-            self.setFixedHeight(log_height)
-        else:
-            self.pages.setFixedHeight(self.filmstrip.view.height() + 2)
-            self.setFixedHeight(self.pages.height() + self.header.sizeHint().height())
+    def apply(self, opened):
+        self.setFixedHeight(self.filmstrip.view.height() + 2 + self.header.sizeHint().height() + self.sash.height())
         self.setVisible(opened)
 
 
@@ -350,9 +304,9 @@ class CollapsedBottomPanel(QFrame):
         row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(8)
         expand = QToolButton()
-        expand.setText("▴ 展开底部栏")
+        expand.setText("▴ 展开胶片带")
         expand.setObjectName("bottomPanelExpandButton")
-        expand.setAccessibleName("展开底部功能区")
+        expand.setAccessibleName("展开胶片带")
         expand.setToolTip(panel_hint("bottom", False))
         expand.clicked.connect(lambda: window.set_panel_open("bottom", True))
         row.addWidget(expand)
@@ -361,10 +315,77 @@ class CollapsedBottomPanel(QFrame):
         filmstrip.countChanged.connect(count.setText)
         row.addWidget(count)
         row.addStretch()
-        log = QToolButton()
-        log.setText("日志")
-        log.setObjectName("bottomPanelLogButton")
-        log.setAccessibleName("打开运行日志")
-        log.setToolTip(shortcut_text("查看运行日志（Ctrl+L）"))
-        log.clicked.connect(window.toggle_log)
-        row.addWidget(log)
+
+
+class RuntimeLogPanel(QFrame):
+    """The readable and copyable content of the runtime log tools."""
+
+    def __init__(self, parent, dismiss):
+        super().__init__(parent)
+        self.setObjectName("runtimeLogPanel")
+        self.setAccessibleName("运行日志面板")
+        self.setProperty("panel", True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(9, 7, 9, 3)
+        layout.setSpacing(6)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("运行日志"))
+        header.addStretch()
+        copy = QPushButton("复制日志")
+        copy.setObjectName("copyRuntimeLogButton")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
+        header.addWidget(copy)
+        close = QToolButton()
+        close.setText("×")
+        close.setObjectName("closeRuntimeLogButton")
+        close.setAccessibleName("收起运行日志")
+        close.setToolTip("收起运行日志")
+        close.clicked.connect(dismiss)
+        header.addWidget(close)
+        layout.addLayout(header)
+        self.text = QPlainTextEdit()
+        self.text.setObjectName("runtimeLogText")
+        self.text.setAccessibleName("运行日志")
+        self.text.setReadOnly(True)
+        layout.addWidget(self.text, 1)
+        self.hide()
+
+
+class RuntimeLogRail(QWidget):
+    """The optional, resizable log dock on the left edge."""
+
+    default_width = 300
+
+    def __init__(self, parent, toggle_log, set_width):
+        super().__init__(parent)
+        self.setObjectName("runtimeLogRail")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.panel = RuntimeLogPanel(self, toggle_log)
+        self.text = self.panel.text
+        layout.addWidget(self.panel)
+        self.sash = PanelSash("left")
+        self.sash.setObjectName("runtimeLogPanelSash")
+        self.sash.setAccessibleName("调整运行日志宽度")
+        self.sash.setToolTip("拖动调整日志宽度，双击恢复默认宽度")
+        self._drag_width = self.default_width
+        self.sash.dragStarted.connect(self._start_drag)
+        self.sash.dragged.connect(lambda delta: set_width(self._drag_width + delta))
+        self.sash.resetRequested.connect(lambda: set_width(self.default_width))
+        layout.addWidget(self.sash)
+        self.apply(False, self.default_width)
+
+    def _start_drag(self):
+        self._drag_width = self.panel.width()
+
+    def apply(self, opened, width):
+        if not opened:
+            self.sash.cancel_drag()
+        width = max(1, int(width))
+        self.setFixedWidth(width + self.sash.width() if opened else 0)
+        self.panel.setFixedWidth(width)
+        self.panel.setVisible(opened)
+        self.sash.setVisible(opened)
+        self.setVisible(opened)

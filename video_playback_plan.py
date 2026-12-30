@@ -43,7 +43,9 @@ def same_screen_schedule(clips: list[EventClip],
         first = min(layer.frame for layer in clip.layers)
         offset = (offsets or {}).get(clip_index, 0)
         for layer in clip.layers:
-            schedule.setdefault(layer.frame - first + offset, []).append(layer)
+            age = layer.frame - first + offset
+            if margin_bounds is None or margin_bounds[0] <= age < margin_bounds[1]:
+                schedule.setdefault(age, []).append(layer)
         if margin_bounds is not None:
             for layer in getattr(clip, "margin_layers", None) or ():
                 age = layer.frame - first + offset
@@ -83,7 +85,8 @@ def build_playback_plan(info: VideoInfo, clips: list[EventClip], base_clip_frame
     offsets = overlay_offsets or {}
     required_span = max(max(layer.frame for layer in clip.layers) - min(layer.frame for layer in clip.layers) + 1 +
                         (offsets.get(index, 0) if clip is not base else 0)
-                        for index, clip in enumerate(clips))
+                        for index, clip in enumerate(clips)
+                        if clip is base or not getattr(clip, "allow_boundary_clip", False))
     start, end, onset = same_clip_bounds(info, base, clips, required_span)
     if base_source_bounds is not None:
         start, end = base_source_bounds
@@ -92,16 +95,21 @@ def build_playback_plan(info: VideoInfo, clips: list[EventClip], base_clip_frame
             raise ValueError("背景片段范围不足，无法播完所选流星")
         onset = first - start
     others = [(index, clip) for index, clip in enumerate(clips) if clip is not base]
+    # A live overlay scheduled at its own source time is already in the
+    # base footage. Keep the camera pixels and skip both removal and insertion.
+    relocated = [(index, clip) for index, clip in others
+                 if getattr(clip, "native_removal_layers", None) is None or clip.start_frame !=
+                 base.start_frame + offsets.get(index, 0)]
     removal: dict[int, list[ResidualLayer]] = {}
-    for clip in [*(clip for _, clip in others), *(suppressed_clips or ())]:
+    for clip in [*(clip for _, clip in relocated), *(suppressed_clips or ())]:
         native = getattr(clip, "native_removal_layers", None)
         layers = clip.layers if native is None else native
         for layer in layers:
             removal.setdefault(layer.frame, []).append(layer)
     return PlaybackPlan(
         end - start, base, start, end, onset, None,
-        same_screen_schedule([clip for _, clip in others],
-                             {position: offsets.get(index, 0) for position, (index, _) in enumerate(others)},
+        same_screen_schedule([clip for _, clip in relocated],
+                             {position: offsets.get(index, 0) for position, (index, _) in enumerate(relocated)},
                              margin_bounds=(-onset, end - start - onset), native_bounds=(start, end)),
         removal, tuple([base, *(clip for _, clip in others)]),
     )

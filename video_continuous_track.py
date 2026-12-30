@@ -100,6 +100,7 @@ class ContinuousTrackScanner:
         self.flights: list[_Flight] = []
         self.glows: list[_Afterglow] = []
         self.events: list[VideoEvent] = []
+        self._identity = object()
         self.allowed: np.ndarray | None = None
         self.frame = -1
 
@@ -558,6 +559,7 @@ class ContinuousTrackScanner:
                 for key in ("psf_fwhm_px", "psf_cross_fwhm_px", "psf_elongation", "psf_axis_match")
                 if (values := [fit[key] for fit in psfs if key in fit])
             }]
+        event._scan_tracker = self._identity
         event.track_lifecycle = {
             'flight_start_frame': start, 'flight_end_frame': end,
             'peak_frame': peak.frame, 'bright_area_frame': largest.frame,
@@ -570,6 +572,7 @@ class ContinuousTrackScanner:
             'analysis_width': width, 'analysis_height': height,
             'speed_stability': round(speed_stability, 4), 'shape_coherence': round(shape, 4),
             'head_observations': [[h.frame, round(h.x, 2), round(h.y, 2)] for h in heads],
+            'brightness_observations': [[row.frame, round(row.brightness, 2)] for row in measurements],
         }
         if held:
             event.track_lifecycle['held_frames'] = held
@@ -687,9 +690,13 @@ def deduplicate_tracks(continuous: list[VideoEvent]) -> list[VideoEvent]:
                   if merged[index].track_lifecycle['flight_end_frame'] >= event.frame]
         duplicate = None
         for index in active:
-            past = merged[index].track_lifecycle['head_observations']
+            peer = merged[index]
+            tracker = getattr(event, '_scan_tracker', None)
+            if tracker is not None and tracker is getattr(peer, '_scan_tracker', None):
+                continue
+            past = peer.track_lifecycle['head_observations']
             overlap = [math.dist(row[1:], current[row[0]]) for row in past if row[0] in current]
-            if len(overlap) >= 3 and np.quantile(overlap, .8) <= 2.5:
+            if len(overlap) >= 3 and np.quantile(overlap, .8) <= 1.25:
                 duplicate = index
                 break
         if duplicate is None:

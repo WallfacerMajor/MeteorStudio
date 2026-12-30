@@ -14,12 +14,316 @@ from video_live_same_screen import (list_selected_tracks, prepare_live_same_scre
                                     live_same_screen_timing, live_same_screen_offsets,
                                     onset_range_frames, SameScreenBackgroundTooShort,
                                     candidate_is_retained, manual_candidate_spans, retained_candidate_span,
+                                    render_selected_same_screen, snap_live_background_bounds,
                                     _corridor, _layer, _margin_frame_count, ONSET_DENSITY_PRESETS)
 from video_playback_plan import build_playback_plan
 from video_meteor_core import EventSettings, VideoInfo, same_clip_frame
 
 
 class LiveSameScreenTest(unittest.TestCase):
+    @staticmethod
+    def _background_case():
+        from studio_qt.live_video_review import intervals_for_export
+        from studio_qt.video_project import initial_live_video
+
+        info = VideoInfo(192, 108, 25., 160, 6.4)
+        state = initial_live_video()
+        state["merge_nearby"] = False
+        state["buffer_seconds"] = .12
+        tracks = [(10, 20), (40, 50), (60, 70), (67, 78), (130, 144), (95, 110)]
+        state["scan"]["candidates"] = [{"frame": first, "last_frame": end - 1, "accepted": index != 5,
+                                         "decision": "exclude" if index == 5 else "meteor",
+                                         "lines": [[.1, .25 + .07 * index, .6, .25 + .07 * index]]}
+                                        for index, (first, end) in enumerate(tracks)]
+        return state["scan"], info, intervals_for_export(state, info)
+
+    def test_background_majority_snaps_to_real_track_buffers_with_symmetric_ties(self):
+        project, info, buffers = self._background_case()
+
+        def snap(start, end):
+            result = snap_live_background_bounds(project, 1, info, (start, end), buffer_intervals=buffers)
+            self.assertEqual(snap_live_background_bounds(project, 1, info, result["source_bounds"],
+                                                        buffer_intervals=buffers), result)
+            return result["source_bounds"], result["native_indices"]
+
+        self.assertEqual(snap(16, 64), ((23, 57), ()))
+        self.assertEqual(snap(15, 65), ((23, 57), ()))
+        self.assertEqual(snap(14, 66), ((7, 81), (0, 2, 3)))
+        self.assertEqual(snap(45, 45), ((40, 50), ()))
+        self.assertEqual(snap(20, 119), ((23, 119), (2, 3)))  # Excluded #6 never becomes native.
+
+    def test_manual_onset_is_independent_of_random_window_and_native_takes_precedence(self):
+        project, info, buffers = self._background_case()
+        snapped = snap_live_background_bounds(project, 1, info, (15, 85), buffer_intervals=buffers)
+        kwargs = dict(background_bounds=snapped["source_bounds"], native_indices=snapped["native_indices"],
+                      onset_min_seconds=.0, onset_max_seconds=.2, onset_density="early")
+        plan = live_same_screen_timing(project, [1, 2, 4], 1, info,
+                                      manual_onsets={2: 44., 4: 1.5}, **kwargs)
+        self.assertEqual(plan["native_indices"], (2, 3))
+        self.assertEqual(plan["overlay_indices"], (4,))
+        self.assertEqual(plan["manual_onsets"], {4: 38})
+        self.assertEqual(plan["manual_outside_random"], (4,))
+        self.assertEqual(plan["overlay_offsets"][1] + plan["onset"], 38)
+        late = live_same_screen_timing(project, [1, 2, 4], 1, info, manual_onsets={4: 2.}, **kwargs)
+        self.assertEqual(late["output_frames"], plan["output_frames"])
+        self.assertEqual(late["rendered_overlay_indices"], (4,))
+        self.assertEqual(late["manual_onset_warnings"][4]["after_seconds"], .08)
+        self.assertEqual(late["manual_onset_warnings"][4]["outside_random_after_seconds"], 1.8)
+        all_native = live_same_screen_timing(project, [1], 1, info, manual_onsets={2: 44.}, **kwargs)
+        self.assertEqual(all_native["overlay_offsets"], {})
+
+    def test_outside_manual_tracks_keep_timing_and_only_intersecting_frames_render(self):
+        width, height, fps = 160, 96, 10
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "manual-boundaries.mp4"
+            writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            self.assertTrue(writer.isOpened())
+            spans = [(8, 12, 15), (30, 34, 38), (43, 47, 57), (55, 59, 76)]
+            try:
+                for frame in range(66):
+                    picture = np.full((height, width, 3), 23, np.uint8)
+                    for begin, end, y in spans:
+                        if begin <= frame < end:
+                            cv2.line(picture, (20 + 18 * (frame - begin), y),
+                                     (37 + 18 * (frame - begin), y), (220, 230, 245), 2)
+                    writer.write(picture)
+            finally:
+                writer.release()
+            project = {"video_path": str(source), "candidates": [
+                {"frame": start, "last_frame": end - 1, "accepted": True,
+                 "lines": [[20 / (width - 1), y / (height - 1), 91 / (width - 1), y / (height - 1)]]}
+                for start, end, y in spans]}
+            info = VideoInfo(width, height, fps, 66, 6.6)
+            options = dict(background_bounds=(4, 24), onset_min_seconds=.2, onset_max_seconds=.7,
+                           manual_onsets={1: -10., 2: -.2, 3: 1.8})
+            numbers = [0, 1, 2, 3]
+            timing = live_same_screen_timing(project, numbers, 0, info, **options)
+            self.assertEqual(timing["overlay_indices"], (1, 2, 3))
+            self.assertEqual(timing["manual_onsets"], {1: -100, 2: -2, 3: 18})
+            self.assertEqual(timing["rendered_overlay_indices"], (2, 3))
+            self.assertEqual(timing["output_frames"], 20)
+            self.assertEqual(timing["manual_onset_warnings"][2]["before_seconds"], .2)
+            self.assertEqual(timing["manual_onset_warnings"][3]["after_seconds"], .2)
+            self.assertFalse(timing["manual_onset_warnings"][1]["visible"])
+
+            batches = []
+            info, clips, _, suppressed = prepare_live_same_screen(project, numbers, 0, **options,
+                preview_batch=lambda info, clips, _, plan, ready, total: batches.append((clips, plan)))
+            self.assertEqual([clip.track_index for clip in clips], [0, 2, 3])
+            self.assertTrue(any(len(partial) > 1 for partial, _ in batches))
+            for partial, plan in batches + [(clips, timing)]:
+                for position, clip in enumerate(partial[1:], 1):
+                    self.assertEqual(plan["render_overlay_offsets"][position] + timing["onset"],
+                                     timing["manual_onsets"][clip.track_index])
+            output = Path(folder) / "manual-boundaries-out.mp4"
+            render_selected_same_screen(project, numbers, 0, output, **options)
+            rendered = cv2.VideoCapture(str(output))
+            lit = {38: [], 57: [], 76: []}
+            try:
+                for frame in range(20):
+                    ok, pixels = rendered.read()
+                    self.assertTrue(ok)
+                    for row, indexes in lit.items():
+                        if np.max(pixels[row, 15:100]) > 100:
+                            indexes.append(frame)
+                self.assertFalse(rendered.read()[0])
+            finally:
+                rendered.release()
+            self.assertEqual(lit, {38: [], 57: [0, 1], 76: [18, 19]})
+            automatic = {key: value for key, value in options.items() if key != "background_bounds"}
+            auto_end = live_same_screen_timing(project, [0, 1], 0, info, **automatic)["source_end"]
+            self.assertLess(auto_end, 30)
+
+            # A native event is painted from the original footage. Its measured
+            # hit evidence must not enter either the overlay or suppression schedule.
+            source_only = dict(background_bounds=(4, 34), native_indices=(1,))
+            _, original, _, suppressed = prepare_live_same_screen(project, [0, 1], 0, **source_only)
+            self.assertEqual(original[0].preview_native_tracks, ())
+            self.assertFalse(suppressed)
+            _, interactive, _, suppressed = prepare_live_same_screen(project, [0, 1], 0,
+                                                                       preview_track_hits=True, **source_only)
+            self.assertEqual(len(interactive), 1)
+            self.assertFalse(suppressed)
+            native, = interactive[0].preview_native_tracks
+            self.assertEqual(native.track_index, 1)
+            self.assertEqual([layer.frame for layer in native.layers], [30, 31, 32, 33])
+            self.assertTrue(all(np.max(layer.residual) > 100 for layer in native.layers))
+
+    def test_native_only_export_keeps_camera_pixels_and_manual_onset_returns_when_clipped_out(self):
+        width, height = 192, 108
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "native.mp4"
+            output = Path(folder) / "combined.mp4"
+            writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"mp4v"), 25, (width, height))
+            self.assertTrue(writer.isOpened())
+            for frame in range(56):
+                picture = np.full((height, width, 3), 24, np.uint8)
+                if 20 <= frame < 24:
+                    cv2.line(picture, (35, 50), (90, 50), (210, 220, 230), 3)
+                if 32 <= frame < 36:
+                    cv2.line(picture, (45, 62), (100, 62), (130, 155, 180), 3)
+                writer.write(picture)
+            writer.release()
+            rows = [{"frame": start, "last_frame": start + 3, "accepted": True,
+                     "lines": [[.18, y / (height - 1), .53, y / (height - 1)]]}
+                    for start, y in ((20, 50), (32, 62))]
+            project = {"video_path": str(source), "candidates": rows}
+            info = VideoInfo(width, height, 25., 56, 56 / 25)
+            cache = {}
+            chosen = snap_live_background_bounds(project, 0, info, (10, 35))
+            shorter = snap_live_background_bounds(project, 0, info, (10, 34))
+            self.assertEqual(chosen["source_bounds"], (10, 36))
+            self.assertEqual(shorter["source_bounds"], (10, 32))
+            render_selected_same_screen(project, [0, 1], 0, output, layer_cache=cache,
+                                        background_bounds=chosen["source_bounds"], native_indices=chosen["native_indices"],
+                                        manual_onsets={1: .16})
+            self.assertNotIn(1, cache.get("selected", {}))
+            reader = cv2.VideoCapture(str(output))
+            try:
+                self.assertEqual(int(reader.get(cv2.CAP_PROP_FRAME_COUNT)), 26)
+                peaks = []
+                for _ in range(26):
+                    ok, picture = reader.read()
+                    self.assertTrue(ok)
+                    peaks.append(int(picture[62, 70].min()))
+                self.assertEqual([index for index, value in enumerate(peaks) if value > 90], [22, 23, 24, 25])
+            finally:
+                reader.release()
+            options = dict(background_bounds=shorter["source_bounds"], native_indices=shorter["native_indices"],
+                           manual_onsets={1: .16})
+            info, clips, _, suppressed = prepare_live_same_screen(project, [0, 1], 0, layer_cache=cache, **options)
+            timing = live_same_screen_timing(project, [0, 1], 0, info, **options)
+            plan = build_playback_plan(info, clips, clips[0].start_frame, suppressed,
+                                       base_source_bounds=shorter["source_bounds"], overlay_offsets=timing["overlay_offsets"])
+            self.assertEqual(timing["manual_onsets"], {1: 4})
+            self.assertEqual(sorted(plan.overlay_schedule), [age - plan.onset for age in range(4, 8)])
+            self.assertIn(1, cache["selected"])
+
+            density = ((0., 0.), (.10, 0.), (.14, 1.), (.22, 0.), (1., 0.))
+            random_options = dict(background_bounds=shorter["source_bounds"], onset_min_seconds=0.,
+                                  onset_max_seconds=.5, onset_density=density)
+            timing = live_same_screen_timing(project, [0, 1], 0, info, **random_options)
+            onset = timing["onset"] + timing["overlay_offsets"][1]
+            self.assertEqual(onset, 1)
+            planned = build_playback_plan(info, clips, clips[0].start_frame, suppressed,
+                                          overlay_offsets=timing["overlay_offsets"],
+                                          base_source_bounds=shorter["source_bounds"])
+            self.assertEqual(sorted(planned.overlay_schedule), [age - planned.onset for age in range(1, 5)])
+            custom_output = Path(folder) / "custom-density.mp4"
+            render_selected_same_screen(project, [0, 1], 0, custom_output, layer_cache=cache, **random_options)
+            reader = cv2.VideoCapture(str(custom_output))
+            try:
+                visible = []
+                for frame in range(timing["output_frames"]):
+                    ok, picture = reader.read()
+                    self.assertTrue(ok)
+                    if int(picture[62, 70].min()) > 90:
+                        visible.append(frame)
+                self.assertEqual(visible, [1, 2, 3, 4])
+            finally:
+                reader.release()
+
+    def test_incremental_extraction_reuses_unchanged_tracks_and_invalidates_real_dependencies(self):
+        width, height = 192, 108
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "tracks.mp4"
+            writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"mp4v"), 25, (width, height))
+            self.assertTrue(writer.isOpened())
+            trajectories = ((12, 28), (41, 51), (82, 76))
+            for frame in range(125):
+                picture = np.full((height, width, 3), 23, np.uint8)
+                for first, y in trajectories:
+                    if first <= frame < first + 6:
+                        x = 28 + 7 * (frame - first)
+                        cv2.line(picture, (x, y), (x + 16, y), (175, 190, 215), 3)
+                writer.write(picture)
+            writer.release()
+            rows = [{"frame": first, "last_frame": first + 5, "accepted": True,
+                     "lines": [[.145, y / (height - 1), .42, y / (height - 1)]]}
+                    for first, y in trajectories]
+            project = {"video_path": str(source), "candidates": rows}
+            cache = {}
+            bounds = (5, 36)
+
+            def prepare(indices, source_project=project, layers=cache, **keep):
+                return prepare_live_same_screen(source_project, indices, 0, layer_cache=layers,
+                                                background_bounds=bounds, **keep)
+
+            def assert_layers_match(warm, cold):
+                for warm_clip, cold_clip in zip(warm, cold, strict=True):
+                    for field in ("layers", "margin_layers", "native_removal_layers"):
+                        for first, second in zip(getattr(warm_clip, field) or (), getattr(cold_clip, field) or (),
+                                                 strict=True):
+                            self.assertEqual((first.frame, first.x0, first.y0, first.x1, first.y1),
+                                             (second.frame, second.x0, second.y0, second.x1, second.y1))
+                            np.testing.assert_array_equal(first.residual, second.residual)
+
+            prepare([0, 1])
+            self.assertEqual(cache["stats"]["extracted_tracks"], 2)
+            first_layers = dict(cache["selected"])
+            with patch("video_live_same_screen._layer", wraps=_layer) as layer:
+                _, warm, _, _ = prepare([0, 1, 2])
+            self.assertTrue(layer.call_args_list)
+            self.assertTrue(all(call.args[0] >= 76 for call in layer.call_args_list))
+            self.assertEqual((cache["stats"]["reused_tracks"], cache["stats"]["extracted_tracks"]), (2, 1))
+            self.assertIs(warm[0], first_layers[0])
+            self.assertIs(warm[1].layers, first_layers[1].layers)
+            _, cold, _, _ = prepare([0, 1, 2], layers={})
+            assert_layers_match(warm, cold)
+            prepare([0, 1])
+            with patch("video_live_same_screen._CachedFrameReader", side_effect=AssertionError("decoded cache")):
+                prepare([0, 1, 2])
+            self.assertEqual((cache["stats"]["reused_tracks"], cache["stats"]["decoded_frames"]), (3, 0))
+
+            changed = copy.deepcopy(project)
+            changed["candidates"].append({"frame": 105, "last_frame": 106, "accepted": False,
+                                          "lines": [[.18, .1, .5, .1]]})
+            prepare([0, 1, 2], changed)
+            self.assertEqual(cache["stats"]["extracted_tracks"], 0)
+            changed["candidates"][-1].update(frame=47, last_frame=47)
+            _, warm, _, _ = prepare([0, 1, 2], changed)
+            self.assertEqual((cache["stats"]["reused_tracks"], cache["stats"]["extracted_tracks"]), (2, 1))
+            _, cold, _, _ = prepare([0, 1, 2], changed, layers={})
+            assert_layers_match(warm, cold)
+
+            answers = dict(cache)
+            needs_extraction = copy.deepcopy(changed)
+            needs_extraction["candidates"][2]["lines"][0][0] += .01
+            cancel = Event()
+            with self.assertRaisesRegex(RuntimeError, "已取消"):
+                prepare([0, 1, 2], needs_extraction, cancel_event=cancel,
+                        progress=lambda percent, _text: cancel.set() if percent > 0 else None)
+            self.assertTrue(all(cache[key] is value for key, value in answers.items()))
+
+    def test_uneven_density_integrates_time_width_and_keeps_legacy_arrivals(self):
+        from video_live_same_screen import _density_integral, normalize_onset_density, onset_density_points
+
+        curve = [[0, 0], [.12, 0], [.2, 1], [.3, 0], [1, 0]]
+        weight = _density_integral(normalize_onset_density(curve))
+        self.assertAlmostEqual(weight(.16), .01)
+        self.assertAlmostEqual(weight(.25), .0775)
+        self.assertAlmostEqual(weight(1.), .09)
+        rows = [{"frame": 100 + 6 * index, "last_frame": 103 + 6 * index, "accepted": True,
+                 "lines": [[.15, .2, .35, .4]]} for index in range(41)]
+        project = {"candidates": rows}
+        info = VideoInfo(1920, 1080, 25., 800, 32.)
+        options = dict(background_bounds=(80, 230), onset_min_seconds=.4, onset_max_seconds=4.8)
+
+        def timing(value):
+            return live_same_screen_timing(project, list(range(41)), 0, info, onset_density=value, **options)
+
+        result = timing(curve)
+        onsets = [offset + result["onset"] for offset in result["overlay_offsets"].values()]
+        self.assertGreaterEqual(min(onsets), 23)
+        self.assertLessEqual(max(onsets), 43)
+        self.assertEqual(result, timing(json.loads(json.dumps(curve))))
+        for preset in ONSET_DENSITY_PRESETS:
+            self.assertEqual(timing(preset), timing(onset_density_points(preset)))
+        for invalid in ([[0, 0], [1, 0]], [[.1, .1], [1, 1]], [[0, 1], [.43, .5], [.42, .7], [1, 1]],
+                        [[0, 0], [1, float('inf')]], [[0, True], [1, .2]]):
+            with self.assertRaises(ValueError):
+                timing(invalid)
+
     def test_density_presets_stratify_and_reproduce_by_track_identity(self):
         rows = [{"frame": 100 + 5 * index, "last_frame": 102 + 5 * index,
                  "accepted": True, "lines": [[.2, .4, .6, .4]]} for index in range(501)]
@@ -234,8 +538,7 @@ class LiveSameScreenTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "取消"):
                     prepare_live_same_screen(project, order, 0, preview_batch=cancel_on_first_overlay,
                                              layer_cache=cancelled_cache, cancel_event=cancel, **opts)
-                self.assertEqual(len(cancelled_cache["selected"]), 1)
-                self.assertNotIn(0, cancelled_cache["selected"])
+                self.assertEqual(cancelled_cache, {})
 
         self.assertEqual([clip.start_frame for clip in applied], [spans[i][0] for i in expected_order])
         self.assertEqual(len(applied_suppressed), len(direct_suppressed))
@@ -324,6 +627,67 @@ class LiveSameScreenTest(unittest.TestCase):
         self.assertLess(output[130, 192].max(), 2)
         self.assertGreater(output[138, 195].max(), 20)
         self.assertGreater(output[144, 153].max(), 60)
+
+    def _measured_meteor(self):
+        width, height = 320, 216
+        clean = np.full((height, width, 3), (22, 26, 33), np.uint8)
+        donor_sky = np.full_like(clean, (38, 45, 53))
+        signal = np.zeros_like(clean)
+        cv2.line(signal, (60, 112), (116, 112), (4, 5, 6), 3)
+        cv2.line(signal, (98, 112), (244, 112), (28, 38, 47), 19)
+        cv2.line(signal, (128, 112), (220, 112), (95, 118, 150), 6)
+        cv2.ellipse(signal, (172, 112), (12, 9), 0, 0, 360, (131, 178, 202), -1)
+        donor = cv2.add(donor_sky, signal)
+        guide = _corridor({"lines": [[70 / 319, 112 / 215, 225 / 319, 112 / 215]]}, width, height)
+        settings = EventSettings("延长并淡出", 100, 0, 0, 1, 16, 3, "匀速", 1, 1, 1)
+        return clean, donor_sky, donor, guide, settings
+
+    def test_live_photometry_uses_target_frame_without_replacing_sky_or_measured_light(self):
+        clean, donor_sky, donor, guide, settings = self._measured_meteor()
+        self.assertIsNone(_layer(10, donor_sky, clean, guide, settings, 10, follow_signal=True))
+        layer = _layer(10, donor, clean, guide, settings, 10, follow_signal=True)
+        self.assertEqual(layer.live_background, (38, 45, 53))
+        schedule = {0: [layer]}
+        same = same_clip_frame(donor_sky, 0, 0, 0, None, [], schedule, {})
+        for y, x in ((112, 75), (106, 210), (112, 172)):
+            np.testing.assert_array_equal(same[y, x], donor[y, x])
+
+        dark = np.full_like(donor, (21, 24, 27))
+        bright = np.full_like(donor, (67, 70, 89))
+        warm = np.full_like(donor, (32, 55, 82))
+        cool = np.full_like(donor, (75, 65, 50))
+
+        def contrast(base):
+            composed = same_clip_frame(base, 0, 0, 0, None, [], schedule, {})
+            np.testing.assert_array_equal(composed[:70], base[:70])
+            return composed.astype(np.int16) - base
+
+        dark_delta, bright_delta, warm_delta, cool_delta = map(contrast, (dark, bright, warm, cool))
+        self.assertGreater(dark_delta[106, 210].sum(), bright_delta[106, 210].sum() + 25)
+        self.assertGreater(warm_delta[106, 210, 0], cool_delta[106, 210, 0])
+        self.assertGreater(cool_delta[106, 210, 2], warm_delta[106, 210, 2])
+        self.assertGreaterEqual(bright_delta[112, 75].min(), 3)
+        self.assertGreaterEqual(bright_delta[112, 172, 2] + int(bright[112, 172, 2]), 245)
+        np.testing.assert_array_equal(same_clip_frame(donor_sky, 0, 0, 0, None, [], schedule, {}), same)
+        self.assertIsNone(_layer(11, donor_sky, clean, guide, settings, 10,
+                                  follow_signal=True, previous=layer))
+
+    def test_displaced_reference_star_is_suppressed_inside_measured_glow(self):
+        clean, donor_sky, donor, guide, settings = self._measured_meteor()
+        y, x = np.ogrid[:clean.shape[0], :clean.shape[1]]
+
+        def add_star(image, star_x, star_y):
+            gaussian = 145 * np.exp(-((x - star_x) ** 2 + (y - star_y) ** 2) / (2 * 1.7 ** 2))
+            return np.minimum(image.astype(np.float32) + gaussian[..., None], 255).astype(np.uint8)
+
+        shifted = add_star(donor, 162, 101)
+        reference = add_star(clean, 159, 102)
+        layer = _layer(10, shifted, reference, guide, settings, 10, follow_signal=True)
+        result = same_clip_frame(donor_sky, 0, 0, 0, None, [], {0: [layer]}, {})
+        measured_peak = int(np.max(result[100:103, 161:164]))
+        self.assertLess(measured_peak, int(shifted[101, 162].max()) - 80)
+        np.testing.assert_array_equal(result[112, 172], donor[112, 172])
+        np.testing.assert_array_equal(result[106, 210], donor[106, 210])
 
     def test_retained_candidate_status_matches_same_screen_members_and_keeps_saved_flags(self):
         edited = {"frame": 8, "last_frame": 13, "lines": [[.1, .3, .3, .3]],
@@ -591,6 +955,75 @@ class LiveSameScreenTest(unittest.TestCase):
             self.assertEqual(set(delayed_plan.overlay_schedule),
                              {offset, offset + 1, offset + 2})
             self.assertEqual(delayed_plan.output_frames, max(20, offset + 3) + 4)
+
+    def test_close_simultaneous_tracks_remain_distinct_in_native_and_relocated_output(self):
+        width, height, fps = 192, 108, 25
+        clean = np.full((height, width, 3), 22, np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "close-tracks.mp4"
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            self.assertTrue(writer.isOpened())
+            for frame in range(55):
+                image = clean.copy()
+                if 8 <= frame < 13:
+                    x = (frame - 8) * 9 + 40
+                    cv2.line(image, (x, 55), (x + 15, 55), (210, 205, 190), 3)
+                    cv2.line(image, (x, 62), (x + 15, 62), (105, 130, 155), 3)
+                if 32 <= frame < 37:
+                    cv2.line(image, (120, 83), (153, 83), (110, 135, 160), 3)
+                writer.write(image)
+            writer.release()
+
+            def row(first, y, x0, x1):
+                return {"frame": first, "last_frame": first + 4, "accepted": True,
+                        "lines": [[x0 / (width - 1), y / (height - 1), x1 / (width - 1), y / (height - 1)]]}
+
+            rows = [{**row(8, 55, 40, 91), "trajectory_group_id": "r39:0"},
+                    {**row(8, 62, 40, 91), "trajectory_group_id": "r39:0"},
+                    row(32, 83, 119, 155)]
+            project = {"video_path": str(path), "candidates": rows,
+                       "info": {"width": width, "height": height}}
+            self.assertEqual([track["members"] for track in list_selected_tracks(project)], [(0,), (1,), (2,)])
+            def original(frame):
+                capture = cv2.VideoCapture(str(path))
+                try:
+                    capture.set(cv2.CAP_PROP_POS_FRAMES, frame)
+                    ok, pixels = capture.read()
+                finally:
+                    capture.release()
+                self.assertTrue(ok)
+                return pixels
+
+            def prepare(selection, base, bounds, onset):
+                info, clips, _, suppressed = prepare_live_same_screen(
+                    project, selection, base, background_bounds=bounds,
+                    onset_min_seconds=onset, onset_max_seconds=onset)
+                timing = live_same_screen_timing(project, selection, base, info, background_bounds=bounds,
+                                                 onset_min_seconds=onset, onset_max_seconds=onset)
+                return clips, build_playback_plan(info, clips, clips[0].start_frame, suppressed,
+                                                  overlay_offsets=timing["overlay_offsets"],
+                                                  base_source_bounds=bounds)
+
+            def image_at(clips, plan, frame):
+                return same_clip_frame(original(frame), frame, frame - plan.base_start, plan.onset,
+                                       plan.base_clip, clips, plan.overlay_schedule, plan.natural_removal)
+
+            native, native_plan = prepare([0, 1], 0, (0, 21), 8 / fps)
+            np.testing.assert_array_equal(image_at(native, native_plan, 10), original(10))
+            self.assertEqual(len(native_plan.persistent_order), 2)
+
+            shifted, shifted_plan = prepare([0, 1], 0, (0, 21), 15 / fps)
+            source, moved = original(10), image_at(shifted, shifted_plan, 10)
+            np.testing.assert_array_equal(moved[54:57, 59:71], source[54:57, 59:71])
+            self.assertLess(int(moved[62, 63].max()), 48)
+            self.assertGreater(int(image_at(shifted, shifted_plan, 17)[62, 63].min()), 90)
+
+            both, both_plan = prepare([2, 0, 1], 2, (24, 47), 8 / fps)
+            self.assertEqual(len(both_plan.overlay_schedule[2]), 2)
+            combined = image_at(both, both_plan, 34)
+            self.assertGreater(int(combined[55, 63].min()), 170)
+            self.assertGreater(int(combined[62, 63].min()), 85)
+            self.assertLess(int(combined[62, 63].max()), 170)
 
 
 if __name__ == "__main__":

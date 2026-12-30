@@ -17,18 +17,17 @@ if sys.platform == "win32":
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QSettings, Qt
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QContextMenuEvent, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPlainTextEdit, QTabBar, QToolButton, QWidget
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QToolButton, QWidget
 
 from studio_qt.app import MainWindow
 from studio_qt.tests.acceptance_driver import ALT, CTRL, LEFT, SHIFT, click, shortcut, wait_for, wheel
 from studio_qt.tests.acceptance_fixtures import isolate_environment
-from studio_qt.widgets.workspace_panels import FILMSTRIP_TAB, HISTORY_TAB, LOG_TAB
 
 
 BUTTON_NAMES = tuple(f"toggle{side}PanelButton" for side in ("Left", "Right", "Bottom"))
-MENU_LABELS = ("左侧功能区", "右侧参数栏", "底部胶片带", "底部运行日志", "操作历史")
+MENU_LABELS = ("左侧功能区", "右侧参数栏", "底部胶片带", "左侧运行日志", "操作历史")
 
 
 class WorkspacePanelLayoutTests(unittest.TestCase):
@@ -67,7 +66,22 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
     def open_workspace(self, key):
         click(self.window.tabs[key])
         self.assertEqual(self.window.current_module, key)
-        return self.window.modules[key]
+        module = self.window.modules[key]
+        if key in ("live_video", "timelapse_video") and not module.current:
+            import cv2
+            import numpy as np
+
+            path = self.root / "fixture.mp4"
+            if not path.exists():
+                writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 15, (160, 96))
+                self.assertTrue(writer.isOpened())
+                for _ in range(12):
+                    writer.write(np.zeros((96, 160, 3), dtype=np.uint8))
+                writer.release()
+            module.load_state({"paths": [str(path)], "current": str(path)})
+            wait_for(module.source_ready, "视频画布显示了原片")
+            QTest.qWait(65)
+        return module
 
     def toggles(self):
         return tuple(self.widget(name, kind=QToolButton) for name in BUTTON_NAMES)
@@ -100,16 +114,16 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
     def assert_panels(self, left, right, bottom, *, log=False, history=False):
         self.assertEqual(tuple(button.isChecked() for button in self.toggles()), (left, right, bottom))
         _, menu = self.menu()
-        filmstrip = bottom and not log and not history
-        for label, checked in zip(MENU_LABELS, (left, right, filmstrip, bottom and log, bottom and history)):
+        for label, checked in zip(MENU_LABELS, (left, right, bottom, log, history)):
             action = self.menu_action(menu, label)
             self.assertTrue(action.isCheckable(), label)
             self.assertEqual(action.isChecked(), checked, label)
         self.assertEqual(self.widget("bottomPanel").isVisible(), bottom)
         self.assertEqual(self.widget("bottomPanelCollapsedBar").isVisible(), not bottom)
-        self.assertEqual(self.window.filmstrip.isVisible(), filmstrip)
-        self.assertEqual(self.window.history_button.isChecked(), bottom and history)
-        self.assertEqual(self.window.history_panel.isVisible(), bottom and history)
+        self.assertEqual(self.window.filmstrip.isVisible(), bottom)
+        self.assertEqual(self.window.history_button.isChecked(), history)
+        self.assertEqual(self.window.history_panel.isVisible(), history)
+        self.assertEqual(self.window.log_panel.isVisible(), log)
 
     def drag_by(self, widget, distance):
         start = widget.rect().center()
@@ -130,12 +144,15 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
         for button in (left_toggle, right_toggle, bottom_toggle):
             self.assertTrue(button.accessibleName())
             self.assertFalse(button.visibleRegion().isEmpty())
-        window.resize(1050, 670)
-        tabs = self.widget("bottomPanelTabs", kind=QTabBar)
-        self.assertEqual([tabs.tabText(index) for index in range(tabs.count())], ["胶片带", "操作历史", "运行日志"])
+        window.resize(1280, 800)
         for key in window.tabs:
             with self.subTest(workspace=key):
+                if window.log_panel.isVisible():
+                    click(window.log_button)
                 module = self.open_workspace(key)
+                if key in ("live_video", "timelapse_video") and not module.source_ready():
+                    self.assert_panels(False, False, False)
+                    continue
                 has_left = key in ("screening", "composite")
                 self.assertEqual(left_toggle.isEnabled(), has_left)
                 self.assertEqual(self.menu_action(self.menu()[1], MENU_LABELS[0]).isEnabled(), has_left)
@@ -155,6 +172,14 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
                 click(gutter)
                 self.assert_panels(has_left, True, True)
                 self.assertEqual(module.canvas.width(), width)
+                side_controls = window._workspace_panels[key]
+                right_sash = self.widget("rightPanelSash", module)
+                panel_width = side_controls.widgets["right"].width()
+                self.drag_by(right_sash, QPoint(-32, 0))
+                self.assertGreater(side_controls.widgets["right"].width(), panel_width)
+                QTest.mouseDClick(right_sash, LEFT, pos=right_sash.rect().center())
+                QTest.qWait(30)
+                self.assertEqual(side_controls.widgets["right"].width(), panel_width)
 
                 if has_left:
                     left_gutter = self.widget("leftPanelGutter", module, QToolButton)
@@ -165,21 +190,30 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
                     self.assertIn("展开", left_gutter.toolTip())
                     self.choose_view_action(MENU_LABELS[0])
                     self.assert_panels(True, True, True)
+                    left_sash = self.widget("leftPanelSash", module)
+                    panel_width = side_controls.widgets["left"].width()
+                    self.drag_by(left_sash, QPoint(32, 0))
+                    self.assertGreater(side_controls.widgets["left"].width(), panel_width)
+                    QTest.mouseDClick(left_sash, LEFT, pos=left_sash.rect().center())
+                    QTest.qWait(30)
+                    self.assertEqual(side_controls.widgets["left"].width(), panel_width)
 
-                click(tabs, point=tabs.tabRect(LOG_TAB).center())
-                self.assert_panels(has_left, True, True, log=True)
-                panel = self.widget("bottomPanel")
-                canvas_bottom = module.canvas.mapTo(window, QPoint(0, module.canvas.height())).y()
-                self.assertGreaterEqual(panel.mapTo(window, QPoint()).y(), canvas_bottom)
-                self.assertTrue(self.widget("copyRuntimeLogButton", panel).isVisible())
+                viewport = module.canvas.viewport_rect()
+                workbench_width = window.pages.width()
+                click(window.log_button)
+                self.assert_panels(False, True, True, log=True)
+                self.assertLess(window.pages.width(), workbench_width)
+                self.assertEqual(module.canvas.viewport_rect().height(), viewport.height())
+                self.assertIs(window.log_panel.parentWidget(), window.log_rail)
+                log_right = window.log_rail.mapToGlobal(QPoint(window.log_rail.width(), 0)).x()
+                workbench_left = window.pages.mapToGlobal(QPoint()).x()
+                self.assertLessEqual(log_right, workbench_left)
+                self.assertTrue(self.widget("copyRuntimeLogButton", window.log_panel).isVisible())
                 collapse = self.widget("bottomPanelCollapseButton", kind=QToolButton)
                 self.assertEqual(collapse.text(), "▾")
                 click(collapse)
-                self.assert_panels(has_left, True, False)
-                click(self.widget("bottomPanelLogButton"))
-                self.assert_panels(has_left, True, True, log=True)
-                click(tabs, point=tabs.tabRect(FILMSTRIP_TAB).center())
-                click(bottom_toggle)
+                self.assert_panels(False, True, False, log=True)
+                click(self.widget("closeRuntimeLogButton", window.log_panel))
                 self.assert_panels(has_left, True, False)
                 expand = self.widget("bottomPanelExpandButton", kind=QToolButton)
                 self.assertTrue(expand.text().startswith("▴"))
@@ -207,41 +241,56 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
                 self.assert_panels(True, True, True)
         click(self.toggles()[2])
         shortcut(canvas, Qt.Key.Key_L, CTRL)
-        self.assert_panels(True, True, True, log=True)
+        self.assert_panels(False, True, False, log=True)
         self.choose_view_action("底部胶片带")
+        self.assert_panels(False, True, True, log=True)
+        self.choose_view_action("左侧运行日志")
         self.assert_panels(True, True, True)
-        self.choose_view_action("底部运行日志")
-        self.assert_panels(True, True, True, log=True)
 
-    def test_history_dock_toggles_and_survives_zen_and_edge_restore(self):
+    def test_floating_history_and_left_log_preserve_small_window_layout(self):
         self.open_window()
-        self.window.resize(700, 447)
+        self.window.resize(700, 446)
         QTest.qWait(30)
-        tabs = self.widget("bottomPanelTabs", kind=QTabBar)
         for key in self.window.tabs:
             with self.subTest(workspace=key):
+                self.window.history_window.hide()
                 module = self.open_workspace(key)
+                if key in ("live_video", "timelapse_video") and not module.source_ready():
+                    self.assert_panels(False, False, False)
+                    continue
                 has_left = key in ("screening", "composite")
-                click(tabs, point=tabs.tabRect(HISTORY_TAB).center())
+                canvas = module.canvas
+                viewport = canvas.viewport_rect(), canvas.display_rect(), canvas.zoom
+                click(self.window.history_button)
                 self.assert_panels(has_left, True, True, history=True)
+                self.assertFalse(self.window.history_window.isModal())
+                self.assertEqual((canvas.viewport_rect(), canvas.display_rect(), canvas.zoom), viewport)
                 self.assertGreaterEqual(module.canvas.viewport_rect().height() / self.window.height(), .55)
                 for control in (*self.window.tabs.values(), self.window.history_button, self.window.export_button):
                     self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
                     self.assertGreaterEqual(control.width(), control.fontMetrics().horizontalAdvance(control.text()) + 8)
                 shortcut(module.canvas, Qt.Key.Key_Tab, SHIFT)
-                self.assert_panels(False, False, False)
+                self.assert_panels(False, False, False, history=True)
                 shortcut(module.canvas, Qt.Key.Key_Tab, SHIFT)
                 self.assert_panels(has_left, True, True, history=True)
-                self.choose_view_action("操作历史")
-                self.assert_panels(has_left, True, False)
+                click(self.toggles()[2])
+                self.assert_panels(has_left, True, False, history=True)
                 click(self.widget("bottomPanelExpandButton"))
                 self.assert_panels(has_left, True, True, history=True)
-                click(self.window.history_button)
-                self.assert_panels(has_left, True, False)
+                position = self.window.history_window.pos()
+                shortcut(self.window.history_panel, Qt.Key.Key_H, CTRL | ALT)
+                self.assert_panels(has_left, True, True)
                 shortcut(module.canvas, Qt.Key.Key_H, CTRL | ALT)
                 self.assert_panels(has_left, True, True, history=True)
-                click(tabs, point=tabs.tabRect(LOG_TAB).center())
-                self.assert_panels(has_left, True, True, log=True)
+                self.assertEqual(self.window.history_window.pos(), position)
+                self.window.history_window.close()
+                workbench_width = self.window.pages.width()
+                click(self.window.log_button)
+                self.assert_panels(False, False, True, log=True)
+                self.assertLess(self.window.pages.width(), workbench_width)
+                self.choose_view_action("左侧运行日志")
+                self.assert_panels(has_left, True, True)
+                self.assertEqual(self.window.pages.width(), workbench_width)
 
     def test_tab_and_zen_restore_mixed_states_and_respect_text_focus(self):
         self.open_window()
@@ -275,7 +324,6 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
         self.assert_panels(False, False, False)
         shortcut(canvas, Qt.Key.Key_Tab, SHIFT)
         self.assert_panels(True, False, False)
-        shortcut(canvas, Qt.Key.Key_L, CTRL)
         self.choose_view_action("沉浸全画布模式")
         self.assert_panels(False, False, False)
         click(self.widget("rightPanelGutter", screen))
@@ -337,7 +385,6 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
         self.assertGreater(widths[0], 274)
         self.assertGreater(widths[1], 280)
         click(self.toggles()[0])
-        shortcut(screen.canvas, Qt.Key.Key_L, CTRL)
         bottom = self.widget("bottomPanel")
         sash = self.widget("bottomPanelSash")
         before = bottom.height()
@@ -359,17 +406,116 @@ class WorkspacePanelLayoutTests(unittest.TestCase):
         self.assert_panels(False, True, False)
         click(self.widget("leftPanelGutter", screen))
         self.assertEqual((screen.left_panel.width(), screen.right_panel.width()), widths)
-        shortcut(screen.canvas, Qt.Key.Key_L, CTRL)
+        click(self.toggles()[2])
         self.assertEqual(self.widget("bottomPanel").height(), after)
         self.choose_view_action("重置当前工作区布局")
         self.assert_panels(True, True, True)
         self.assertEqual((screen.left_panel.width(), screen.right_panel.width()), (274, 280))
-        shortcut(screen.canvas, Qt.Key.Key_L, CTRL)
         self.assertEqual(self.widget("bottomPanel").height(), before)
         self.open_workspace("composite")
         self.assert_panels(True, False, True)
         QTest.qWait(800)
         self.assertFalse(self.autosave.exists())
+
+    def test_live_filmstrip_selection_survives_resize_and_safe_refresh(self):
+        self.open_window()
+        live = self.open_workspace("live_video")
+        window, strip = self.window, self.window.filmstrip
+        items = [{"path": f"clip{row}", "kind": "video_clip", "title": f"片段{row}", "video_clip_source": "test.mp4"}
+                 for row in range(40)]
+        window.set_filmstrip(live, items, selection_keys=())
+        view = strip.view
+
+        def select(row, modifiers=Qt.KeyboardModifier.NoModifier):
+            index = strip.model.index(row)
+            view.scrollTo(index)
+            click(view.viewport(), modifiers, view.visualRect(index).center())
+
+        def visible_count():
+            viewport = view.viewport().rect()
+            return sum(viewport.contains(view.visualRect(strip.model.index(row))) for row in range(len(items)))
+
+        with (patch.object(live, "select_photo") as preview,
+              patch.object(live, "set_filmstrip_selection") as selection):
+            select(2)
+            select(6, CTRL)
+            select(9, SHIFT)
+            expected = tuple(f"clip{row}" for row in range(6, 10))
+            self.assertEqual(strip.selected_paths(), expected)
+            self.assertEqual(strip._primary_path, "clip6")
+            selection.assert_called_with(expected)
+            preview.assert_called_once_with("clip2")
+
+            def context(row):
+                index = strip.model.index(row)
+                view.scrollTo(index)
+                point = view.visualRect(index).center()
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.RightButton, pos=point)
+                QApplication.sendEvent(view.viewport(), QContextMenuEvent(
+                    QContextMenuEvent.Reason.Mouse, point, view.viewport().mapToGlobal(point)))
+
+            with patch.object(live, "filmstrip_menu") as menu:
+                context(8)
+                self.assertEqual(strip.selected_paths(), expected)
+                self.assertEqual(strip._primary_path, "clip6")
+                self.assertEqual(menu.call_args.args[0], "clip8")
+                context(3)
+                self.assertEqual(strip.selected_paths(), ("clip3",))
+                self.assertEqual(strip._primary_path, "clip3")
+                selection.assert_called_with(("clip3",))
+                preview.assert_called_once_with("clip2")
+            window.set_filmstrip(live, items, "clip6", selection_keys=expected, preserve_scroll=True)
+
+            size = view.visualRect(strip.model.index(6)).size()
+            count = visible_count()
+            sash = self.widget("bottomPanelSash")
+            self.drag_by(sash, QPoint(0, -55))
+            expanded = view.visualRect(strip.model.index(6)).size()
+            self.assertGreater(expanded.width(), size.width())
+            self.assertGreater(expanded.height(), size.height())
+            self.assertLess(visible_count(), count)
+            self.assertTrue(view.viewport().rect().contains(view.visualRect(view.currentIndex())))
+            self.assertEqual(strip.selected_paths(), expected)
+            self.drag_by(sash, QPoint(0, 55))
+            self.assertEqual(view.visualRect(strip.model.index(6)).size(), size)
+            QTest.mouseDClick(sash, LEFT, pos=sash.rect().center())
+            self.assertEqual(view.visualRect(strip.model.index(6)).size(), size)
+
+            calls = selection.call_count
+            window.set_filmstrip(live, items, "clip6", preserve_scroll=True, selection_keys=expected)
+            self.assertEqual(selection.call_count, calls)
+            self.assertEqual(strip.selected_paths(), expected)
+            strip.search.setText("片段8")
+            self.assertEqual(strip.selected_paths(), ("clip8",))
+            selection.assert_called_with(("clip8",))
+            strip.search.clear()
+            self.assertEqual(strip.selected_paths(), ("clip8",))
+            select(8, CTRL)
+            selection.assert_called_with(())
+            preview.assert_called_once_with("clip2")
+
+    def test_log_copy_and_live_error_text_on_home(self):
+        self.open_window()
+        window = self.window
+        window.resize(1280, 800)
+        click(window.log_rail.button)
+        window.show_error("日志测试", "可复制的详细错误")
+        QTest.qWait(100)
+        self.assertIn("可复制的详细错误", window.log_text.toPlainText())
+        shell_size = window.size()
+        log_size = window.log_panel.size()
+        self.drag_by(self.widget("runtimeLogPanelSash", window.log_rail), QPoint(40, 0))
+        self.assertEqual(window.size(), shell_size)
+        self.assertEqual(window.log_panel.size().width(), log_size.width() + 40)
+        self.assertEqual(window.log_panel.size().height(), log_size.height())
+        click(self.widget("copyRuntimeLogButton", window.log_panel))
+        self.assertIn("日志测试", self.app.clipboard().text())
+        click(self.widget("closeRuntimeLogButton", window.log_panel))
+        self.assertFalse(window.log_panel.isVisible())
+        self.assertFalse(window.bottom_panel.isVisible())
+        self.assertTrue(window.log_rail.button.isVisible())
+        click(window.log_rail.button)
+        self.assertEqual(window.log_panel.size().width(), log_size.width() + 40)
 
     def test_canvas_fits_new_space_and_retains_manual_view_center(self):
         self.open_window()

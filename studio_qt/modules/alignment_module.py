@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from studio_qt.history import history_edit
+from studio_qt.photo_workflow_inputs import developed_base
 from studio_qt.state_snapshot import SnapshotDict
 
 from PySide6.QtCore import QThreadPool, Qt, Signal
@@ -75,6 +76,7 @@ class AlignmentModule(WorkflowModule):
         self.source_sizes = {}
         self.reference = ""
         self.reference_size = ()
+        self.workflow_base = None
         self.group_paths = []
         self.project = ""
         self._project_paths = []
@@ -240,6 +242,7 @@ class AlignmentModule(WorkflowModule):
             control.setEnabled(False)
             control.currentIndexChanged.connect(self._option_changed)
         self.align_button = button("开始对齐", self._start_operation, primary=True)
+        self.align_button.setObjectName("photoWorkflowStartAlignment")
         self.footer.add_button(self.align_button, primary=True)
         self.handoff_button = button("使用对齐结果并带入合成 →", self._handoff)
         self.footer.add_button(self.handoff_button, row=1)
@@ -333,8 +336,8 @@ class AlignmentModule(WorkflowModule):
         self._option_changed()
 
     def _refresh_reference_focal(self):
-        path = Path(self.reference) if self.reference else None
-        key = self.reference, self.sensor.value()
+        path = self._reference_metadata_path()
+        key = path, self.sensor.value()
         if key != self._reference_probe_key:
             self._reference_probe_key = key
             self._reference_exif = None
@@ -350,16 +353,25 @@ class AlignmentModule(WorkflowModule):
                         return key, None
 
                 self._operations.start(Job((self._generation, "reference"), probe, self._signals))
-        self.reference_focal.setVisible(bool(path) and not self._reference_pending and self._reference_exif is None)
+        self.reference_focal.setVisible(bool(self.reference) and not self._reference_pending and self._reference_exif is None)
         self.ref_focal_label.setText(
             f"参考图焦距 {self._reference_exif:.1f} mm（EXIF）" if self._reference_exif is not None else
             "正在读取参考图焦距…" if self._reference_pending else
-            "参考图缺少 EXIF 焦距，请填写拍摄焦距" if path else "")
-        self.ref_focal_label.setVisible(bool(path))
+            "请填写精修底片的拍摄焦距与传感器尺寸" if self.workflow_base and path is None else
+            "参考图缺少 EXIF 焦距，请填写拍摄焦距" if self.reference else "")
+        self.ref_focal_label.setVisible(bool(self.reference))
+
+    def _reference_metadata_path(self):
+        if self.workflow_base:
+            source = self.workflow_base.get("source_path")
+            if source and self.workflow_base.get("developed_direct") is True:
+                return Path(source)
+            return None
+        return Path(self.reference) if self.reference else None
 
     @history_edit("切换对齐方式")
     def _set_mode(self, index):
-        if self.mode != index:
+        if not self.workflow_base and self.mode != index:
             self.mode = index
             self._refresh()
             self._show_current()
@@ -383,7 +395,7 @@ class AlignmentModule(WorkflowModule):
 
     @history_edit("选择对齐参考图")
     def _set_reference(self, path):
-        if self._operation or not path or path == self.reference:
+        if self._operation or self.workflow_base or not path or path == self.reference:
             return
         self.reference = path
         self.reference_size = self.source_sizes.get(path, ())
@@ -458,11 +470,16 @@ class AlignmentModule(WorkflowModule):
         self._show_workflow_status()
         self.window_api.changed()
 
-    def import_screening(self, items, base_path=None, base_size=None):
+    def import_workflow_screening(self, items, base):
+        path, size = developed_base(base, "single")
+        return self.import_screening(items, path, size, workflow_base=dict(base))
+
+    def import_screening(self, items, base_path=None, base_size=None, *, workflow_base=None):
         if self._operation:
             self.window_api.show_error("对齐正在处理照片，请完成或取消后再带入。", module=self)
             return False
         self.mode = 0
+        self.workflow_base = workflow_base
         self.sources = list(dict.fromkeys(item["path"] for item in items))
         self.tracks = {item["path"]: item.get("segments", item.get("tracks", [])) for item in items}
         self.source_sizes = {item["path"]: (item["width"], item["height"]) for item in items
@@ -492,7 +509,7 @@ class AlignmentModule(WorkflowModule):
 
     def _material_menu(self, path, mode, selected, position, *, filmstrip=False):
         menu = QMenu(self)
-        if mode == 0 and path:
+        if mode == 0 and path and not self.workflow_base:
             use_reference = menu.addAction("设为对齐参考图", lambda: self._set_reference(path))
             use_reference.setEnabled(not self._operation and path != self.reference)
         if selected:
@@ -719,6 +736,9 @@ class AlignmentModule(WorkflowModule):
 
     def _refresh(self):
         self._modes.button(self.mode).setChecked(True)
+        for control in (*self._modes.buttons(), self.choose_reference, self.mid_reference,
+                        self.lab_enabled, self.local_projection):
+            control.setVisible(not self.workflow_base)
         self.views.setCurrentIndex(self.mode)
         self.align_button.setVisible(self.mode == 0)
         self.handoff_button.setVisible(self.mode == 0)
@@ -1035,14 +1055,21 @@ class AlignmentModule(WorkflowModule):
             self._end_operation(f"未能生成工程 · {error}" if error else self.status_message())
             if error:
                 self.window_api.show_error(f"未能生成工程：{error}", str(directory), module=self)
+            elif self.workflow_base and mode == 0:
+                self._handoff()
             return
         if kind == "handoff":
+            token, items, base, size, workflow_base = result
+            if self._operation is None or token is not self._operation[0]:
+                return
             if self._operation[1].is_set():
                 self._end_operation("已取消")
                 return
             self._end_operation("已准备对齐结果")
-            items, base, size = result
-            self.window_api.import_composite(items, base_path=base, base_size=size)
+            if workflow_base:
+                self.window_api.import_workflow_aligned(items, workflow_base)
+            else:
+                self.window_api.import_composite(items, base_path=base, base_size=size)
             return
         super()._job_result(key, result)
 
@@ -1092,8 +1119,9 @@ class AlignmentModule(WorkflowModule):
                 "source_sizes": dict(self.source_sizes), "reference_size": self.reference_size,
                 "siril": siril, "ptgui": ptgui, "fallback": self.focal.value() or None,
                 "reference_focal": reference_focal, "sensor_diagonal": self.sensor.value(),
-                "local_projection": self.local_projection.isChecked(),
-                "laboratory": self.lab_enabled.isChecked(),
+                "workflow_base": self.workflow_base,
+                "local_projection": not self.workflow_base and self.local_projection.isChecked(),
+                "laboratory": not self.workflow_base and self.lab_enabled.isChecked(),
                 "projection": PROJECTIONS[self.lab_projection.currentIndex()],
                 "canvas_scale": CANVAS_SCALES[self.lab_canvas.currentIndex()]}
 
@@ -1141,12 +1169,21 @@ class AlignmentModule(WorkflowModule):
                 raise
             return result.parent
 
-        from ptgui_pipeline import read_lens_info, run_alignment_pipeline
+        from ptgui_pipeline import ImageLensInfo, read_lens_info, run_alignment_pipeline
 
         base = Path(snapshot["reference"])
         paths = [Path(p) for p in snapshot["sources"]]
         fallback = snapshot["fallback"]
         diagonal = snapshot["sensor_diagonal"]
+        workflow_base = snapshot.get("workflow_base")
+        reference_lens = None
+        if workflow_base:
+            focal = float(snapshot["reference_focal"])
+            metadata = workflow_base.get("source_path")
+            if metadata and workflow_base.get("developed_direct") is True:
+                reference_lens = read_lens_info(Path(metadata), focal, diagonal)
+            if reference_lens is None or not reference_lens.source.startswith("EXIF"):
+                reference_lens = ImageLensInfo(focal, diagonal, None, "用户填写（精修底片）")
         lenses = [read_lens_info(path, fallback or 1, diagonal) for path in paths]
         if fallback is None:
             missing = [path.name for path, lens in zip(paths, lenses) if lens.source.startswith("兜底值")]
@@ -1169,7 +1206,7 @@ class AlignmentModule(WorkflowModule):
                                         export_layers=bool(options.get("layers")),
                                         local_projection=bool(snapshot.get("local_projection")),
                                         confirmed_tracks_by_file=tracks, cancel_check=check, item_progress=item_progress,
-                                        exact_directory=exact_directory)
+                                        exact_directory=exact_directory, reference_lens=reference_lens)
         return Path(result.project_dir)
 
     def export_completed(self, directory, snapshot=None):
@@ -1208,9 +1245,11 @@ class AlignmentModule(WorkflowModule):
         if self._operation or not self.base_layer:
             return
         base, base_size = self.base_layer, self.base_size
+        workflow_base = self.workflow_base
+        token = object()
         source_rows = [(path, self.results.get(path, {}), self.tracks.get(path, []),
                         self.source_sizes.get(path), self._row_status(path)[0]) for path in self.sources]
-        self._operation = (object(), Event(), "带入合成")
+        self._operation = (token, Event(), "带入合成")
         self._refresh_buttons()
         self.window_api.show_progress("准备带入对齐结果…", 0, 0, module=self, phase="带入合成")
 
@@ -1233,12 +1272,13 @@ class AlignmentModule(WorkflowModule):
                         item["aligned_offset_xy"] = result["aligned_offset_xy"]
                     item["aligned_segments"] = _handoff_segments(aligned_size, result.get("aligned_tracks", []), len(segments))
                 items.append(item)
-            return items, base, base_size or image_info(Path(base))[:2]
+            return token, items, base, base_size or image_info(Path(base))[:2], workflow_base
 
         self._operations.start(Job((self._generation, "handoff"), work, self._signals))
 
     def dump_state(self):
         return {"mode": self.mode, "sources": self.sources, "tracks": self.tracks,
+                "workflow_base": self.workflow_base,
                 "source_sizes": self.source_sizes, "reference_size": self.reference_size,
                 "reference": self.reference, "group_paths": self.group_paths, "project": self.project,
                 "current": self.current, "results": self.results, "base_layer": self.base_layer, "base_size": self.base_size,
@@ -1274,6 +1314,7 @@ class AlignmentModule(WorkflowModule):
         self._loading = True
         try:
             for key, default in {"mode": 0, "sources": [], "tracks": {}, "reference": "",
+                                 "workflow_base": None,
                                  "group_paths": [], "project": "", "current": ["", ""], "results": {},
                                  "base_layer": "", "group_result": {}, "results_dir": ["", ""],
                                  "source_sizes": {}, "reference_size": (), "base_size": ()}.items():

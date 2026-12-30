@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from software_registry import SoftwareRegistry
 from studio_qt.app import MainWindow
 from studio_qt.tests.acceptance_fixtures import isolate_environment
+from studio_qt.tests.test_video_base_history import add_overlay_cards, wait_for
 
 
 def _sha(path):
@@ -31,7 +32,7 @@ class LiveVideoQtTests(unittest.TestCase):
 
         project = json.loads(fixture.read_text(encoding="utf-8"))
         video = Path(project["video_path"])
-        before = (_sha(FIXTURE), _sha(video))
+        before = (_sha(fixture), _sha(video))
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(prefix="qt-live-test-") as temporary:
             root = Path(temporary)
@@ -41,7 +42,7 @@ class LiveVideoQtTests(unittest.TestCase):
             with patch.dict(os.environ):
                 isolate_environment(root)
                 self._test_import_and_export(app, imported_copy, project, root)
-            self.assertEqual((_sha(FIXTURE), _sha(video)), before)
+            self.assertEqual((_sha(fixture), _sha(video)), before)
 
     def _test_import_and_export(self, app, imported_copy, project, root):
         from unittest.mock import patch
@@ -61,28 +62,15 @@ class LiveVideoQtTests(unittest.TestCase):
             module = window.modules["live_video"]
             with patch("video_workflow.scan_review", side_effect=AssertionError("unexpected scan")):
                 module.import_interval_project(imported_copy)
-                for _ in range(100):
-                    app.processEvents()
-                    if module.info is not None:
-                        break
-                    QTest.qWait(20)
-                self.assertIsNotNone(module.info)
+                wait_for(app, module.source_ready)
                 self.assertEqual(module.data["scan"]["candidates"], project["candidates"])
-                self.assertEqual(module.before.value(), .5)
-                self.assertEqual(module.after.value(), .5)
+                self.assertEqual(module.data["before"], .5)
+                self.assertEqual(module.data["after"], .5)
                 QTest.mouseClick(module.stages.button(1), Qt.MouseButton.LeftButton)
                 self.assertEqual(module.stage, 1)
                 self.assertGreater(module.live_base.count(), 2)
                 module.live_base.setCurrentIndex(module.live_base.findData(0))
-                item = next(module.live_overlays.item(index) for index in range(module.live_overlays.count())
-                            if module.live_overlays.item(index).data(Qt.ItemDataRole.UserRole) == 1)
-                QTest.mouseClick(module.live_overlays.viewport(), Qt.MouseButton.LeftButton,
-                                 pos=module.live_overlays.visualItemRect(item).center())
-                for wanted in (8, 12):
-                    item = next(module.live_overlays.item(index) for index in range(module.live_overlays.count())
-                                if module.live_overlays.item(index).data(Qt.ItemDataRole.UserRole) == wanted)
-                    QTest.mouseClick(module.live_overlays.viewport(), Qt.MouseButton.LeftButton,
-                                     pos=module.live_overlays.visualItemRect(item).center())
+                add_overlay_cards(app, module, (1, 8, 12))
                 self.assertEqual(len(module.data["live"]["overlay_indices"]), 3)
                 cursor = module.timeline.value()
                 module.live_density_editor.setFocus()
@@ -112,27 +100,19 @@ class LiveVideoQtTests(unittest.TestCase):
                 self.assertEqual(module.live_preview.visibleRegion().boundingRect().height(),
                                  module.live_preview.height())
                 QTest.mouseClick(module.live_preview, Qt.MouseButton.LeftButton)
-                for _ in range(500):
-                    app.processEvents()
-                    if module._same_preview is not None:
-                        break
-                    QTest.qWait(20)
+                wait_for(app, lambda: module._same_preview is not None and not module._prepare_pending, 500)
                 self.assertIsNotNone(module._same_preview)
                 self.assertEqual(module._play_kind, "same")
                 module._return_to_source()
-                warmed_key = module._live_cache_key
-                self.assertTrue(module._live_layer_cache)
+                warmed_key, cache = module._live_cache
+                self.assertTrue(cache)
                 with patch("video_live_same_screen._layer", side_effect=AssertionError("re-extracted layer")):
                     module.live_first_onset.setValue(.1)
                     module.live_last_onset.setValue(.8)
                     QTest.mouseClick(module.live_preview, Qt.MouseButton.LeftButton)
-                    for _ in range(500):
-                        app.processEvents()
-                        if module._same_preview is not None:
-                            break
-                        QTest.qWait(20)
+                    wait_for(app, lambda: module._same_preview is not None and not module._prepare_pending, 500)
                     self.assertIsNotNone(module._same_preview)
-                    self.assertEqual(module._live_cache_key, warmed_key)
+                    self.assertEqual(module._live_cache[0], warmed_key)
                 module._return_to_source()
                 snapshot = module.export_snapshot()
                 exported = module.export(snapshot, root / "outputs", {"live_same": True})

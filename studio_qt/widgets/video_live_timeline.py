@@ -1,106 +1,144 @@
-"""Local, frame-accurate source in/out handles for real-video same-screen."""
+"""The shared video ruler with same-screen source in/out handles."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QWidget
 
-from studio_qt.history import HistoryGesture
+from studio_qt.widgets.video_velocity_timeline import TIMELINE_COLORS, TimelineSegment, VelocityTimeline
 
 
-class LiveSourceTimeline(QWidget):
+class LiveSourceTimeline(VelocityTimeline):
     boundsChanged = Signal(tuple)
+    _allows_speed_edits = False
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("live_timeline")
-        self.setFixedHeight(64)
-        self.setMouseTracking(True)
-        self.setToolTip("拖动左右端点，调整原片背景的起止；整颗背景流星和叠加轨迹会保留")
-        self.fps = 25.0
+        self.setAccessibleName("同屏原片起止时间线")
+        self.setToolTip("拖动白色手柄调整背景范围。色块标记流星和缓冲。拖动蓝色播放头定位。")
+        self.fps = 25.
         self.frames = 1
         self.base = (0, 1)
         self.bounds = (0, 1)
         self.required_end = 1
-        self.view = (0, 1)
-        self._drag = None
-        self.history_gesture = None
+        self._mode = "compare"
 
-    def set_plan(self, *, fps, frames, base, bounds, required_end):
+    def set_plan(self, *, fps, frames, base, bounds, required_end, mode="compare", context_segments=()):
+        base, bounds = tuple(base), tuple(bounds)
+        changed_context = (self.fps, self.frames, self.base) != (fps, frames, base)
         self.fps = max(.01, float(fps))
         self.frames = max(1, int(frames))
-        self.base = tuple(base)
-        self.bounds = tuple(bounds)
+        self.base = base
+        self.bounds = bounds
         self.required_end = int(required_end)
-        if self._drag is None or not self.view[0] <= bounds[0] < bounds[1] <= self.view[1]:
-            width = max(round(20 * self.fps), round((bounds[1] - bounds[0]) * 1.5))
-            width = min(self.frames, max(1, width))
-            center = (bounds[0] + bounds[1]) / 2
-            start = max(0, min(round(center - width / 2), self.frames - width))
-            self.view = (start, start + width)
+        with QSignalBlocker(self):
+            self.setRange(0, self.frames - 1)
+        self._range_overlay = bounds
+        self._range_limits = base[0], max(base[1], self.required_end)
+        segments = list(context_segments)
+        if not any(item.kind == "meteor" and (item.start, item.end) == base for item in segments):
+            start, end = base
+            segments.append(TimelineSegment(start, end, 1., "meteor", start, end, end - start))
+        self.set_segments(sorted(segments, key=lambda item: (item.start, item.end)), mode=mode)
+        if changed_context:
+            width = min(self.frames, max(round(20 * self.fps), round((bounds[1] - bounds[0]) * 1.5)))
+            self.view_span = max(1., width)
+            self.center_on(sum(bounds) / 2)
         self.update()
 
-    def _x(self, frame):
-        return 12 + round((frame - self.view[0]) / max(1, self.view[1] - self.view[0]) *
-                          max(1, self.width() - 24))
+    def clear_plan(self):
+        self._range_overlay = None
+        self._range_limits = None
+        self.set_segments((), mode="compare")
 
-    def _frame(self, x):
-        fraction = max(0., min(1., (x - 12) / max(1, self.width() - 24)))
-        return round(self.view[0] + fraction * (self.view[1] - self.view[0]))
+    def set_preview_mode(self, enabled):
+        mode = "compare" if enabled else "source"
+        if self._mode != mode:
+            self._mode = mode
+            self.update()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            x = event.position().x()
-            distances = [(abs(x - self._x(self.bounds[0])), "left"),
-                         (abs(x - self._x(self.bounds[1])), "right")]
-            distance, handle = min(distances)
-            if distance <= 14:
-                self._drag = handle
-                self.history_gesture = HistoryGesture()
-                self.setCursor(Qt.CursorShape.SizeHorCursor)
-                event.accept()
-                return
-        super().mousePressEvent(event)
+    def _terminal_caption(self):
+        return f"原片 {super()._terminal_caption()}"
 
-    def mouseMoveEvent(self, event):
-        if self._drag:
-            frame = self._frame(event.position().x())
-            start, end = self.bounds
-            if self._drag == "left":
-                start = max(0, min(frame, self.base[0], end - 1))
-            else:
-                end = min(self.frames, max(frame, self.base[1], self.required_end, start + 1))
-            if (start, end) != self.bounds:
-                self.bounds = (start, end)
-                self.boundsChanged.emit(self.bounds)
-                self.update()
-            event.accept()
+    def _track_rect(self):
+        return QRectF(self._left, self._track_top, max(1, self.width() - 2 * self._left),
+                      self._track_bottom - self._track_top)
+
+    def _paint_background_range(self, painter, track, *, handles=False):
+        if self._range_overlay is None:
             return
-        near = min(abs(event.position().x() - self._x(frame)) for frame in self.bounds) <= 14
-        self.setCursor(Qt.CursorShape.SizeHorCursor if near else Qt.CursorShape.ArrowCursor)
-        super().mouseMoveEvent(event)
+        bounds = self._edit[3:] if self._edit and self._edit[0] == "range" else self._range_overlay
+        start, end = map(self._x, bounds)
+        if not handles:
+            span = QRectF(start, track.top(), max(1, end - start), track.height())
+            painter.fillRect(span, QColor(255, 255, 255, 22))
+            painter.setPen(QPen(QColor(255, 255, 255, 128), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(span.adjusted(0, .5, 0, -.5))
+            return
+        center = track.center().y()
+        half_grip = min(7., (track.height() - 4.) / 2.)
+        painter.setPen(QPen(QColor("#f4f5f7"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for x in (start, end):
+            painter.drawLine(QPointF(x, center - half_grip), QPointF(x, center + half_grip))
 
-    def mouseReleaseEvent(self, event):
-        self._drag = None
-        self.history_gesture = None
-        self.unsetCursor()
-        super().mouseReleaseEvent(event)
+    def _paint_source_blocks(self, painter, track):
+        start = self.view_start
+        end = start + self.view_span
+        narrow = []
+        visible = [item for item in self._segments
+                   if item.kind in ("meteor", "buffer") and item.start < end and item.end > start]
+        for item in sorted(visible, key=lambda item: item.kind != "buffer"):
+            first, last = self._x(item.start), self._x(item.end)
+            width = last - first
+            fill, edge = map(QColor, TIMELINE_COLORS[item.kind])
+            if width < 3.:
+                narrow.append(((first + last) / 2., edge, item.kind, False))
+                continue
+            rect = QRectF(first, track.top() + .5, width, track.height() - 1)
+            painter.fillRect(rect, fill)
+            if item.kind == "buffer" and width > 5 and rect.height() >= 6:
+                self._buffer_pattern(painter, rect, edge)
+            painter.setPen(QPen(edge, 2))
+            painter.drawLine(rect.topLeft(), rect.topRight())
+        return narrow
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        left, right = self._x(self.view[0]), self._x(self.view[1])
-        painter.setPen(QPen(QColor("#4c5969"), 2))
-        painter.drawLine(left, 25, right, 25)
-        painter.setPen(QPen(QColor("#4688c4"), 7))
-        painter.drawLine(self._x(self.bounds[0]), 25, self._x(self.bounds[1]), 25)
-        painter.setPen(QPen(QColor("#56b386"), 5))
-        painter.drawLine(self._x(self.base[0]), 25, self._x(self.base[1]), 25)
-        painter.setPen(QPen(QColor("#eef3f8"), 3))
-        for frame in self.bounds:
-            x = self._x(frame)
-            painter.drawLine(x, 14, x, 36)
-        painter.setPen(QColor("#9daab7"))
-        painter.drawText(12, 54, f"{self.bounds[0] / self.fps:.2f}s")
-        caption = f"{self.bounds[1] / self.fps:.2f}s"
-        painter.drawText(self.width() - 12 - painter.fontMetrics().horizontalAdvance(caption), 54, caption)
+        track = self._track_rect()
+        left, right = self._left, self.width() - self._left
+        painter.setPen(QPen(QColor("#3a4654"), 1))
+        painter.setBrush(QColor(TIMELINE_COLORS["nonmeteor"][0]))
+        painter.drawRoundedRect(track, 2, 2)
+        if not self.isEnabled():
+            return
+        self._paint_ruler(painter, left, right)
+        painter.save()
+        painter.setClipRect(track)
+        self._paint_background_range(painter, track)
+        narrow = self._paint_source_blocks(painter, track)
+        painter.setPen(QPen(QColor(186, 193, 202, 190), 1.))
+        center = track.bottom() - (3 if track.height() < 23 else 9)
+        for x, height in self._activity_columns():
+            painter.drawLine(QPointF(x, center - min(height, center - track.top() - 2)),
+                             QPointF(x, min(center + 4, track.bottom() - 1)))
+        self._paint_compact_segments(painter, narrow, track.top(), track.bottom())
+        self._paint_background_range(painter, track, handles=True)
+        painter.restore()
+        self._paint_marks_and_head(painter, left, right, self._track_bottom)
+
+    def _move_edit(self, x):
+        if self._edit and self._edit[0] == "range":
+            self._edit_offset = 0.
+        super()._move_edit(x)
+
+    @property
+    def view(self):
+        return self.view_start, self.view_start + self.view_span
+
+    def _commit_range(self, start, end):
+        if (start, end) != self.bounds:
+            self.bounds = start, end
+            self._range_overlay = self.bounds
+            self.boundsChanged.emit(self.bounds)

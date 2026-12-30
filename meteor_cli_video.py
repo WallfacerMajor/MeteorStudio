@@ -122,8 +122,14 @@ def analyze(payload: dict) -> dict:
     ignore = _number(payload, "ignore_bottom_percent", 15.0, 0.0, 95.0)
     threshold = _number(payload, "threshold", 72.0, 1.0, 100.0)
     details = {}
+    model_path = _path(payload, "public_track_model_path", optional=True)
+    model = None
+    if model_path:
+        from video_external_model import read_public_model
+        model = read_public_model(model_path, "timelapse")
     info, events = analyze_video(video, clean, ignore, lambda *_: None,
-                                 use_gpu=payload.get("use_gpu", True), diagnostics=details)
+                                 use_gpu=payload.get("use_gpu", True), diagnostics=details,
+                                 **({"public_track_model": model} if model else {}))
     for event in events:
         event.accepted = event.score >= threshold
     return {"video_path": str(video), "clean_video_path": str(clean) if clean else None,
@@ -132,7 +138,9 @@ def analyze(payload: dict) -> dict:
             "review": {"backend": details.get("ai_backend"), "backends_used": details.get("ai_backends_used", []),
                        "reviewed_frames": len(details.get("ai_reviewed_frames", [])),
                        "physical_lines_rejected": details.get("physical_lines_rejected", 0),
-                       "personal_track_model": details.get("personal_track_model", False)}}
+                       "personal_track_model": details.get("personal_track_model", False),
+                       **({"public_track_model": model.title,
+                           "public_review_count": details.get("public_review_count", 0)} if model else {})}}
 
 
 def track_feedback(payload: dict) -> dict:
@@ -250,7 +258,7 @@ def clip(payload: dict) -> dict:
 
 def intervals(payload: dict) -> dict:
     from meteor_cli_common import new_output_dir
-    from video_intervals import VideoInterval, source_positions, validate_intervals
+    from video_intervals import RetimingInterval, interval_output_frames, validate_intervals
     from video_meteor_core import ENCODING_QUALITIES, probe_video, render_video
 
     video = _path(payload, "video_path")
@@ -260,21 +268,30 @@ def intervals(payload: dict) -> dict:
         raise ValueError("intervals 需要完整覆盖源视频的区间列表")
     items = []
     for index, row in enumerate(raw):
-        if not isinstance(row, dict) or set(row) != {"start", "end", "kind", "peak"}:
+        required = {"start", "end", "kind", "peak"}
+        optional = {"transition_seconds", "transition_curve", "speed_curve"}
+        if not isinstance(row, dict) or not required <= row.keys() <= required | optional:
             raise ValueError(f"intervals[{index}] 需要 start、end、kind、peak")
         if any(not isinstance(row[key], int) or isinstance(row[key], bool) for key in ("start", "end")):
             raise ValueError(f"intervals[{index}] 帧号必须是整数")
         if isinstance(row["peak"], bool) or not isinstance(row["peak"], (int, float)):
             raise ValueError(f"intervals[{index}] 倍速必须是数字")
-        items.append(VideoInterval(**row))
+        if "transition_seconds" in row:
+            value = row["transition_seconds"]
+            if type(value) not in (int, float) or not 0 <= value <= 60:
+                raise ValueError(f"intervals[{index}] 的过渡秒数需为 0–60")
+        if row["kind"] != "nonmeteor" and required != set(row):
+            raise ValueError(f"intervals[{index}] 的曲线仅适用于非流星段")
+        items.append(RetimingInterval(**row))
     validate_intervals(items, info.frames)
-    transition = _number(payload, "transition_seconds", 1.0, 0.0, 30.0)
+    transition = _number(payload, "transition_seconds", 1.0, 0.0, 60.0)
+    curve = payload.get("transition_curve", "smooth")
     quality = _quality(payload, ENCODING_QUALITIES)
-    expected_frames = len(source_positions(items, info.frames, info.fps, transition))
+    expected_frames = sum(interval_output_frames(item, info.fps, transition, curve) for item in items)
     folder = new_output_dir(payload.get("output_dir"), [video], "meteor_intervals")
     result = render_video(video, folder / f"{video.stem}_retimed.mp4", info, [], 1.0,
                           False, lambda *_: None, quality, intervals=items,
-                          transition_seconds=transition)
+                          transition_seconds=transition, transition_curve=curve)
     return {"output_dir": str(folder), "video_path": str(result),
             "info": asdict(probe_video(result)), "expected_frames": expected_frames}
 
@@ -283,16 +300,20 @@ def interval_scan(payload: dict) -> dict:
     """Scan, ground-review and score interval candidates using the Tk workflow steps."""
     import json
     from meteor_cli_common import new_output_dir
+    from video_intervals import DEFAULT_LIVE_BACKGROUND_SPEED, DEFAULT_METEOR_BUFFER_SECONDS
     from video_workflow import scan_review, initial_interval_project
 
     video = _path(payload, "video_path")
     ignore = _number(payload, "ignore_bottom_percent", 0.0, 0.0, 80.0)
     sensitivity = int(_number(payload, "sensitivity", 50.0, 1.0, 100.0))
+    buffer_seconds = _number(payload, "buffer_seconds", DEFAULT_METEOR_BUFFER_SECONDS, 0., 60.)
     mode = payload.get("decode_mode", "auto")
     if mode not in ("auto", "cpu", "nvidia", "hybrid"):
         raise ValueError("decode_mode 无效")
     info, events, risks, report = scan_review(video, ignore, mode, lambda *_: None)
-    project = initial_interval_project(video, info, events, risks, sensitivity, ignore, mode)
+    project = initial_interval_project(video, info, events, risks, sensitivity, ignore, mode,
+                                       nonmeteor_peak=DEFAULT_LIVE_BACKGROUND_SPEED)
+    project["buffer_seconds"] = buffer_seconds
     folder = new_output_dir(payload.get("output_dir"), [video], "meteor_interval_scan")
     target = folder / "interval_project.json"
     target.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -339,6 +360,12 @@ def interval_review(payload: dict) -> dict:
         updated = rescore_project_data(project)
     elif action == "ground_review":
         updated, report = review_ground_candidates(project, video)
+    elif action == "public_model_review":
+        from video_external_model import read_public_model
+        from video_ground_review import review_public_live_candidates
+
+        model = read_public_model(_path(payload, "public_track_model_path"), ("live", "live_clip"))
+        updated, report = review_public_live_candidates(project, video, model)
     elif action == "reject_ground":
         updated = apply_auto_ground_rejection(project)
     elif action == "undo_ground":
@@ -362,7 +389,7 @@ def interval_review(payload: dict) -> dict:
 
 
 def interval_plan(payload: dict) -> dict:
-    from video_intervals import VideoInterval, source_positions, validate_intervals
+    from video_intervals import DEFAULT_METEOR_BUFFER_SECONDS, VideoInterval, interval_output_frames, validate_intervals
     from video_clip_export import selected_clip_ranges
     from video_candidate_scoring import candidate_meteor_ranges
     from video_meteor_core import VideoInfo
@@ -372,20 +399,35 @@ def interval_plan(payload: dict) -> dict:
     intervals = [VideoInterval(**row) for row in project.get("intervals", [])]
     validate_intervals(intervals, info["frames"])
     transition = float(project.get("transition_seconds", 1))
+    curve = project.get("transition_curve", "smooth")
     if not math.isfinite(transition) or not 0 <= transition <= 60:
         raise ValueError("项目过渡时间无效")
+    video_info = VideoInfo(**info)
+    buffer_seconds = project.get("qt_buffer_seconds", project.get("buffer_seconds"))
+    nonmeteor_curve = project.get("qt_nonmeteor_curve")
+    if buffer_seconds is not None or nonmeteor_curve is not None:
+        from studio_qt.live_video_review import buffered_intervals
+
+        short_gap = float(project.get("merge_gap_seconds", 1)) if project.get("merge_nearby", True) else 0.
+        seconds = DEFAULT_METEOR_BUFFER_SECONDS if buffer_seconds is None else float(buffer_seconds)
+        intervals = buffered_intervals(intervals, video_info, seconds, short_gap,
+                                       project.get("qt_buffer_overrides", project.get("buffer_overrides", [])),
+                                       project.get("qt_interval_speeds", []),
+                                       project.get("qt_retime_profiles", []), nonmeteor_curve=nonmeteor_curve)
     ranges = candidate_meteor_ranges(project.get("candidates", []), project.get("manual_ranges", []), info)
-    clips = selected_clip_ranges(ranges, VideoInfo(**info),
+    clips = selected_clip_ranges(ranges, video_info,
                                  float(project.get("before_seconds", 2)),
                                  float(project.get("after_seconds", 2)),
                                  bool(project.get("merge_nearby", True)),
                                  float(project.get("merge_gap_seconds", 1)),
                                  bool(payload.get("collection", False)))
-    positions = source_positions(intervals, info["frames"], info["fps"], transition)
+    frames = sum(interval_output_frames(item, info["fps"], transition, curve) for item in intervals)
     return {"video_path": str(video), "source_frames": info["frames"],
-            "fps": info["fps"], "retimed_frames": len(positions),
-            "retimed_seconds": len(positions) / info["fps"],
-            "intervals": project["intervals"], "source_ranges": [list(row) for row in ranges],
+            "fps": info["fps"], "retimed_frames": frames,
+            "retimed_seconds": frames / info["fps"],
+            "intervals": [item.to_dict() for item in intervals],
+            "transition_seconds": transition, "transition_curve": curve,
+            "source_ranges": [list(row) for row in ranges],
             "clip_ranges": [list(row) for row in clips]}
 
 
@@ -503,7 +545,7 @@ COMMANDS = {
     "video.probe": {"summary": "读取视频尺寸、帧率、时长和码率", "schema": _schema(
         {"video_path": _PATH}, ["video_path"]), "run": probe},
     "video.analyze": {"summary": "分析视频流星候选并按阈值标记", "schema": _schema(
-        {"video_path": _PATH, "clean_video_path": _PATH,
+        {"video_path": _PATH, "clean_video_path": _PATH, "public_track_model_path": _PATH,
          "use_gpu": {"type": "boolean"},
          "ignore_bottom_percent": {"type": "number", "minimum": 0, "maximum": 95},
          "threshold": {"type": "number", "minimum": 1, "maximum": 100}},
@@ -530,16 +572,21 @@ COMMANDS = {
         {**_PROPERTIES, "intervals": {"type": "array", "minItems": 1,
                                       "items": {"type": "object", "properties": {
                                           "start": {"type": "integer"}, "end": {"type": "integer"},
-                                          "kind": {"type": "string", "enum": ["meteor", "nonmeteor"]},
-                                          "peak": {"type": "number"}},
+                                          "kind": {"type": "string", "enum": ["meteor", "buffer", "nonmeteor"]},
+                                          "peak": {"type": "number"},
+                                          "transition_seconds": {"type": "number", "minimum": 0, "maximum": 60},
+                                          "transition_curve": {"type": "string", "enum": ["linear", "smooth"]},
+                                          "speed_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}},
                                           "required": ["start", "end", "kind", "peak"],
                                           "additionalProperties": False}},
-         "transition_seconds": {"type": "number", "minimum": 0, "maximum": 30},
+         "transition_seconds": {"type": "number", "minimum": 0, "maximum": 60},
+         "transition_curve": {"type": "string", "enum": ["linear", "smooth"]},
          "encoding_quality": _QUALITY},
         ["video_path", "output_dir", "intervals"]), "run": intervals},
     "video.interval_scan": {"summary": "扫描剪辑候选并生成可复核的区间项目", "schema": _schema(
         {**_PROPERTIES, "ignore_bottom_percent": {"type": "number", "minimum": 0, "maximum": 80},
          "sensitivity": {"type": "integer", "minimum": 1, "maximum": 100},
+         "buffer_seconds": {"type": "number", "minimum": 0, "maximum": 60},
          "decode_mode": {"type": "string", "enum": ["auto", "cpu", "nvidia", "hybrid"]}},
         ["video_path", "output_dir"]), "run": interval_scan},
     "video.track_feedback": {"summary": "记录明确的单条轨迹标签或训练本地视频模型", "schema": _schema(
@@ -554,8 +601,9 @@ COMMANDS = {
          "manual": {"type": "boolean"}},
         ["mode", "action"]), "run": track_feedback},
     "video.interval_review": {"summary": "复核区间项目的评分、地景风险或轨迹时间", "schema": _schema(
-        {"project_path": _PATH, "output_dir": _PATH,
-         "action": {"type": "string", "enum": ["rescore", "ground_review", "reject_ground", "undo_ground", "refine_timing", "decide"]},
+        {"project_path": _PATH, "output_dir": _PATH, "public_track_model_path": _PATH,
+         "action": {"type": "string", "enum": ["rescore", "ground_review", "reject_ground", "undo_ground",
+                                                 "refine_timing", "decide", "public_model_review"]},
          "decisions": {"type": "array", "items": {"type": "object", "properties": {
              "index": {"type": "integer", "minimum": 0},
              "indices": {"type": "array", "minItems": 2,
@@ -580,7 +628,10 @@ COMMANDS = {
          "onset_density": {"oneOf": [
              {"type": "string", "enum": ["even", "early", "late", "middle", "waves"]},
              {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
-              "minItems": 5, "maxItems": 5}]},
+              "minItems": 5, "maxItems": 5},
+             {"type": "array", "minItems": 2, "maxItems": 32,
+              "items": {"type": "array", "minItems": 2, "maxItems": 2,
+                        "items": {"type": "number", "minimum": 0, "maximum": 1}}}]},
          "first_onset_seconds": {"type": "number", "minimum": 0},
          "last_onset_seconds": {"type": "number", "minimum": 0},
          "encoding_quality": _QUALITY},

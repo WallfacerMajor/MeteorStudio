@@ -5,12 +5,13 @@ import base64
 import json
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from datetime import datetime
 from uuid import uuid4
 
-from PySide6.QtCore import QBuffer, QIODevice, QSize, QStandardPaths, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QLockFile, QSize, QStandardPaths, Qt
 from PySide6.QtGui import QImage, QImageReader
 
 from studio_qt.state_snapshot import json_value
@@ -80,12 +81,50 @@ def read_project(path: Path) -> dict:
     for key in ("screening", "composite"):
         if not isinstance(data.get(key), dict):
             raise ValueError("项目文件缺少模块数据。")
-    for key in ("alignment", "darkroom", "video", "live_video", "timelapse_video", "project_meta"):
+    for key in ("alignment", "darkroom", "video", "live_video", "timelapse_video", "project_meta", "photo_workflow"):
         if key in data and not isinstance(data[key], dict):
             raise ValueError("项目文件包含无效的模块数据。")
     from studio_qt.video_project import migrate_video_project
 
     return migrate_video_project(data)
+
+
+def project_file_revision(path: Path):
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("项目目标必须是普通文件，不能是文件夹或文件链接。")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_project_with_revision(path: Path):
+    revision = project_file_revision(path)
+    state = read_project(path)
+    if project_file_revision(path) != revision:
+        raise OSError("项目在读取期间已被修改，请重新打开。")
+    return state, revision
+
+
+def publish_project(path: Path, temporary: Path, expected):
+    """Publish prepared bytes only over the revision this editor knows."""
+    prepared = project_file_revision(temporary)
+    lock = QLockFile(str(path.with_name(f".{path.name}.lock")))
+    if not lock.tryLock(100):
+        raise OSError("项目文件正由其他进程写入，或目录不可写。")
+    try:
+        if project_file_revision(path) != expected:
+            raise OSError("正式项目在磁盘上已被修改或移走。请将当前版本另存为项目。")
+        if expected is not None and not path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError("正式项目是只读文件。请另存为项目。")
+        temporary.replace(path)
+        revision = project_file_revision(path)
+        if revision is None or revision[:4] != prepared[:4]:
+            raise OSError("正式项目在保存期间已被外部修改，请将当前版本另存为项目。")
+        return revision
+    finally:
+        lock.unlock()
 
 
 _JSON_MARK = re.compile(r'["\\{}\[\],:]')
@@ -245,6 +284,10 @@ def source_paths(state, module=None):
                 yield winter.get("starless")
             if key == "timelapse_video":
                 yield from (item.get("clean") for item in part.get("states", {}).values())
+    if not module:
+        base = (state.get("photo_workflow") or {}).get("base")
+        if isinstance(base, dict):
+            yield from (base.get(key) for key in ("developed_path", "source_path") if isinstance(base.get(key), str))
 
 
 def project_summary(state, kept=None):
@@ -334,6 +377,7 @@ def prepare_project(path: Path, data):
     header = {"format": PROJECT_FORMAT}
     if data.get("dirty"):
         has_work = (any(source_paths(view)) or meta.get("export_preferences") or view.get("asset_annotations")
+                    or view.get("photo_workflow")
                     or any(view.get("composite", {}).get(key) for key in ("layers", "panorama_placements")))
         preview_meta = view.get("project_meta") or meta
         header["recovery_preview"] = {"module": view.get("module"), "project_meta": preview_meta} if has_work else {}

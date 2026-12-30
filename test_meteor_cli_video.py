@@ -100,6 +100,8 @@ class VideoCliTests(unittest.TestCase):
             scanned = COMMANDS["video.interval_scan"]["run"]({
                 "video_path": str(source), "output_dir": str(output_parent),
                 "decode_mode": "cpu"})
+            saved_scan = json.loads(Path(scanned["project_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(saved_scan["buffer_seconds"], .3)
             plan = COMMANDS["video.interval_plan"]["run"]({
                 "project_path": scanned["project_path"]})
             self.assertEqual(plan["source_frames"], 20)

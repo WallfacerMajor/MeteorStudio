@@ -59,12 +59,10 @@ QLabel[title="true"] { font-size:24px; font-weight:700; }
 QLabel[warning="true"] { color:#edb578; }
 QFrame[componentRow="true"] { border-bottom:1px solid #2b333f; }
 QWidget#homeContent { background:#101318; }
-QFrame#homeRail { background:#181c22; border-right:1px solid #2b333f; }
 QFrame#recoveryBanner { background:#1d2734; border:1px solid #395473; border-radius:6px; }
-QFrame#photoWorkflowCard, QFrame[workflowCard="true"] { background:#181c22; border:1px solid #35404d; border-radius:6px; }
-QLabel#homeBrand { font-size:26px; font-weight:700; }
+QFrame#photoWorkflowCard { background:#181c22; border:1px solid #35404d; border-radius:6px; }
 QLabel#homeSectionTitle { font-size:17px; font-weight:700; }
-QLabel#workflowTitle, QLabel#recoveryHeading { font-weight:700; }
+QLabel#recoveryHeading { font-weight:700; }
 QPushButton[videoWorkflowAction="true"] { background:transparent; border-color:transparent; text-align:left; padding:0; font-weight:700; }
 QPushButton[videoWorkflowAction="true"]:hover, QPushButton[videoWorkflowAction="true"]:focus { color:#8fbcfb; border-color:#536f8d; }
 QFrame#recentProjectCard:hover { background:#212730; border-color:#536f8d; }
@@ -72,7 +70,7 @@ QFrame#recentProjectCard { background:#181c22; border:1px solid #303a47; border-
 QPushButton#recentOpenProject { background:transparent; border-color:transparent; text-align:left; padding-left:0; font-weight:700; }
 QPushButton#recentOpenProject:hover, QPushButton#recentOpenProject:focus { color:#8fbcfb; border-color:#536f8d; }
 QPushButton#pinProject { padding:0 5px; min-height:19px; }
-QLabel#recentEmpty { background:#181c22; border:1px dashed #35404d; border-radius:6px; padding:17px; }
+QLabel#recentEmpty { padding:4px 0; }
 QPushButton, QToolButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
   color:#e6ecf2; background:#212730; border:1px solid #35404d; border-radius:4px; min-height:23px; padding:2px 7px;
 }
@@ -85,6 +83,10 @@ QPushButton[primary="true"] { background:#346fae; border-color:#4887c8; color:wh
 QPushButton[primary="true"]:hover { background:#3e7fbd; }
 QPushButton:disabled, QPushButton[primary="true"]:disabled, QToolButton:disabled, QComboBox:disabled { color:#74808d; background:#1d2229; border-color:#2b333f; }
 QPushButton:focus, QToolButton:focus, QComboBox:focus, QLineEdit:focus, QListView:focus { border-color:#5aa9f0; }
+QPushButton[homeTool="true"] { background:#181c22; border-radius:6px; min-height:53px; padding:5px 9px; text-align:top left; font-weight:700; }
+QPushButton[homeTool="true"]:hover { background:#212730; border-color:#536f8d; }
+QPushButton[homeTool="true"]:focus { border-color:#5aa9f0; }
+QPushButton[homeTool="true"] QLabel { font-weight:400; }
 QToolButton[section="true"] { border:0; border-top:1px solid #2b333f; border-radius:0; padding:6px 3px; background:transparent; font-weight:700; }
 QToolButton[section="true"]:hover { background:#212730; }
 QToolButton[layoutButton="true"] { min-height:0; padding:0; background:transparent; border-color:transparent; }
@@ -93,13 +95,8 @@ QToolButton[layoutButton="true"]:hover, QToolButton[layoutButton="true"]:focus {
 QToolButton[panelGutter="true"] { padding:0; border:0; border-radius:0; background:#1e242c; color:#b5c3d1; }
 QToolButton[panelGutter="true"]:hover, QToolButton[panelGutter="true"]:focus { background:#34465a; color:#eff5fc; }
 QFrame#bottomPanelHeader, QFrame#bottomPanelCollapsedBar { background:#181c22; border-top:1px solid #2b333f; }
-QTabBar#bottomPanelTabs::tab {
-  background:transparent; color:#a5b0bd; padding:3px 8px; border-bottom:2px solid transparent;
-}
-QTabBar#bottomPanelTabs::tab:selected { color:#ffffff; border-bottom-color:#5aa9f0; }
-QTabBar#bottomPanelTabs::tab:hover { background:#2a323e; color:#ffffff; }
-QTabBar#bottomPanelTabs::tab:disabled { color:#687581; }
-QToolButton#bottomPanelCollapseButton, QToolButton#bottomPanelExpandButton, QToolButton#bottomPanelLogButton,
+QFrame#runtimeLogPanel { background:#1e242c; border:1px solid #415064; }
+QToolButton#bottomPanelCollapseButton, QToolButton#bottomPanelExpandButton, QToolButton#closeRuntimeLogButton,
 QPushButton#copyRuntimeLogButton, QPushButton#clearOperationHistory { min-height:16px; padding:0 4px; border:0; }
 QComboBox#operationHistoryScope { min-height:18px; padding-top:0; padding-bottom:0; }
 QTreeWidget#operationHistoryList::item { min-height:18px; }

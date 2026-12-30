@@ -4,19 +4,45 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 
 import numpy as np
+
+
+DEFAULT_METEOR_BUFFER_SECONDS = 0.3
+DEFAULT_LIVE_BACKGROUND_SPEED = 40
 
 
 @dataclass
 class VideoInterval:
     start: int                 # Inclusive source frame
     end: int                   # Exclusive source frame
-    kind: str                  # "meteor" or "nonmeteor"
-    peak: float                # Meteor: constant 0.25–1x; nonmeteor: plateau 1–64x
+    kind: str                  # "meteor", "buffer" or "nonmeteor"
+    peak: float                # Protected: constant 0.25–1x; nonmeteor: plateau 1–64x
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass
+class RetimingInterval(VideoInterval):
+    """An effective clip with an identity in the original source partition."""
+    anchor: tuple[int, int] | None = None
+    buffer_side: str | None = None
+    transition_seconds: float | None = None
+    transition_curve: str | None = None
+    speed_curve: tuple[tuple[float, float], ...] | None = None
+    inherited_peak: float | None = None
+
+    def to_dict(self) -> dict:
+        value = {"start": self.start, "end": self.end, "kind": self.kind, "peak": self.peak}
+        if self.transition_seconds is not None:
+            value["transition_seconds"] = self.transition_seconds
+        if self.transition_curve is not None:
+            value["transition_curve"] = self.transition_curve
+        if self.speed_curve is not None:
+            value["speed_curve"] = self.speed_curve
+        return value
 
 
 def merge_meteor_ranges(ranges: list[tuple[int, int]], frame_count: int, fps: float) -> list[tuple[int, int]]:
@@ -42,7 +68,8 @@ def _group_gap(fps: float, gap_seconds: float) -> float:
 
 
 def group_visible_candidates(candidates: list[dict], visible_indices: list[int], fps: float,
-                             merge_enabled: bool, gap_seconds: float) -> list[dict]:
+                             merge_enabled: bool, gap_seconds: float, *,
+                             width: int = 960, height: int = 540) -> list[dict]:
     """Group only visible cards by source time; never change candidate decisions.
 
     Each result has members (original candidate indexes), a half-open source
@@ -69,18 +96,20 @@ def group_visible_candidates(candidates: list[dict], visible_indices: list[int],
     ordered.sort(key=lambda row: (row[0], row[1], row[2]))
     # A source-pixel-confirmed trajectory is one review card even with the
     # ordinary nearby-time merge switch off.  Other nearby tracks stay apart.
-    by_trajectory: dict[str, list[tuple[int, int, int]]] = {}
+    from video_metrics import resolved_trajectory_ids
+
+    identities = resolved_trajectory_ids(candidates, width, height)
+    by_trajectory: dict[tuple[str, int], list[tuple[int, int, int]]] = {}
     for row in ordered:
-        group_id = candidates[row[2]].get("trajectory_group_id")
+        group_id = identities.get(row[2])
         if group_id is not None:
-            by_trajectory.setdefault(str(group_id), []).append(row)
+            by_trajectory.setdefault(group_id, []).append(row)
     atoms = []
     consumed: set[int] = set()
     for start, end, index in ordered:
         if index in consumed:
             continue
-        group_id = candidates[index].get("trajectory_group_id")
-        members = by_trajectory.get(str(group_id), []) if group_id is not None else []
+        members = by_trajectory.get(identities.get(index), [])
         if len(members) >= 2:
             members.sort(key=lambda row: (row[0], row[1], row[2]))
             consumed.update(row[2] for row in members)
@@ -171,16 +200,76 @@ def partition_intervals(ranges: list[tuple[int, int]], frame_count: int, fps: fl
     return result
 
 
+def add_meteor_buffers(intervals: list[VideoInterval], frame_count: int, fps: float,
+                       seconds: float = DEFAULT_METEOR_BUFFER_SECONDS, short_gap_seconds: float = 0.,
+                       overrides: dict[tuple[str, int], int] | None = None,
+                       *, include_anchors: bool = False,
+                       selected_overrides: dict[tuple[str, int], int] | None = None) -> list[VideoInterval]:
+    """Carve constant-speed protection out of gaps while retaining meteor bounds."""
+    validate_intervals(intervals, frame_count)
+    _group_gap(fps, seconds)
+    _group_gap(fps, short_gap_seconds)
+    requested = round(seconds * fps)
+    overrides = overrides or {}
+    selected_overrides = selected_overrides or {}
+    result = []
+
+    def piece(start, end, kind, peak, anchor, side=None):
+        if include_anchors:
+            return RetimingInterval(start, end, kind, peak, anchor, side)
+        return VideoInterval(start, end, kind, peak)
+
+    for index, item in enumerate(intervals):
+        anchor = (item.start, item.end)
+        if item.kind != "nonmeteor":
+            result.append(piece(item.start, item.end, item.kind, item.peak, anchor) if include_anchors else item)
+            continue
+        left = index > 0 and intervals[index - 1].kind == "meteor"
+        right = index + 1 < len(intervals) and intervals[index + 1].kind == "meteor"
+        span = item.end - item.start
+        before = overrides.get(("after", item.start), requested) if left else 0
+        after = overrides.get(("before", item.end), requested) if right else 0
+        short_gap = left and right and span / fps < short_gap_seconds
+        if before + after > span or short_gap:
+            share = before / (before + after) if before + after else .5
+            before = min(span - 1, max(1, round(span * share))) if span > 1 and before and after else round(span * share)
+            after = span - before
+        left_request = selected_overrides.get(("after", item.start)) if left else None
+        right_request = selected_overrides.get(("before", item.end)) if right else None
+        if left_request is not None and right_request is not None:
+            before, after = left_request, right_request
+            if before + after > span:
+                before = round(span * before / (before + after))
+                if span > 1 and left_request and right_request:
+                    before = min(span - 1, max(1, before))
+                after = span - before
+        elif left_request is not None:
+            before = min(left_request, span - after)
+        elif right_request is not None:
+            after = min(right_request, span - before)
+        first, last = item.start + before, item.end - after
+        if before:
+            result.append(piece(item.start, first, "buffer", 1.0, anchor, "after"))
+        if first < last:
+            result.append(piece(first, last, "nonmeteor", item.peak, anchor))
+        if after:
+            result.append(piece(last, item.end, "buffer", 1.0, anchor, "before"))
+    validate_intervals(result, frame_count)
+    return result
+
+
 def validate_intervals(intervals: list[VideoInterval], frame_count: int) -> None:
     if not intervals or intervals[0].start != 0 or intervals[-1].end != frame_count:
         raise ValueError("变速区间必须覆盖完整源视频")
     for index, item in enumerate(intervals):
-        if item.kind not in {"meteor", "nonmeteor"} or item.start >= item.end:
+        if item.kind not in {"meteor", "buffer", "nonmeteor"} or item.start >= item.end:
             raise ValueError("变速区间类型或边界无效")
         if not math.isfinite(item.peak):
             raise ValueError("播放倍率必须是有限数")
         if item.kind == "meteor" and not .25 <= item.peak <= 1.0:
             raise ValueError("流星区间只能设置 0.25–1 倍恒速")
+        if item.kind == "buffer" and not .25 <= item.peak <= 1.0:
+            raise ValueError("缓冲区间只能设置 0.25–1 倍恒速")
         if item.kind == "nonmeteor" and not 1.0 <= item.peak <= 64.0:
             raise ValueError("非流星最高倍速必须在 1–64 倍之间")
         if index and item.start != intervals[index - 1].end:
@@ -205,17 +294,54 @@ def move_boundary(intervals: list[VideoInterval], left_index: int, frame: int) -
     left.end = right.start = boundary
 
 
-def speed_at(position: float, peak: float, transition_fraction: float = .5) -> float:
+TRANSITION_CURVES = ("smooth", "linear")
+SPEED_CURVE_PRESETS = {
+    "original": ((0., 1.), (1., 1.)),
+    "smooth_fast": ((0., 1.), (.06, 1.5), (.16, 4.), (.28, 8.),
+                    (.72, 8.), (.84, 4.), (.94, 1.5), (1., 1.)),
+    "quick_fast": ((0., 1.), (.05, 8.), (.95, 8.), (1., 1.)),
+    "slow_fast": ((0., 1.), (.18, 1.), (.38, 2.), (.62, 8.), (.88, 8.), (.97, 3.), (1., 1.)),
+    "fast_slow": ((0., 1.), (.03, 3.), (.12, 8.), (.38, 8.), (.62, 2.), (.82, 1.), (1., 1.)),
+}
+SPEED_CURVE_PRESETS.update({
+    f"{name}_40": tuple((position, 1. + (speed - 1.) * (DEFAULT_LIVE_BACKGROUND_SPEED - 1.) / 7.)
+                        for position, speed in SPEED_CURVE_PRESETS[name])
+    for name in ("smooth_fast", "quick_fast", "slow_fast", "fast_slow")
+})
+
+
+def normalize_speed_curve(points):
+    """Validate source-time knots and a strictly positive playback speed."""
+    if not isinstance(points, (list, tuple)) or not 2 <= len(points) <= 32:
+        raise ValueError("非流星段速度曲线需要 2–32 个控制点")
+    normalized = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError("速度控制点需要位置与倍速")
+        x, speed = point
+        if type(x) not in (float, int) or type(speed) not in (float, int) or not 0 <= x <= 1 or not 1 <= speed <= 64:
+            raise ValueError("速度控制点需要 0–1 的位置和 1–64 倍的速度")
+        if normalized and x <= normalized[-1][0]:
+            raise ValueError("速度控制点必须按源片时间严格递增")
+        normalized.append((float(x), float(speed)))
+    if normalized[0][0] != 0. or normalized[-1][0] != 1.:
+        raise ValueError("速度曲线必须包含非流星段的起点与终点")
+    return tuple(normalized)
+
+
+def speed_at(position: float, peak: float, transition_fraction: float = .5,
+             transition_curve: str = "smooth") -> float:
     """Smooth 1x→peak, constant middle, smooth peak→1x in source time."""
     t = max(0.0, min(1.0, position))
     fraction = max(0.0, min(.5, transition_fraction))
-    if fraction == 0:
+    if transition_curve not in TRANSITION_CURVES:
+        raise ValueError("过渡曲线无效")
+    if fraction == 0 or fraction <= t <= 1.0 - fraction:
         return peak
-    if t < fraction:
-        return 1.0 + (peak - 1.0) * (1.0 - math.cos(math.pi * t / fraction)) * .5
-    if t > 1.0 - fraction:
-        return 1.0 + (peak - 1.0) * (1.0 - math.cos(math.pi * (1.0 - t) / fraction)) * .5
-    return peak
+    progress = min(t, 1.0 - t) / fraction
+    if transition_curve == "smooth":
+        progress = (1.0 - math.cos(math.pi * progress)) * .5
+    return 1.0 + (peak - 1.0) * progress
 
 
 def _transition_frames(span: int, fps: float, transition_seconds: float) -> float:
@@ -226,53 +352,135 @@ def _transition_frames(span: int, fps: float, transition_seconds: float) -> floa
     return min(span / 2.0, transition_seconds * fps)
 
 
-def _ramp_timing(span: int, peak: float, ramp: float):
+@lru_cache(maxsize=128)
+def _unit_ramp(peak: float, curve: str, steps: int) -> tuple[np.ndarray, np.ndarray]:
+    positions = np.linspace(0.0, 1.0, steps + 1)
+    progress = (1.0 - np.cos(np.pi * positions)) * .5 if curve == "smooth" else positions
+    inverse = 1.0 / (1.0 + (peak - 1.0) * progress)
+    elapsed = np.r_[0.0, np.cumsum((inverse[1:] + inverse[:-1]) / (2 * steps))]
+    return positions, elapsed
+
+
+def _ramp_timing(span: int, peak: float, ramp: float, curve: str):
+    if curve not in TRANSITION_CURVES:
+        raise ValueError("过渡曲线无效")
     if peak == 1.0 or ramp == 0:
         return None, None, 0.0, span / peak
-    steps = max(128, math.ceil(ramp * 8))
-    x = np.linspace(0.0, ramp, steps + 1)
-    inverse = 1.0 / (1.0 + (peak - 1.0) * .5 * (1.0 - np.cos(np.pi * x / ramp)))
-    elapsed = np.r_[0.0, np.cumsum((inverse[1:] + inverse[:-1]) * np.diff(x) * .5)]
-    ramp_time = float(elapsed[-1])
+    # Use shared normalized lookup tables so many tiny gaps and long high-fps
+    # transitions have bounded setup cost independent of the source length.
+    steps = max(128, min(4096, 2 ** math.ceil(math.log2(ramp * 8))))
+    x, elapsed = _unit_ramp(peak, curve, steps)
+    ramp_time = float(elapsed[-1]) * ramp
     return x, elapsed, ramp_time, 2 * ramp_time + (span - 2 * ramp) / peak
 
 
-def interval_output_frames(item: VideoInterval, fps: float, transition_seconds: float = 1.0) -> int:
-    """The exact output-frame count used by source_positions for one interval."""
+def interval_transition(item: VideoInterval, seconds: float, curve: str) -> tuple[float, str]:
+    """Read an interval's overrides, falling back to the project's defaults."""
+    local_seconds = getattr(item, "transition_seconds", None)
+    local_curve = getattr(item, "transition_curve", None)
+    return seconds if local_seconds is None else local_seconds, curve if local_curve is None else local_curve
+
+
+def interval_speed_curve(item, fps, transition_seconds=1., transition_curve="smooth", *, inherited=False):
+    """Expose the explicit knots or project the original ramp for editing."""
+    points = getattr(item, "speed_curve", None)
+    if points is not None and not inherited:
+        return normalize_speed_curve(points)
+    seconds, curve = interval_transition(item, transition_seconds, transition_curve)
     span = item.end - item.start
-    ramp = _transition_frames(span, fps, transition_seconds) if item.kind == "nonmeteor" else 0.0
-    _, _, _, elapsed = _ramp_timing(span, item.peak, ramp)
+    fraction = _transition_frames(span, fps, seconds) / span
+    peak = getattr(item, "inherited_peak", None) or item.peak
+    if fraction == 0. or peak == 1.:
+        return (0., peak), (1., peak)
+    fractions = (0., .25, .5, .75, 1.) if curve == "smooth" else (0., 1.)
+    knots = {fraction * index for index in fractions}
+    knots |= {1. - x for x in knots}
+    return tuple((x, speed_at(x, peak, fraction, curve)) for x in sorted(knots))
+
+
+@lru_cache(maxsize=128)
+def _speed_curve_clock(points):
+    xs, rates = np.asarray(points, dtype=np.float64).T
+    width = np.diff(xs)
+    relative_change = np.diff(rates) / rates[:-1]
+    log_change = np.log1p(relative_change)
+    integral = np.divide(log_change, relative_change, out=np.ones_like(width),
+                         where=relative_change != 0.)
+    elapsed = np.r_[0., np.cumsum(width * integral / rates[:-1])]
+    return xs, width, elapsed, log_change
+
+
+def _speed_curve_offsets(clock, elapsed_frames, span):
+    xs, width, elapsed, log_change = clock
+    elapsed_normalized = elapsed_frames / span
+    part = np.minimum(len(elapsed) - 2, np.searchsorted(elapsed[1:], elapsed_normalized, side="right"))
+    delta = elapsed_normalized - elapsed[part]
+    duration = elapsed[part + 1] - elapsed[part]
+    progress = np.divide(delta, duration, out=np.zeros_like(delta), where=duration > 0.)
+    np.clip(progress, 0., 1., out=progress)
+    change = log_change[part]
+    normalized = np.divide(np.expm1(progress * change), np.expm1(change), out=progress, where=change != 0.)
+    return span * (xs[part] + width[part] * normalized)
+
+
+def _interval_timing(item, fps, transition_seconds, transition_curve):
+    span = item.end - item.start
+    seconds, curve = interval_transition(item, transition_seconds, transition_curve)
+    ramp = _transition_frames(span, fps, seconds) if item.kind == "nonmeteor" else 0.0
+    x, ramp_elapsed, ramp_time, elapsed = _ramp_timing(span, item.peak, ramp, curve)
+    return ramp, x, ramp_elapsed, ramp_time, elapsed
+
+
+def interval_output_frames(item: VideoInterval, fps: float, transition_seconds: float = 1.0,
+                           transition_curve: str = "smooth") -> int:
+    """The exact output-frame count used by source_positions for one interval."""
+    curve = getattr(item, "speed_curve", None)
+    if curve is not None:
+        if item.kind != "nonmeteor":
+            raise ValueError("可调速度曲线只适用于非流星段")
+        elapsed = _speed_curve_clock(normalize_speed_curve(curve))[2][-1] * (item.end - item.start)
+        return max(1, round(float(elapsed)))
+    *_, elapsed = _interval_timing(item, fps, transition_seconds, transition_curve)
     return max(1, round(elapsed))
 
 
 def source_positions(intervals: list[VideoInterval], frame_count: int, fps: float,
-                     transition_seconds: float = 1.0) -> np.ndarray:
+                     transition_seconds: float = 1.0, transition_curve: str = "smooth") -> np.ndarray:
     """Integrate reciprocal speed; sample at constant output frame cadence."""
     validate_intervals(intervals, frame_count)
-    positions: list[np.ndarray] = []
-    for item in intervals:
+    counts = [interval_output_frames(item, fps, transition_seconds, transition_curve)
+              for item in intervals]
+    positions = np.empty(sum(counts), dtype=np.float64)
+    cursor = 0
+    for item, count in zip(intervals, counts):
         span = item.end - item.start
-        ramp = _transition_frames(span, fps, transition_seconds) if item.kind == "nonmeteor" else 0.0
-        x, ramp_elapsed, ramp_time, elapsed = _ramp_timing(span, item.peak, ramp)
-        count = max(1, round(elapsed))
-        output_time = np.arange(count, dtype=np.float64)
-        if item.kind == "meteor":
-            # Integer source indexes repeat frames for slow motion. This
-            # preserves every original meteor frame and never blends it away.
-            offsets = np.minimum(span - 1, np.floor(output_time * item.peak))
-        elif ramp == 0 or item.peak == 1.0:
-            offsets = output_time * item.peak
-        else:
+        curve = getattr(item, "speed_curve", None)
+        clock = _speed_curve_clock(normalize_speed_curve(curve)) if curve is not None else None
+        if clock is None:
+            ramp, x, ramp_elapsed, ramp_time, elapsed = _interval_timing(item, fps, transition_seconds, transition_curve)
             plateau_end = ramp_time + (span - 2 * ramp) / item.peak
-            offsets = np.empty(count, dtype=np.float64)
-            before = output_time < ramp_time
-            after = output_time > plateau_end
-            middle = ~(before | after)
-            offsets[before] = np.interp(output_time[before], ramp_elapsed, x)
-            offsets[middle] = ramp + (output_time[middle] - ramp_time) * item.peak
-            offsets[after] = span - np.interp(elapsed - output_time[after], ramp_elapsed, x)
-        positions.append(item.start + offsets)
-    return np.concatenate(positions)
+        protected = item.kind != "nonmeteor"
+        sample_speed = span / count if protected and (count - 1) * item.peak < span - 1 else item.peak
+        for first in range(0, count, 262_144):
+            stop = min(count, first + 262_144)
+            output_time = np.arange(first, stop, dtype=np.float64)
+            offsets = _speed_curve_offsets(clock, output_time, span) if clock is not None else output_time * sample_speed
+            if protected:
+                # Repeat complete protected source frames, including the last
+                # frame when a near-1x rate rounds down on a short interval.
+                np.floor(offsets, out=offsets)
+                np.minimum(span - 1, offsets, out=offsets)
+            elif clock is None and x is not None:
+                before = output_time < ramp_time
+                after = output_time > plateau_end
+                middle = ~(before | after)
+                offsets[before] = ramp * np.interp(output_time[before] / ramp, ramp_elapsed, x)
+                offsets[middle] = ramp + (output_time[middle] - ramp_time) * item.peak
+                offsets[after] = span - ramp * np.interp((elapsed - output_time[after]) / ramp,
+                                                         ramp_elapsed, x)
+            positions[cursor + first:cursor + stop] = item.start + offsets
+        cursor += count
+    return positions
 
 
 def ranges_from_events(events: list, frame_count: int, fps: float) -> list[VideoInterval]:

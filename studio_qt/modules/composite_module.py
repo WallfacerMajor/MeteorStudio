@@ -38,6 +38,7 @@ from studio_qt.modules.panorama_editor import (
     snap_star, source_dimensions, track_in_canvas,
 )
 from studio_qt.modules.workflow_widgets import InspectorFooter
+from studio_qt.photo_workflow_inputs import developed_base
 from studio_qt.shortcuts import shortcut_text
 from studio_qt.widgets.photo_canvas import PhotoCanvas, photo_image
 from studio_qt.widgets.parameter_slider import ParameterSlider
@@ -743,13 +744,15 @@ class CompositeModule(QWidget):
         self.base_name = QLabel()
         self.base_name.setWordWrap(True)
         self.output.add("", self.base_name)
-        self.output.add("", _push("更换底图…", "compositeReplaceBase", self._choose_bases))
+        self.replace_base_button = _push("更换底图…", "compositeReplaceBase", self._choose_bases)
+        self.output.add("", self.replace_base_button)
         self.base_folder_button = _push("选择同名底图文件夹…", "compositeBaseFolder", self._choose_base_folder)
         self.output.add("", self.base_folder_button)
         self.output.add("", _push("添加流星照片…", "compositeAddSources", self._add_sources))
         self.choose_original_button = _push("选择原始素材…", "compositeChooseOriginal", self._choose_original)
         self.output.add("", self.choose_original_button)
-        self.panorama_settings.add("", _push("选择银拱底图…", "compositeChoosePanorama", self._choose_bases))
+        self.choose_panorama_button = _push("选择银拱底图…", "compositeChoosePanorama", self._choose_bases)
+        self.panorama_settings.add("", self.choose_panorama_button)
         self.panorama_pts_button = _push("关联 PTGui 工程…", "compositeChoosePts", self._choose_pts)
         self.panorama_settings.add("", self.panorama_pts_button)
         self.generate_panorama_button = _push("从 PTGui 工程生成底图…", "panoramaGenerateBase", self._generate_panorama_base)
@@ -804,6 +807,9 @@ class CompositeModule(QWidget):
         accordion.setWidget(pane)
         side.addWidget(accordion, 1)
         footer = InspectorFooter()
+        self.workflow_align_button = _push("开始对齐", "workflowPanoramaStartAlignment", self._auto_align_panorama)
+        self.workflow_align_button.setToolTip(self.auto_panorama_button.toolTip())
+        footer.add_button(self.workflow_align_button, primary=True)
         self.export_button = _push("导出合成", "compositeExport", self._open_export)
         footer.add_button(self.export_button, primary=True)
         side.addWidget(footer)
@@ -885,6 +891,9 @@ class CompositeModule(QWidget):
         self.set_view("material")
 
     def _choose_bases(self):
+        if self._workflow_uses_developed_base():
+            self._status("请在「底片 · 暗房精修」更换工作流底片。")
+            return
         if self.mode != "separate":
             panorama = self.mode == "panorama"
             title = "选择银拱底图" if panorama else "选择干净底图"
@@ -1026,9 +1035,12 @@ class CompositeModule(QWidget):
         elif isinstance(value, Exception):
             self._render_error(value)
         elif arguments is None:
-            self.set_base_paths(value["base_path"])
             width, height = value["base_size"]
-            self._status(f"已设为 16 位银拱底图 · {width} × {height}")
+            if self._workflow_uses_developed_base():
+                self._status(f"已生成 16 位银拱 TIFF · {width} × {height} · {value['base_path']}")
+            else:
+                self.set_base_paths(value["base_path"])
+                self._status(f"已设为 16 位银拱底图 · {width} × {height}")
         else:
             targets, placements = arguments
             by_id = {layer.id: layer for layer in self.layers}
@@ -1118,6 +1130,41 @@ class CompositeModule(QWidget):
         confirmed = next((layer.source for layer in self.layers if layer.primary.auto_score is not None), "")
         if confirmed and not any(layer.source == self.current_path for layer in self.layers):
             self.select_photo(confirmed)
+
+    def import_workflow_panorama(self, items, base):
+        path, size = developed_base(base, "panorama")
+        panorama_info(path)
+        before = self._edit_snapshot()
+        self._remember_handoff_sizes(items, path, size)
+        self.cancel_detection(notify=False)
+        if self.mode != "panorama" or self.base_paths != [path]:
+            self.cancel_panorama_job()
+            self._clear_panorama_geometry()
+            self.panorama_replacements = {}
+            self.panorama_pts = ""
+            self.layers = []
+            self.originals = {}
+            self.proposals = {}
+            self._selected = set()
+        if base.get("pts_path"):
+            pts = Path(base["pts_path"]).resolve()
+            if pts.suffix.lower() == ".pts" and pts.is_file():
+                self.panorama_pts = str(pts)
+        self.mode = "panorama"
+        self.base_paths = [path]
+        self.view = "blend"
+        tracks = {item["path"]: item.get("tracks", []) for item in items}
+        confirmed = {}
+        for original, segments in tracks.items():
+            source = str(Path(original).resolve())
+            if segments:
+                dimensions = self._handoff_sizes.get(source) or image_info(Path(source))[:2]
+                confirmed[source] = {self._normalized_points(track, *dimensions) for track in segments}
+        self.layers = [layer for layer in self.layers if tuple(map(tuple, layer.primary.points))
+                       in confirmed.get(layer.source, ())]
+        self._selected.intersection_update(layer.id for layer in self.layers)
+        self.set_sources(tracks, tracks, before=before)
+        self._status(f"已带入 {len(self.layers)} 颗银拱流星，可自动对齐星点或配对锚星。")
     def _remember_handoff_sizes(self, items, base_path, base_size):
         self._handoff_preview = bool(base_size or any(item.get("width") for item in items))
         for item in items:
@@ -1128,13 +1175,20 @@ class CompositeModule(QWidget):
         if base_path and base_size and all(base_size):
             self._handoff_sizes[str(Path(base_path).resolve())] = tuple(base_size)
 
-    def import_alignment(self, items, base_path=None, base_size=None):
+    def import_workflow_aligned(self, items, base):
+        path, size = developed_base(base, "single")
+        return self.import_alignment(items, path, size, workflow=True)
+
+    def import_alignment(self, items, base_path=None, base_size=None, *, workflow=False):
         before = self._edit_snapshot()
         self._remember_handoff_sizes(items, base_path, base_size)
         sources, originals, incoming = [], {}, []
         for item in items:
             original = str(Path(item["path"]).resolve())
             aligned = item.get("aligned_path")
+            if workflow and (item.get("aligned_offset_xy") is not None or
+                             (item.get("aligned_width"), item.get("aligned_height")) != base_size):
+                aligned = None
             path = str(Path(aligned).resolve()) if aligned else original
             if path not in self._paths([path]):
                 continue
@@ -1150,6 +1204,11 @@ class CompositeModule(QWidget):
             for index, segment in enumerate(raw_segments):
                 raw_points = self._normalized_points(segment, *raw_size)
                 projected = aligned_segments[index] if aligned and index < len(aligned_segments) else None
+                if workflow and projected is not None:
+                    start, end = (tuple(round(max(-100000000, min(100000000, value))) for value in point)
+                                  for point in (projected[:2], projected[2:]))
+                    if start == end or not cv2.clipLine((0, 0, *aligned_size), start, end)[0]:
+                        projected = None
                 aligned_points = self._normalized_points(projected, *aligned_size) if projected is not None else ()
                 points = aligned_points or raw_points
                 mode = "aligned" if aligned_points else "original"
@@ -1157,9 +1216,18 @@ class CompositeModule(QWidget):
                 width, height = aligned_size if aligned_points else raw_size
                 stroke, = alignment_tracks_to_strokes([record], width, height, mode)
                 layer = MeteorLayer.create(path, replace(stroke, locked=False))
+                pending = not aligned_points or (workflow and item.get("alignment_status") != "已对齐")
                 incoming.append(replace(layer, original_points=raw_points, aligned_points=aligned_points,
-                                        alignment_pending=not bool(aligned_points)))
+                                        alignment_pending=bool(pending), visible=not (workflow and pending)))
         self.cancel_detection(notify=False)
+        if workflow:
+            self.cancel_panorama_job()
+            self._clear_panorama_geometry()
+            self.panorama_replacements = {}
+            self.panorama_pts = ""
+            self.mode = "combined"
+            self.sources, self.originals, self.layers, self.proposals = [], {}, [], {}
+            self.current_path = ""
         self.sources = list(dict.fromkeys([*self.sources, *sources]))
         self.originals.update(originals)
         known = {(layer.source, layer.original_points or tuple(map(tuple, layer.primary.points))) for layer in self.layers}
@@ -1182,7 +1250,8 @@ class CompositeModule(QWidget):
         self._reset_preview()
         self._refresh()
         pending = sum(layer.alignment_pending for layer in imported)
-        self._status(f"已带入 {len(sources)} 张素材、{len(imported)} 颗流星 · {pending} 颗使用待复核原片")
+        review = f"{pending} 颗待处理，暂未参与合成" if workflow else f"{pending} 颗使用待复核原片"
+        self._status(f"已带入 {len(sources)} 张素材、{len(imported)} 颗流星 · {review}")
 
     @staticmethod
     def _normalized_points(track, width, height):
@@ -1262,8 +1331,16 @@ class CompositeModule(QWidget):
     def set_mode(self, mode):
         self.output_mode.setCurrentIndex(_MODES.index(mode))
 
+    def _workflow_uses_developed_base(self):
+        workflow = getattr(self.window_api, "photo_workflow", None)
+        path = (workflow or {}).get("base", {}).get("developed_path")
+        return bool(path and len(self.base_paths) == 1 and Path(self.base_paths[0]) == Path(path))
+
     def _mode_changed(self, index):
         if index < 0 or self._syncing:
+            return
+        if self._workflow_uses_developed_base():
+            self._refresh(rebuild_image=False)
             return
         mode = _MODES[index]
         if self.mode == mode:
@@ -1589,8 +1666,10 @@ class CompositeModule(QWidget):
         self.restore_source.setEnabled(bool(sources & self.panorama_replacements.keys())
                                        and self._replacement_job is None)
         self.generate_panorama_button.setEnabled(bool(self.panorama_pts) and self._panorama_job is None)
-        self.auto_panorama_button.setEnabled(self.mode == "panorama" and self._panorama_job is None
-                                             and bool(self._base_path() and self._auto_targets()))
+        can_align = self.mode == "panorama" and self._panorama_job is None and bool(
+            self._base_path() and self._auto_targets())
+        for action in (self.auto_panorama_button, self.workflow_align_button):
+            action.setEnabled(can_align)
 
     def _confirm_target_visible(self):
         visible = self._selected & self._panorama_tracks().keys()
@@ -2251,9 +2330,15 @@ class CompositeModule(QWidget):
                     control.style().polish(control)
             if not self.canvas.image_size[0]:
                 self.zoom_label.setText("—")
+            workflow_base = self._workflow_uses_developed_base()
             for control in (self.empty_mode, self.output_mode):
                 control.setCurrentIndex(_MODES.index(self.mode))
+                control.setEnabled(not workflow_base)
             panorama = self.mode == "panorama"
+            self.auto_panorama_button.setVisible(not workflow_base)
+            self.workflow_align_button.setVisible(panorama and workflow_base)
+            self.replace_base_button.setVisible(not workflow_base)
+            self.choose_panorama_button.setVisible(not workflow_base)
             anchoring = self.tool == "anchor"
             self.canvas_stack.setCurrentIndex(int(anchoring))
             self.canvas_options.setVisible(not anchoring)
@@ -2346,7 +2431,8 @@ class CompositeModule(QWidget):
                 row.addWidget(button)
             name = Path(layer.source).stem
             source = "原始" if layer.primary.source_mode == "original" else "素材"
-            source = "待复查原片" if layer.alignment_pending else source
+            if layer.alignment_pending:
+                source = "对齐待复查" if layer.aligned_points else "待复查原片"
             if self.mode == "panorama":
                 placement = self.panorama_placements.get(layer.source)
                 auto = self.panorama_automatic.get(layer.id, {})
@@ -2470,7 +2556,7 @@ class CompositeModule(QWidget):
             self.source_toggle.setToolTip("切换所选流星的像素来源。原片在「底图与输出模式」选择。")
         if selected and all(item.alignment_pending for item in chosen if not item.locked):
             self.source_toggle.setEnabled(False)
-            self.source_toggle.setToolTip("这颗流星使用待复查原片，可在融合画面中移动到合适位置。")
+            self.source_toggle.setToolTip("待复查流星可显示图层后，在融合画面中手动调整位置。")
 
     @staticmethod
     def _effective(stroke, name, default):

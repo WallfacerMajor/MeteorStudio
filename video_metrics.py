@@ -224,6 +224,73 @@ def _same_trajectory(first, second, width: int, height: int, *, overlap_only=Fal
             (endpoint_gap <= 20*width/960 and overlap >= -12*width/960))
 
 
+def shared_head_match(first, second, width: int) -> bool | None:
+    """Compare actual simultaneous heads in a common analysis coordinate system."""
+    def positions(event):
+        lifecycle = _get(event, 'track_lifecycle') or {}
+        scale = 960. / max(1., _number(lifecycle.get('analysis_width'), width))
+        return {int(frame): (float(x) * scale, float(y) * scale)
+                for frame, x, y in lifecycle.get('head_observations') or ()}
+
+    left, right = positions(first), positions(second)
+    frames = left.keys() & right.keys()
+    if len(frames) < 3:
+        return None
+    differences = sorted(math.dist(left[frame], right[frame]) for frame in frames)
+    return differences[math.ceil(.8 * len(differences)) - 1] <= 1.25
+
+
+def distinct_trajectory(first, second, width: int, height: int) -> bool:
+    """Veto identity when measured heads or fitted paths resolve two trajectories."""
+    witnessed = shared_head_match(first, second, width)
+    if witnessed is not None:
+        return not witnessed
+    lines_a, lines_b = _get(first, 'lines'), _get(second, 'lines')
+    if not lines_a or not lines_b:
+        return False
+    aspect = 960. * height / max(1., width)
+    def fitted(lines):
+        return max((tuple(line[:4]) for line in lines if len(line) >= 4), default=None,
+                   key=lambda line: math.hypot((line[2] - line[0]) * 960., (line[3] - line[1]) * aspect))
+
+    points_a, points_b = fitted(lines_a), fitted(lines_b)
+    if points_a is None or points_b is None:
+        return False
+    ax, ay, bx, by = (value * scale for value, scale in zip(points_a, (960., aspect, 960., aspect)))
+    cx, cy, dx, dy = (value * scale for value, scale in zip(points_b, (960., aspect, 960., aspect)))
+    av, bv = (bx - ax, by - ay), (dx - cx, dy - cy)
+    length_a, length_b = math.hypot(*av), math.hypot(*bv)
+    if min(length_a, length_b) < 3.:
+        return False
+    ax_unit, ay_unit = av[0] / length_a, av[1] / length_a
+    angle_sine = abs(ax_unit * bv[1] - ay_unit * bv[0]) / length_b
+    if angle_sine > .22:
+        return True
+    middle_cross = abs(((cx + dx) / 2 - ax) * ay_unit - ((cy + dy) / 2 - ay) * ax_unit)
+    return middle_cross > 2.25 + angle_sine * length_b * .3
+
+
+def resolved_trajectory_ids(rows: list[dict], width: int = 960, height: int = 540) -> dict[int, tuple[str, int]]:
+    """Split geometrically incompatible members of legacy automatic groups on read."""
+    groups: dict[str, list[list[int]]] = {}
+    resolved = {}
+    for index, row in enumerate(rows):
+        group_id = row.get('trajectory_group_id')
+        if not group_id:
+            continue
+        label = str(group_id)
+        clusters = groups.setdefault(label, [])
+        match = next((cluster for cluster in clusters
+                      if not label.startswith('r39:') or
+                      not any(distinct_trajectory(rows[peer], row, width, height) for peer in cluster)), None)
+        if match is None:
+            match = []
+            clusters.append(match)
+        match.append(index)
+        resolved[index] = (label, match[0])
+    return resolved
+
+
 def overlapping_trajectory(first, second, width: int, height: int) -> bool:
     """Require a shared flight interval and a substantial common line segment."""
     def interval(event):
@@ -235,7 +302,8 @@ def overlapping_trajectory(first, second, width: int, height: int) -> bool:
     a, b = interval(first), interval(second)
     overlap = min(a[1], b[1])-max(a[0], b[0])+1
     min_span = min(a[1]-a[0]+1, b[1]-b[0]+1)
-    return overlap >= .6*min_span and _same_trajectory(first, second, width, height, overlap_only=True)
+    return (overlap >= .6*min_span and not distinct_trajectory(first, second, width, height) and
+            _same_trajectory(first, second, width, height, overlap_only=True))
 
 
 def lower_duplicate_review_priority(events, info) -> None:
@@ -266,7 +334,8 @@ def lower_duplicate_review_priority(events, info) -> None:
             second = events[second_index]
             if _number(_get(second, 'frame'))-frame > fps:
                 break
-            if _same_trajectory(first, second, width, height):
+            if (not distinct_trajectory(first, second, width, height) and
+                    _same_trajectory(first, second, width, height)):
                 parent[root(second_index)] = root(first_index)
     groups = {}
     for index in order:

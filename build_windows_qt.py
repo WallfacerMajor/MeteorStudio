@@ -13,12 +13,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from inference_runtime import local_directml
 
 
 ROOT = Path(__file__).resolve().parent
+APP_ICON_DIRECTORY = ROOT / "studio_qt" / "assets"
+APP_ICON_WINDOWS = APP_ICON_DIRECTORY / "meteorstudio.ico"
+APP_ICON_MACOS = APP_ICON_DIRECTORY / "meteorstudio.icns"
 LEGACY_INTERNAL = ROOT / "dist" / "MeteorStudio" / "_internal"
 PACKAGE_NAME = "MeteorStudio"
 HIDDEN_IMPORTS = (
@@ -48,6 +52,7 @@ PROJECT_DATA = (
     ("metdetpy_inference.py", "third_party_source"),
     ("studio_qt/widgets/checkmark.svg", "studio_qt/widgets"),
     ("studio_qt/widgets/chevron-down.svg", "studio_qt/widgets"),
+    ("studio_qt/assets/meteorstudio.png", "studio_qt/assets"),
 )
 
 
@@ -63,6 +68,7 @@ def _parse_args(argv):
     parser.add_argument("--ffprobe", type=Path, default=os.environ.get("METEOR_FFPROBE_PATH"),
                         help="Path to ffprobe.exe (METEOR_FFPROBE_PATH, default: beside ffmpeg.exe).")
     parser.add_argument("--check", action="store_true", help="Verify paths and PyInstaller availability only.")
+    parser.add_argument("--build-cache", type=Path, help="Keep PyInstaller work and analysis in this directory.")
     return parser.parse_args(argv)
 
 
@@ -71,7 +77,7 @@ def _validate(star_reduction, ffmpeg, ffprobe, target):
     if target == legacy or target.is_relative_to(legacy) or target.exists() or target.is_symlink():
         raise ValueError(f"Output already exists or is within the legacy package: {target}")
     sources = (star_reduction / "source" / name for name in ("COPYING", "app.py", "engine.py"))
-    required_files = (star_reduction / "StarReductionCompare.exe", *sources, ffmpeg, ffprobe,
+    required_files = (star_reduction / "StarReductionCompare.exe", *sources, ffmpeg, ffprobe, APP_ICON_WINDOWS,
                       ROOT / "run_studio_qt.py", ROOT / "windows.manifest", ROOT / "studio_qt" / "__init__.py")
     missing = [path for path in required_files if not path.is_file()]
     missing.extend(ROOT / source for source, _ in PROJECT_DATA if not (ROOT / source).exists())
@@ -141,7 +147,7 @@ def _drop_conda_icu(package, python_prefix):
 
 def _build_environment(stage, directml=None):
     bootstrap = stage / "bootstrap"
-    bootstrap.mkdir()
+    bootstrap.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "studio_qt" / "__init__.py", bootstrap / "sitecustomize.py")
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, (
@@ -165,16 +171,19 @@ def main(argv=None):
         return 0
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".qt-build-", dir=target.parent) as temporary:
+    cache = args.build_cache.expanduser().resolve() if args.build_cache else None
+    if cache is not None:
+        if cache.is_relative_to(target) or target.is_relative_to(cache):
+            raise ValueError("The build cache and installed package directory must be separate.")
+        cache.mkdir(parents=True, exist_ok=True)
+    stage_context = nullcontext(cache) if cache is not None else tempfile.TemporaryDirectory(
+        prefix=".qt-build-", dir=target.parent)
+    with stage_context as temporary:
         stage = Path(temporary)
         environment = _build_environment(stage, directml)
-        icon = ROOT / "build" / "app-icons" / "nightscape.ico"
-        if not icon.is_file():
-            from app_icon import build_icons
-
-            build_icons(stage / "icons")
-            icon = stage / "icons" / "nightscape.ico"
-        command = _arguments(stage, icon, star_reduction, ffmpeg, ffprobe, directml=bool(directml))
+        command = _arguments(stage, APP_ICON_WINDOWS, star_reduction, ffmpeg, ffprobe, directml=bool(directml))
+        if cache is not None:
+            command.remove("--clean")
         subprocess.run(command, cwd=ROOT, env=environment, check=True)
         package = stage / "dist" / PACKAGE_NAME
         executable = package / f"{PACKAGE_NAME}.exe"

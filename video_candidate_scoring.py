@@ -301,7 +301,7 @@ def rescore_candidate(candidate: dict, info, nearby_ground_count: int | None = N
             item["accepted"] = bool(candidate.get("accepted"))
         # A user-explicit ground review removal survives threshold changes and
         # project reload until the matching undo action clears this marker.
-        if item.get("ground_auto_removed_restore"):
+        if item.get("ground_auto_removed_restore") or item.get("ground_mask_excluded"):
             item["accepted"] = False
     return item
 
@@ -400,7 +400,8 @@ def _mark_overlapping_duplicates(rows: list[dict], info, threshold: int) -> None
         active.append(index)
 
 
-def candidate_meteor_ranges(candidates: list[dict], manual_ranges: list, info) -> list[tuple[int, int]]:
+def candidate_meteor_ranges(candidates: list[dict], manual_ranges: list, info, *,
+                            saved_group_ids: bool = False) -> list[tuple[int, int]]:
     """Return accepted source ranges plus confirmed same-trajectory bridges.
 
     A group bridge survives reload/threshold edits only while every original
@@ -412,11 +413,16 @@ def candidate_meteor_ranges(candidates: list[dict], manual_ranges: list, info) -
     ranges = [(int(start), int(end)) for start, end in manual_ranges]
     ranges.extend((int(item["frame"]), min(frame_count, int(item.get("last_frame", item["frame"])) + 1))
                   for item in candidates if item.get("accepted"))
-    groups: dict[str, list[dict]] = {}
-    for item in candidates:
-        group_id = item.get("trajectory_group_id")
-        if group_id is not None:
-            groups.setdefault(str(group_id), []).append(item)
+    from video_metrics import resolved_trajectory_ids
+
+    width = int(_number(_info_value(info, "width", 960), 960))
+    height = int(_number(_info_value(info, "height", 540), 540))
+    ids = ({index: (str(item["trajectory_group_id"]), 0) for index, item in enumerate(candidates)
+            if item.get("trajectory_group_id")} if saved_group_ids else
+           resolved_trajectory_ids(candidates, width, height))
+    groups: dict[tuple[str, int], list[dict]] = {}
+    for index, group_id in ids.items():
+        groups.setdefault(group_id, []).append(candidates[index])
     for members in groups.values():
         if len(members) < 2 or any(not item.get("accepted") or
                                    item.get("decision", "auto") != "auto"

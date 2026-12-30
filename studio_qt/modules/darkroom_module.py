@@ -27,6 +27,7 @@ from studio_qt.modules.darkroom_color import (area_preview, color_info, is_non_s
 from studio_qt.modules.darkroom_winter import WINTER_MODE, WinterPanel
 from studio_qt.modules.workflow_widgets import (PhotoPreview, WorkflowModule, button, discover_paths,
                                                 filter_for, label, read_photo, section, show_folder)
+from studio_qt.photo_workflow import workflow_signature
 from studio_qt.widgets.parameter_slider import ParameterSlider
 from studio_qt.widgets.photo_canvas import photo_image
 
@@ -676,8 +677,9 @@ class DarkroomModule(WorkflowModule):
             self.materials_header.setChecked(False)
         self.winter.run.setVisible(is_winter)
         self.winter.refresh()
-        self.export_button.setVisible(not is_winter)
-        self.handoff_button.setVisible(True)
+        independent = getattr(self.window_api, "photo_workflow", None) is None
+        self.export_button.setVisible(independent and not is_winter)
+        self.handoff_button.setVisible(independent)
         if is_winter:
             self.icc_warning.hide()
             self.convert_srgb.hide()
@@ -1274,6 +1276,71 @@ class DarkroomModule(WorkflowModule):
         self.window_api.show_progress("正在生成合成底图…", 0, 0, module=self)
         self._start_operation("handoff", work)
 
+    def can_workflow_base(self):
+        return (self.mode != 4 and self.can_export() and
+                (self.mode >= 3 or bool(self.current and Path(self.current).is_file()
+                                        and not self._color_blocked())))
+
+    @staticmethod
+    def _workflow_base_recipe(snapshot, kind):
+        mode = snapshot["mode"]
+        if mode in (0, 1):
+            paths = [snapshot["source"]]
+            settings = snapshot["white" if mode == 0 else "pollution"]
+        else:
+            paths = snapshot["inputs"]
+            settings = {2: snapshot.get("star"), 3: snapshot.get("stack"),
+                        WINTER_MODE: snapshot.get("state")}[mode]
+        return workflow_signature(kind, mode, settings, [_signature(path) for path in paths])
+
+    def send_workflow_base(self, kind, existing):
+        if self._handoff_running or not self.can_workflow_base():
+            return
+        try:
+            snapshot = self.export_snapshot()
+            recipe = self._workflow_base_recipe(snapshot, kind)
+        except (OSError, ValueError) as error:
+            self.window_api.show_error(f"无法准备精修底片：{error}", module=self)
+            return
+        if existing and existing.get("recipe") == recipe:
+            self.window_api.accept_photo_workflow_base(existing)
+            return
+        if snapshot["mode"] in (0, 1):
+            snapshot["inputs"] = [snapshot["source"]]
+        destination = self.window_api.photo_workflow_asset_directory()
+        generation = self._generation
+        self._handoff_running = True
+        self._refresh()
+        self.window_api.update_export_action()
+
+        def update(done, total, message):
+            self._signals.progress.emit((generation, done, total, message))
+
+        def work():
+            import tifffile
+            from meteor_composer_core import image_info
+
+            exported = self.export(snapshot, destination, {"tiff": True}, update)
+            directory = exported["directory"] if isinstance(exported, dict) else exported
+            path = self._exported_photo(directory, snapshot["mode"])
+            with tifffile.TiffFile(path) as tiff:
+                page = tiff.pages[0]
+                if page.dtype.name != "uint16":
+                    raise ValueError("精修底片必须是 16 位 TIFF。")
+                width, height = page.imagewidth, page.imagelength
+            original = snapshot.get("source") or next(iter(snapshot["inputs"]), "")
+            direct = kind == "single" and snapshot["mode"] in (0, 1, 2) and bool(original)
+            if direct:
+                try:
+                    direct = tuple(image_info(Path(original))[:2]) == (width, height)
+                except (OSError, ValueError):
+                    direct = False
+            return {"kind": kind, "developed_path": str(path), "source_path": str(original), "width": width,
+                    "height": height, "developed_direct": direct, "recipe": recipe}
+
+        self.window_api.show_progress("正在生成 16 位精修底片…", 0, 0, module=self)
+        self._start_operation("workflow_base", work)
+
     def _preview_star(self, source):
         from meteor_cli_star import star_preview
 
@@ -1457,6 +1524,22 @@ class DarkroomModule(WorkflowModule):
             self.window_api.show_status(f"已生成底图 · {Path(result).name}", module=self)
             self.window_api.set_composite_base(result)
             return
+        if kind == "workflow_base":
+            self._handoff_running = False
+            self._refresh()
+            self.window_api.update_export_action()
+            try:
+                snapshot = (self.winter.export_snapshot(background_only=True) if self.mode == WINTER_MODE
+                            else self.export_snapshot())
+                current = self._workflow_base_recipe(snapshot, result["kind"]) == result["recipe"]
+            except (OSError, ValueError, KeyError):
+                current = False
+            if current:
+                self.window_api.show_status("已生成 16 位精修底片", module=self)
+                self.window_api.accept_photo_workflow_base(result)
+            else:
+                self.window_api.show_status("暗房素材或设置已变化。请重新使用精修底片。", module=self)
+            return
         if isinstance(kind, tuple) and kind[0] == "srgb":
             self._install_converted_photo(kind[1], result)
             return
@@ -1544,9 +1627,10 @@ class DarkroomModule(WorkflowModule):
                 self.window_api.show_error(f"无法推荐取样点：{error}", details, module=self)
                 self._refresh()
             return
-        if kind == "handoff":
+        if kind in ("handoff", "workflow_base"):
             self._handoff_running = False
             self._refresh()
+            self.window_api.update_export_action()
             self.window_api.show_error(f"无法生成合成底图：{error}", details, module=self)
             return
         if isinstance(kind, tuple) and kind[0] == "srgb":

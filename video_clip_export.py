@@ -13,7 +13,7 @@ from typing import Callable
 from video_intervals import VideoInterval, validate_intervals
 from video_meteor_core import (ENCODING_QUALITIES, VideoInfo, ffmpeg_executable,
                                ffmpeg_subprocess_options, ffprobe_executable)
-from video_encoding import VideoEncoderError, h264_arguments, supports_nvenc
+from video_encoding import VideoEncoderError, h264_arguments, output_size_filters, supports_nvenc
 from video_keyframes import plan_keyframe_cuts, probe_json, source_streams
 
 
@@ -40,7 +40,7 @@ def clip_ranges(intervals: list[VideoInterval], info: VideoInfo,
 def selected_clip_ranges(raw_ranges: list[tuple[int, int]], info: VideoInfo,
                          before_seconds: float, after_seconds: float,
                          merge_nearby: bool = True, merge_gap_seconds: float = 1.0,
-                         collection: bool = False) -> list[tuple[int, int]]:
+                         collection: bool = False, *, keep_separate: bool = False) -> list[tuple[int, int]]:
     values = (before_seconds, after_seconds, merge_gap_seconds)
     if not all(math.isfinite(value) and value >= 0 for value in values):
         raise ValueError("保留秒数与合并间隔必须为非负有限值")
@@ -49,7 +49,7 @@ def selected_clip_ranges(raw_ranges: list[tuple[int, int]], info: VideoInfo,
     original = sorted((int(start), int(end)) for start, end in raw_ranges)
     combined: list[list[int]] = []
     for start, end in original:
-        if combined and (start <= combined[-1][1] or
+        if not keep_separate and combined and (start <= combined[-1][1] or
                          merge_nearby and (start - combined[-1][1]) / info.fps < merge_gap_seconds):
             combined[-1][1] = max(end, combined[-1][1])
         else:
@@ -94,15 +94,17 @@ def _run(command: list[str], progress: Callable[[float, str], None], percent: fl
 def _encode_range(ffmpeg: str, source: Path, target: Path, info: VideoInfo,
                   start: int, end: int, quality: str, progress: Callable[[float, str], None],
                   percent: float, message: str, cancel_event: Event | None = None, *,
-                  nvenc=False, color_args=()) -> None:
+                  nvenc=False, color_args=(), resolution=None, include_audio=True) -> None:
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", f"{start / info.fps:.9f}",
                "-i", str(source), "-t", f"{(end-start) / info.fps:.9f}",
-               "-map", "0:v:0", "-map", "0:a?", "-threads", "4", "-filter_threads", "2"]
-    if info.width % 2 or info.height % 2:
-        command += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+               "-map", "0:v:0", "-threads", "4", "-filter_threads", "2"]
+    filters = output_size_filters(info.width, info.height, resolution)
+    if filters:
+        command += ["-vf", ",".join(filters)]
     command += h264_arguments(quality, info.bitrate, nvenc, cpu_preset="fast")
     # AAC is accepted by MP4, including source videos with PCM audio.
-    command += [*color_args, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(target)]
+    command += ["-map", "0:a?", "-c:a", "aac", "-b:a", "256k"] if include_audio else ["-an"]
+    command += [*color_args, "-movflags", "+faststart", str(target)]
     try:
         _run(command, progress, percent, message, cancel_event)
     except BaseException:
@@ -113,8 +115,9 @@ def _encode_range(ffmpeg: str, source: Path, target: Path, info: VideoInfo,
 def _copy_range(ffmpeg, ffprobe, source, target, cut, audio, progress, percent, message, cancel_event):
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                "-ss", f"{cut.seek:.9f}", "-seek_timestamp", "1", "-i", str(source),
-               "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy",
+               "-map", "0:v:0", "-c:v", "copy",
                "-t", f"{cut.end - cut.start:.9f}", "-frames:v", str(cut.packets)]
+    command += ["-map", "0:a?"] if audio else ["-an"]
     for index, codec in enumerate(audio):
         command += [f"-c:a:{index}", "copy" if codec == "aac" else "aac"]
         if codec != "aac":
@@ -137,18 +140,25 @@ def export_ranges(source: Path, output_dir: Path, info: VideoInfo,
                   after_seconds: float = 2.0, collection: bool = False,
                   cancel_event: Event | None = None, source_ranges: list[tuple[int, int]] | None = None,
                   merge_nearby: bool = True, merge_gap_seconds: float = 1.0, *,
-                  use_nvenc=False, keyframe_copy=False, expected_cuts=None) -> list[Path]:
+                  use_nvenc=False, keyframe_copy=False, expected_cuts=None, keep_separate=False,
+                  resolution=None, include_audio=True, filenames=None) -> list[Path]:
     ranges = (selected_clip_ranges(source_ranges, info, before_seconds, after_seconds,
-                                   merge_nearby, merge_gap_seconds, collection)
+                                   merge_nearby, merge_gap_seconds, collection, keep_separate=keep_separate)
               if source_ranges is not None else clip_ranges(intervals, info, before_seconds, after_seconds, collection))
     if not ranges:
         raise ValueError("还没有流星区间")
+    if keyframe_copy and resolution is not None:
+        raise ValueError("调整分辨率需要逐帧精确导出")
+    if filenames is not None and len(filenames) != (1 if collection else len(ranges)):
+        raise ValueError("输出文件名数量与片段数量不符")
     ffmpeg = ffmpeg_executable()
     if not ffmpeg:
         raise RuntimeError("没有找到 FFmpeg")
     ffprobe = ffprobe_executable()
     if keyframe_copy:
         cuts, audio = plan_keyframe_cuts(ffprobe, source, ranges, info.fps, collection=collection)
+        if not include_audio:
+            audio = ()
         if expected_cuts is not None and cuts != expected_cuts:
             raise ValueError("原片关键帧时间已变更，请重新打开导出预览。")
     else:
@@ -176,14 +186,15 @@ def export_ranges(source: Path, output_dir: Path, info: VideoInfo,
             return
         try:
             _encode_range(ffmpeg, source, part, info, *cut, quality, progress, percent, message,
-                          cancel_event, nvenc=nvenc, color_args=color_args)
+                          cancel_event, nvenc=nvenc, color_args=color_args, resolution=resolution,
+                          include_audio=include_audio)
         except VideoEncoderError:
             if not nvenc or (cancel_event is not None and cancel_event.is_set()):
                 raise
             nvenc = False
             progress(percent, "硬件编码中断，按相同设置重新用 CPU 导出")
             _encode_range(ffmpeg, source, part, info, *cut, quality, progress, percent, message,
-                          cancel_event, color_args=color_args)
+                          cancel_event, color_args=color_args, resolution=resolution, include_audio=include_audio)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
@@ -198,7 +209,8 @@ def export_ranges(source: Path, output_dir: Path, info: VideoInfo,
                     progress(index/len(cuts)*95, f"已导出合集片段 {index}/{len(cuts)}")
                 manifest = Path(temporary) / "segments.txt"
                 manifest.write_text("".join(f"file '{part.name}'\n" for part in segments), encoding="utf-8")
-                target = output_dir / f"{source.stem}_meteor_collection_{uuid.uuid4().hex[:8]}.mp4"
+                name = filenames[0] if filenames is not None else f"{source.stem}_meteor_collection_{uuid.uuid4().hex[:8]}.mp4"
+                target = output_dir / name
                 temporary_target = Path(temporary) / "collection.mp4"
                 _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
                       "-i", str(manifest), "-c", "copy", "-movflags", "+faststart", str(temporary_target)],
@@ -208,7 +220,9 @@ def export_ranges(source: Path, output_dir: Path, info: VideoInfo,
         else:
             for index, cut in enumerate(cuts, 1):
                 start = cut.start if keyframe_copy else cut[0] / info.fps
-                target = output_dir / f"{source.stem}_meteor_{index:03d}_{start:.3f}s_{uuid.uuid4().hex[:8]}.mp4"
+                name = (filenames[index - 1] if filenames is not None else
+                        f"{source.stem}_meteor_{index:03d}_{start:.3f}s_{uuid.uuid4().hex[:8]}.mp4")
+                target = output_dir / name
                 emit(target, cut, (index-1)/len(cuts)*100, f"正在导出流星片段 {index}/{len(cuts)}")
                 created.append(target)
                 progress(index/len(cuts)*100, f"已导出流星片段 {index}/{len(cuts)}")

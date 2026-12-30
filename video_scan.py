@@ -5,8 +5,6 @@ and decoder boundaries. Stationary glow extends an observed flight only.
 """
 from __future__ import annotations
 
-from collections import deque
-from itertools import islice
 import math
 from pathlib import Path
 from typing import Callable
@@ -39,6 +37,15 @@ def scan_video(path: Path, ignore_bottom_percent: float,
     from video_ground_mask import VideoGroundSamples
 
     scene = VideoGroundSamples()
+    emit_progress = progress
+    progress_mark = 0.
+
+    def update_progress(percent, message):
+        nonlocal progress_mark
+        progress_mark = max(progress_mark, percent)
+        emit_progress(progress_mark, message)
+
+    progress = update_progress
     width = min(960, info.width)
     height = max(2, round(info.height * width / info.width / 2) * 2)
     ignored = round(height * np.clip(ignore_bottom_percent, 0, 80) / 100)
@@ -68,7 +75,7 @@ def scan_video(path: Path, ignore_bottom_percent: float,
     if use_hybrid:
         progress(0., '检查 CPU + 显卡并行解码')
         events = _scan_hybrid(path, info, width, height, ignored, window_size,
-                              progress, cancel_event, excluded, scene.observe)
+                              progress, cancel_event, excluded, scene)
         if events is None:
             mode = 'cpu'
             scene = VideoGroundSamples()
@@ -78,6 +85,9 @@ def scan_video(path: Path, ignore_bottom_percent: float,
         events, processed = _scan_track_stream(frames, 0, window_size, info, ignored,
                                           cancel_event, report, excluded_mask=excluded,
                                           scene_observer=scene.observe)
+        if use_hybrid and hasattr(info, "_hybrid_scan"):
+            info._hybrid_scan["segments"] = [{"mode": "cpu", "start": 0, "end": processed}]
+            info._hybrid_scan["ground_samples"] = scene.variance.count
     else:
         processed = getattr(info, 'frames', 0)
     if not events and processed == 0:
@@ -87,6 +97,7 @@ def scan_video(path: Path, ignore_bottom_percent: float,
     events = classify_moving_interference(events, info.fps, width, height)
     from video_metrics import infer_event_metrics
     for event in events:
+        event.__dict__.pop('_scan_tracker', None)
         infer_event_metrics(event, info, scanned=True)
     if events:
         progress(99., "正在估计天空范围和全片灯光变化")
@@ -138,159 +149,17 @@ def _scan_track_stream(frames, first_frame: int, report_step: int, info: VideoIn
 
 def _scan_hybrid(path: Path, info: VideoInfo, width: int, height: int,
                  ignored: int, window_size: int, progress, cancel_event, excluded_mask=None,
-                 scene_observer=None):
-    """Decode two analysis segments with a checked, bounded pre-roll."""
-    import concurrent.futures
-    import queue
-    import threading
+                 scene=None):
+    from video_scan_hybrid import scan_hybrid
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise RuntimeError('扫描已取消')
-    try:
-        from video_decode import can_hybrid_decode, iter_segment_frames
-        if not can_hybrid_decode(path, info):
-            progress(0., '显卡并行解码不可用，改用 CPU 解码')
-            return None
-    except Exception as error:
-        progress(0., f'显卡并行解码不可用，改用 CPU 解码：{error}')
-        return None
-    # A software pass is faster per frame than the NVIDIA download path on
-    # tested machines, so give it the larger share while keeping whole windows.
-    split = max(window_size, (round(info.frames * .64) // window_size) * window_size)
-    if split >= info.frames - window_size:
-        progress(0., '视频太短，改用 CPU 解码')
-        return None
+    def tracker():
+        return ContinuousTrackScanner(info, ignored, excluded_mask)
 
-    local_cancel = threading.Event()
+    def consume(frames, start, window, stopped, report, tail, **options):
+        return _scan_track_stream(frames, start, window, info, ignored, stopped, report, tail, **options)
 
-    class CombinedCancel:
-        def is_set(self):
-            return local_cancel.is_set() or (cancel_event is not None and cancel_event.is_set())
-
-    combined_cancel = CombinedCancel()
-    updates = queue.SimpleQueue()
-    prefix = ContinuousTrackScanner(info, ignored, excluded_mask)
-    prefix_tail = deque(maxlen=5)
-    prefix_frames = iter_segment_frames(path, info, width, height, 0, None, 'cpu',
-                                        combined_cancel, lambda kind: updates.put(('decode', 0, kind)))
-
-    def prefix_worker():
-        # Leave the CPU pipe open at the split, with bounded read-ahead.
-        _, count = _scan_track_stream(
-            islice(prefix_frames, split), 0, window_size, info, ignored, combined_cancel,
-            lambda count, size: updates.put(('progress', 0, count, size)),
-            prefix_tail, tracker=prefix, finish=False, scene_observer=scene_observer)
-        if count != split:
-            raise RuntimeError('CPU 解码未返回完整首段')
-        return count
-
-    def suffix_worker():
-        tracker = ContinuousTrackScanner(info, ignored, excluded_mask)
-        horizon = tracker.max_flight + tracker.max_afterglow + tracker.lag + 4
-        start = max(0, split - horizon)
-        frames = iter_segment_frames(path, info, width, height, start, None, 'nvidia',
-                                     combined_cancel, lambda kind: updates.put(('decode', 1, kind)),
-                                     allow_fallback=False)
-        try:
-            check_frames = deque(maxlen=5)
-            for position in range(start, split):
-                image = next(frames, None)
-                if image is None:
-                    raise RuntimeError('显卡预读未返回完整接缝')
-                check_frames.append(image)
-                tracker.feed(position, image)
-            events, count = _scan_track_stream(
-                frames, split, window_size, info, ignored, combined_cancel,
-                lambda count, size: updates.put(('progress', 1, count, size)), tracker=tracker,
-                scene_observer=scene_observer)
-        finally:
-            close = getattr(frames, 'close', None)
-            if close is not None:
-                close()
-        return events, count, check_frames
-
-    totals = [[0, 0], [0, 0]]
-    decoder = ['CPU 解码', '等待显卡解码']
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='meteor-scan')
-    callback_failed = False
-    try:
-        first = pool.submit(prefix_worker)
-        second = pool.submit(suffix_worker)
-        pending = {first, second}
-        while pending:
-            if cancel_event is not None and cancel_event.is_set():
-                local_cancel.set()
-            done, pending = concurrent.futures.wait(
-                pending, timeout=.2, return_when=concurrent.futures.FIRST_COMPLETED)
-            while not updates.empty():
-                kind, part, value, *rest = updates.get()
-                if kind == 'decode':
-                    decoder[part] = _DECODE_LABELS.get(value, value)
-                else:
-                    totals[part] = [value, rest[0]]
-            count = totals[0][0] + totals[1][0]
-            candidates = totals[0][1] + totals[1][1]
-            if first in done and first.exception() is not None:
-                local_cancel.set()
-            try:
-                progress(min(99., count / max(1, info.frames) * 100.),
-                         f'分析视频 {count}/{info.frames} 帧，已验证运动轨迹 {candidates}（{decoder[0]} + {decoder[1]}）')
-            except Exception:
-                callback_failed = True
-                local_cancel.set()
-                raise
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError('扫描已取消')
-        first_count = first.result()
-        try:
-            second_events, second_count, overlap = second.result()
-            if (len(prefix_tail) != 5 or len(overlap) != 5 or
-                    any(not np.array_equal(a, b) for a, b in zip(prefix_tail, overlap))):
-                raise RuntimeError('并行解码接缝画面不一致')
-            # CFR MOV metadata can count leading discard packets or omit
-            # some decoded tail frames. Preserve the existing tolerance.
-            tolerance = max(3, round(info.fps * .25))
-            if abs(first_count + second_count - info.frames) > tolerance:
-                raise RuntimeError('并行解码末段帧数与视频时长不符')
-        except Exception as error:
-            # Retain the prefix tracker itself, including in-flight movement,
-            # glow, and its reference history. Only analyze the CPU suffix.
-            try:
-                progress(min(99., split / info.frames * 100.),
-                         f'显卡末段未通过校验，保留首段并从第 {split} 帧继续 CPU 分析：{error}')
-            except Exception:
-                callback_failed = True
-                raise
-            def report_recovery(count, size):
-                nonlocal callback_failed
-                try:
-                    progress(min(99., (split + count) / info.frames * 100.),
-                             f'分析视频 {split + count}/{info.frames} 帧，已验证运动轨迹 {size}（CPU 解码）')
-                except Exception:
-                    callback_failed = True
-                    raise
-
-            events, count = _scan_track_stream(prefix_frames, split, window_size, info, ignored,
-                                               combined_cancel, report_recovery, tracker=prefix)
-            if not count:
-                raise RuntimeError('CPU 解码未返回剩余视频画面')
-            return events
-        return deduplicate_tracks(prefix.finish() + second_events)
-    except Exception as error:
-        local_cancel.set()
-        if callback_failed:
-            raise
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError('扫描已取消') from error
-        progress(0., f'并行扫描失败，改用 CPU 重扫：{error}')
-        return None
-    finally:
-        local_cancel.set()
-        pool.shutdown(wait=True, cancel_futures=True)
-        close = getattr(prefix_frames, 'close', None)
-        if close is not None:
-            close()
-
+    return scan_hybrid(path, info, width, height, window_size, progress, cancel_event, scene,
+                       tracker, consume, deduplicate_tracks)
 
 def _classify_repeated(events: list[VideoEvent], width: int, height: int) -> None:
     # A blinking lamp in the same part of the frame should stay reviewable but
@@ -477,7 +346,7 @@ def _classify_dense_fixed_lights(events: list[VideoEvent], fps: float,
 
 def _merge_adjacent(events: list[VideoEvent], fps: float, width: int, height: int) -> list[VideoEvent]:
     """Join trajectory pieces crossing one-second windows without joining nearby unrelated flashes."""
-    from video_metrics import merge_event_measurements
+    from video_metrics import distinct_trajectory, merge_event_measurements
 
     ordered = sorted(events, key=lambda event: event.frame)
     removed: set[int] = set()
@@ -495,6 +364,8 @@ def _merge_adjacent(events: list[VideoEvent], fps: float, width: int, height: in
                     break
                 if (next_index in removed or not second.lines or second.category != 'meteor' or
                         getattr(second, 'track_lifecycle', None)):
+                    continue
+                if distinct_trajectory(first, second, width, height):
                     continue
                 second_line = second.lines[0]
                 points_a = [(first_line[0] * width, first_line[1] * height),
@@ -527,7 +398,7 @@ def _merge_source_validated_bridges(events: list[VideoEvent], video_path: Path,
                                     info: VideoInfo, cancel_event=None,
                                     excluded_mask=None) -> list[VideoEvent]:
     """Join only ambiguous meteor pairs whose local raw pixels continue moving."""
-    from video_metrics import _same_trajectory, merge_event_measurements
+    from video_metrics import _same_trajectory, distinct_trajectory, merge_event_measurements
     from video_track_bridge import short_gap_geometry, verify_short_gap
 
     ordered = sorted(events, key=lambda event: event.frame)
@@ -543,6 +414,7 @@ def _merge_source_validated_bridges(events: list[VideoEvent], video_path: Path,
                 break
             if (next_index in removed or second.category != "meteor" or second.score < 70 or
                     getattr(second, "track_lifecycle", None) or
+                    distinct_trajectory(first, second, info.width, info.height) or
                     not short_gap_geometry(first, second, info.fps, info.width, info.height)):
                 continue
             bridge = {}

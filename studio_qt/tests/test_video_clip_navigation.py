@@ -23,7 +23,7 @@ def sha(path):
 
 
 class VideoClipNavigationTests(unittest.TestCase):
-    def test_edited_clip_replays_twice_and_source_card_returns_without_rescan(self):
+    def test_edited_clip_replays_twice_and_playback_mode_returns_without_rescan(self):
         fixture = Path(os.environ.get("METEOR_LIVE_QT_FIXTURE", "")).expanduser()
         if not fixture.is_file():
             self.skipTest("reviewed small video fixture unavailable")
@@ -52,14 +52,15 @@ class VideoClipNavigationTests(unittest.TestCase):
                     module.import_interval_project(copy)
                     for _ in range(100):
                         app.processEvents()
-                        if module.info is not None:
+                        if module.source_ready():
                             break
                         QTest.qWait(20)
-                    self.assertIsNotNone(module.info)
+                    self.assertTrue(module.source_ready())
                     self.assertEqual(module.candidate_filter.checkedId(), 2)
                     self.assertEqual(module._review_state(module._rows()[0]), 2)
                     strip = window.filmstrip
-                    self.assertEqual(strip.model.items[0]["title"], "原视频")
+                    self.assertTrue(strip.model.items)
+                    self.assertTrue(all(item["kind"] == "video_clip" for item in strip.model.items))
                     clip_key = f"meteor-clip:{module.current}:0"
                     self.assertIn(clip_key, strip.model.rows)
                     self.assertIn(strip.model.items[strip.model.rows[clip_key]]["badge"], ("手调", "已合并"))
@@ -73,14 +74,18 @@ class VideoClipNavigationTests(unittest.TestCase):
                     QTest.mouseClick(strip.view.viewport(), Qt.MouseButton.LeftButton, pos=point)
                     self.assertTrue(module._timer.isActive())
                     self.assertEqual(module._filmstrip_focus, clip_key)
-                    QTest.mouseClick(strip.view.viewport(), Qt.MouseButton.LeftButton,
-                                     pos=strip.view.visualRect(strip.model.index(0)).center())
+                    QTest.mouseClick(module.play_mode, Qt.MouseButton.LeftButton)
+                    self.assertEqual(module._play_kind, "retime")
+                    self.assertEqual(module.play_mode.text(), "切换原片")
+                    QTest.mouseClick(module.play_mode, Qt.MouseButton.LeftButton)
+                    self.assertEqual(module._play_kind, "source")
                     self.assertFalse(module._clip_preview_active)
-                    self.assertEqual(module._filmstrip_focus, module.current)
+                    self.assertEqual(module._filmstrip_focus, clip_key)
                     self.assertFalse(module._timer.isActive())
-                    module._select_stage(1)
+                    QTest.mouseClick(module.stages.button(1), Qt.MouseButton.LeftButton)
                     module.live_base.setCurrentIndex(module.live_base.findData(0))
                     self.assertEqual(module.stage, 1)
+                    self.assertTrue(all(item["kind"] == "video_clip" for item in strip.model.items))
                     before_live = json.dumps(module.data["live"], sort_keys=True)
                     index = strip.model.index(strip.model.rows[clip_key])
                     QTest.mouseClick(strip.view.viewport(), Qt.MouseButton.LeftButton,
@@ -96,7 +101,7 @@ class VideoClipNavigationTests(unittest.TestCase):
                     module.load_state(saved)
                     for _ in range(100):
                         app.processEvents()
-                        if module.info is not None:
+                        if module.source_ready():
                             break
                         QTest.qWait(20)
                     self.assertEqual(module.candidate_filter.checkedId(), 2)

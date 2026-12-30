@@ -63,6 +63,26 @@ class VideoCandidateSortTest(unittest.TestCase):
                          [94., 0., None, None, None])
         self.assertEqual(candidate_sort_metric({"lines": [[0., 0., .5, 0.]]}, "length", self.info), 479.5)
 
+    def test_default_live_background_ranks_each_retained_track_by_visual_impact(self):
+        from studio_qt.live_video_review import strongest_live_background
+        from video_live_same_screen import list_selected_tracks
+
+        def candidate(frame, visual, score, **changes):
+            return {"frame": frame, "last_frame": frame + 5, "lines": [[.2, .3, .4, .3]],
+                    "accepted": True, "visual_impact": visual, "score": score, **changes}
+
+        project = {"info": self.info, "manual_ranges": [[200, 210]],
+                   "candidates": [candidate(10, 34., 99, trajectory_group_id="confirmed"),
+                                  candidate(16, 77., 45, trajectory_group_id="confirmed"),
+                                  candidate(22, 55., 95), candidate(60, 90., 55),
+                                  candidate(70, 100., 100, decision="exclude")]}
+        tracks = list_selected_tracks(project)
+        self.assertEqual(strongest_live_background(project, tracks), 3)
+        self.assertEqual(strongest_live_background(project, tracks, [0, 2]), 0)
+        self.assertEqual(strongest_live_background(project, tracks, [4, -1]), 3)
+        project["candidates"][3]["decision"] = "exclude"
+        self.assertEqual(strongest_live_background(project, list_selected_tracks(project)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,20 +3,23 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from video_intervals import DEFAULT_LIVE_BACKGROUND_SPEED, DEFAULT_METEOR_BUFFER_SECONDS
+
 
 def initial_live_composite():
-    return {"base_index": None, "overlay_indices": [], "source_bounds": None,
+    return {"base_index": None, "base_mode": "auto", "overlay_indices": [], "source_bounds": None,
             "onset_min": 0.0, "onset_max": 1.2, "density": None,
             "density_preset": "original", "fingerprints": {}}
 
 
 def initial_live_video():
     return {"frame": 0, "active": -1, "scan": {}, "ignore": 0, "quality": 0, "result": "",
-            "background_speed": 8, "meteor_speed": 100, "transition": 10,
+            "background_speed": DEFAULT_LIVE_BACKGROUND_SPEED, "meteor_speed": 100, "transition": 10,
+            "transition_curve": "smooth", "buffer_seconds": DEFAULT_METEOR_BUFFER_SECONDS, "buffer_overrides": [],
             "before": 2.0, "after": 2.0, "live": initial_live_composite(),
             "candidate_sort": "score", "candidate_descending": True, "candidate_filter": 4,
             "same_screen_sort": "visual", "same_screen_descending": True,
-            "merge_nearby": True, "merge_gap": 1., "interval_speeds": [],
+            "merge_nearby": True, "merge_gap": 1., "interval_speeds": [], "retime_profiles": [], "nonmeteor_curve": None,
             "sensitivity": 50, "decode_mode": "auto", "refine_after_scan": True,
             "output_dir": "", "locator": True}
 
@@ -40,6 +43,8 @@ def _split_video(old, index, initial):
     states = {}
     for path, value in old.get("states", {}).items():
         state = initial()
+        if index == 0:
+            state["buffer_seconds"] = 1.0
         excluded = {"active", "result"}
         if index == 1:
             excluded.add("background_speed")
@@ -47,6 +52,8 @@ def _split_video(old, index, initial):
             state[key] = deepcopy(value[key])
         for previous, key in (("scans", "scan"), ("active", "active"), ("result", "result")):
             state[key] = _legacy_slot(value, previous, index, state[key])
+        if index == 0 and "ground_exclusion" in value:
+            state["ground_exclusion"] = deepcopy(value["ground_exclusion"])
         states[path] = state
     return {"paths": paths, "current": old.get("current", ""), "states": states}
 

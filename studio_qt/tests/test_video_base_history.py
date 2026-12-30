@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ def wait_for(app, condition, limit=100):
         app.processEvents()
         if condition():
             return
-        QTest.qWait(20)
+        time.sleep(.02)
     raise AssertionError("Qt state did not become ready")
 
 
@@ -51,6 +52,28 @@ def choose_card_menu(app, strip, key, caption):
     assert caption in found, found
 
 
+def add_overlay_cards(app, module, indexes):
+    strip = module.window_api.filmstrip
+    for position, index in enumerate(indexes):
+        key = f"meteor-clip:{module.current}:{index}"
+        row = strip.model.index(strip.model.rows[key])
+        strip.view.scrollTo(row)
+        app.processEvents()
+        modifier = Qt.KeyboardModifier.ControlModifier if position else Qt.KeyboardModifier.NoModifier
+        QTest.mouseClick(strip.view.viewport(), Qt.MouseButton.LeftButton, modifier,
+                         pos=strip.view.visualRect(row).center())
+    module.inspector.ensureWidgetVisible(module.overlay_add)
+
+    def confirm():
+        dialog = app.activeModalWidget()
+        action = next(button for button in dialog.buttons() if button.text() == "应用修改")
+        QTest.mouseClick(action, Qt.MouseButton.LeftButton)
+
+    if len(indexes) > 1:
+        QTimer.singleShot(80, confirm)
+    QTest.mouseClick(module.overlay_add, Qt.MouseButton.LeftButton)
+
+
 class VideoBaseHistoryTests(unittest.TestCase):
     def test_card_right_click_base_switch_keeps_global_onsets_and_overlay_group(self):
         fixture = Path(os.environ.get("METEOR_LIVE_QT_FIXTURE", "")).expanduser()
@@ -72,7 +95,7 @@ class VideoBaseHistoryTests(unittest.TestCase):
                 module = window.modules["live_video"]
                 with patch("video_workflow.scan_review", side_effect=AssertionError("unexpected rescan")):
                     module.import_interval_project(source)
-                    wait_for(app, lambda: module.info is not None)
+                    wait_for(app, module.source_ready)
                     strip = window.filmstrip
                     key_a = f"meteor-clip:{module.current}:0"
                     key_b = f"meteor-clip:{module.current}:8"
@@ -80,11 +103,7 @@ class VideoBaseHistoryTests(unittest.TestCase):
                     self.assertEqual(module.stage, 1)
                     self.assertEqual(module.data["live"]["base_index"], 0)
                     self.assertEqual(module.live_base.itemText(1), "用过的底片")
-                    for wanted in (1, 8, 12):
-                        item = next(module.live_overlays.item(index) for index in range(module.live_overlays.count())
-                                    if module.live_overlays.item(index).data(Qt.ItemDataRole.UserRole) == wanted)
-                        QTest.mouseClick(module.live_overlays.viewport(), Qt.MouseButton.LeftButton,
-                                         pos=module.live_overlays.visualItemRect(item).center())
+                    add_overlay_cards(app, module, (1, 8, 12))
                     self.assertEqual(set(module.data["live"]["overlay_group"]), {1, 8, 12})
                     module._live_bounds_changed((0, 40))
                     self.assertEqual(module.data["live"]["source_bounds"], [0, 40])
@@ -116,7 +135,7 @@ class VideoBaseHistoryTests(unittest.TestCase):
                     self.assertTrue(window.save_project(saved))
                     self.assertTrue(window.load_project(saved))
                     module = window.modules["live_video"]
-                    wait_for(app, lambda: module.info is not None)
+                    wait_for(app, module.source_ready)
                     self.assertEqual(module.data["live"]["source_bounds"], [0, 40])
                     module.live_base.setCurrentIndex(module.live_base.findData(8))
                     self.assertEqual(module.data["live"]["source_bounds"], [0, 45])

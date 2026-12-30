@@ -9,14 +9,12 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 root = Path(SPECPATH)
 sys.path.insert(0, str(root))
-from app_icon import build_icons
-from build_windows_qt import EXCLUDED_MODULES, HIDDEN_IMPORTS, PROJECT_DATA
+from build_windows_qt import APP_ICON_MACOS, APP_ICON_WINDOWS, EXCLUDED_MODULES, HIDDEN_IMPORTS, PROJECT_DATA
 from meteor_cli import MODULES as CLI_MODULES
 
 windows = sys.platform == 'win32'
 macos = sys.platform == 'darwin'
-icons = build_icons(root / 'build' / 'app-icons')
-icon = icons / ('nightscape.icns' if macos else 'nightscape.ico')
+icon = APP_ICON_MACOS if macos else APP_ICON_WINDOWS
 
 project_data = [(str(root / source), destination) for source, destination in PROJECT_DATA]
 runtime_data = collect_data_files('setuptools._vendor.jaraco.text')

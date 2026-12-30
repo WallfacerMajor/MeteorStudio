@@ -5,13 +5,15 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from threading import Barrier, Event
+from unittest.mock import PropertyMock, patch
 
 import cv2
 import numpy as np
 
 from video_candidate_scoring import candidate_meteor_ranges, rebuild_intervals
 from video_intervals import group_visible_candidates, partition_intervals
+from video_review_windows import ReviewWindowCursor
 from video_timing_refine import refine_project_video_timing
 
 
@@ -75,7 +77,82 @@ def _project(path, fixed=False):
             "intervals": intervals, "manual_ranges": []}, frames
 
 
+def _disjoint_project(path):
+    project, frames = _project(path)
+    first = dict(project["candidates"][0], frame=23, last_frame=24)
+    second = dict(first, frame=73, last_frame=74)
+    project["candidates"] = [first, second]
+    project["info"].update(frames=110, duration=4.4)
+    project["intervals"] = [vars(item) for item in partition_intervals([(23, 25), (73, 75)], 110, 25)]
+    return project, [frames[0]] * 10 + frames + frames
+
+
 class TimingRefineTests(unittest.TestCase):
+    def test_disjoint_crops_profile_concurrently_and_keep_the_same_order_and_pixels(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.mp4"
+            source.touch()
+            project, frames = _disjoint_project(source)
+            overlap = Barrier(2)
+            threads_used = []
+
+            def decode(_decoder, _path, jobs, _end, _info, _cancel, *, threads=None):
+                if threads is not None:
+                    threads_used.append(threads)
+                    overlap.wait(timeout=2)
+                crops = {}
+                for job in jobs:
+                    x0, y0, x1, y1 = job.box
+                    crops[job.index] = [frame[y0:y1, x0:x1, 0].copy() for frame in frames[job.first:job.stop]]
+                return crops
+
+            with (patch("video_timing_refine.cv2.VideoCapture", side_effect=lambda *_: _Capture(frames)),
+                  patch("video_timing_refine._crop_decoder", return_value=("ffmpeg", 1)),
+                  patch("video_timing_refine._decode_crop_group", side_effect=decode),
+                  patch("video_timing_refine.os.cpu_count", return_value=16)):
+                serial, serial_report = refine_project_video_timing(project, source, max_workers=1)
+                concurrent, report = refine_project_video_timing(project, source, max_workers=2)
+
+            self.assertEqual(concurrent, serial)
+            self.assertEqual(report["updates"], serial_report["updates"])
+            self.assertEqual(report["skipped"], serial_report["skipped"])
+            self.assertEqual((report["decode_workers"], report["decode_mode"], report["window_groups"]), (2, "crop", 2))
+            self.assertEqual(threads_used, [6, 6])
+            self.assertEqual([row["frame"] for row in project["candidates"]], [23, 73])
+
+    def test_independent_seek_captures_and_cancel_keep_the_project_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.mp4"
+            source.touch()
+            project, frames = _disjoint_project(source)
+            original = copy.deepcopy(project)
+            captures = []
+
+            def open_capture(*args):
+                fresh = _Capture(frames)
+                captures.append((fresh, args))
+                return fresh
+
+            with (patch("video_timing_refine.cv2.VideoCapture", side_effect=open_capture),
+                  patch.object(ReviewWindowCursor, "may_reuse", new_callable=PropertyMock, return_value=False),
+                  patch.object(ReviewWindowCursor, "can_reuse", return_value=False),
+                  patch("video_timing_refine._standard_crop_info", return_value=("ffmpeg", 1)),
+                  patch("video_timing_refine.os.cpu_count", return_value=12)):
+                serial, _ = refine_project_video_timing(project, source, max_workers=1)
+                concurrent, report = refine_project_video_timing(project, source, max_workers=2)
+                self.assertEqual(concurrent, serial)
+                self.assertEqual((report["decode_workers"], report["decode_mode"]), (2, "seek"))
+                private = [(capture, args) for capture, args in captures if len(args) == 3]
+                self.assertEqual(len(private), 2)
+                self.assertEqual([args[2] for _, args in private], [[cv2.CAP_PROP_N_THREADS, 5]] * 2)
+                self.assertEqual(sorted(capture.seeks for capture, _ in private), [[3], [53]])
+
+                cancel = Event()
+                with self.assertRaisesRegex(RuntimeError, "已取消"):
+                    refine_project_video_timing(project, source, lambda *_: cancel.set(), cancel, max_workers=2)
+                self.assertEqual(project, original)
+            self.assertTrue(all(capture.released for capture, _ in captures))
+
     def test_moving_weak_head_tail_extend_real_meteor(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "source.mp4"

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import OrderedDict, deque
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from math import hypot
@@ -15,7 +17,7 @@ from studio_qt.history import history_edit
 from studio_qt.shortcuts import is_delete_key
 from studio_qt.state_snapshot import FrozenList, SnapshotDict, freeze
 
-from PySide6.QtCore import QItemSelectionModel, QPointF, QThreadPool, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QPointF, QRectF, QThreadPool, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog,
                                QGridLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -129,6 +131,12 @@ class ScreeningCanvas(PhotoCanvas):
         super().__init__()
         self.manual_start = None
         self.manual_end = None
+        self._highres_boxes = ()
+
+    def set_highres_boxes(self, boxes):
+        if boxes != self._highres_boxes:
+            self._highres_boxes = boxes
+            self.update()
 
     def set_manual_start(self, point):
         self.manual_start = point
@@ -157,6 +165,16 @@ class ScreeningCanvas(PhotoCanvas):
 
     def _paint_overlays(self, painter, dirty):
         super()._paint_overlays(painter, dirty)
+        if self._highres_boxes:
+            painter.save()
+            painter.setClipRect(self.display_rect(), Qt.ClipOperation.IntersectClip)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#ffd15c"), 1.5))
+            for x0, y0, x1, y1 in self._highres_boxes:
+                area = QRectF(self.widget_point((x0, y0)), self.widget_point((x1, y1))).normalized()
+                if area.intersects(dirty):
+                    painter.drawRect(area.adjusted(-1., -1., 1., 1.))
+            painter.restore()
         if self.manual_start is None:
             return
         start = self.widget_point(self.manual_start)
@@ -236,6 +254,15 @@ class ScreeningModule(QWidget):
         self.clean_base = ""
         self._selection_source = ""
         self.active_candidate = -1
+        self._candidate_order = []
+        self._photo_review_ranker = None
+        self._highres_model_path = os.environ.get("METEOR_HIRES_MODEL", "")
+        self._highres_token = None
+        self._highres_result = None
+        self._highres_finding = -1
+        self._temporal_model_path = os.environ.get("METEOR_TEMPORAL_MODEL", "")
+        self._temporal_output = os.environ.get("METEOR_TEMPORAL_REPORTS", "")
+        self._temporal_token = None
         self.analyzed = False
         self.analysis_running = False
         self.analysis_token = None
@@ -425,6 +452,9 @@ class ScreeningModule(QWidget):
         left.addWidget(self.analysis_mode)
         self.start_button = _button("开始分析", self.start_analysis, "startAnalysis", True)
         left.addWidget(self.start_button)
+        self.temporal_button = _button("时序复核整组", self._start_temporal_review, "temporalPhotoReview")
+        self.temporal_button.setToolTip("读取整组已有候选和连续原片，生成独立的前中后帧复核报告。")
+        left.addWidget(self.temporal_button)
         analysis_controls = QHBoxLayout()
         analysis_controls.setSpacing(5)
         self.pause_button = _button("暂停分析", self.pause_analysis, "pauseAnalysis")
@@ -532,7 +562,7 @@ class ScreeningModule(QWidget):
         self.candidate_list.setFixedHeight(105)
         self.candidate_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.candidate_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.candidate_list.currentRowChanged.connect(self._set_candidate)
+        self.candidate_list.currentRowChanged.connect(self._set_candidate_row)
         self.candidate_list.itemDoubleClicked.connect(self._focus_from_double_click)
         self.candidate_list.itemSelectionChanged.connect(self._update_track_actions)
         tracks.addWidget(self.candidate_list)
@@ -542,7 +572,7 @@ class ScreeningModule(QWidget):
         for text, label, name, key in (("是流星", "meteor", "confirmMeteor", 1),
                                       ("非流星", "not_meteor", "rejectMeteor", 2),
                                       ("清除判断", "", "clearMeteor", 0)):
-            button = _button(text, lambda label=label: self._label_candidate(label), name)
+            button = _button(text, lambda _checked=False, label=label: self._label_candidate(label), name)
             button.setToolTip(f"{text} ({key})")
             self.candidate_actions.append(button)
             track_actions.addWidget(button)
@@ -587,6 +617,35 @@ class ScreeningModule(QWidget):
         advanced.addWidget(self.full_detail)
         advanced.addWidget(_button("重试预览", self._retry_preview))
         advanced.addWidget(_button("查看误判记录", self._open_diagnostic_folder))
+        advanced.addWidget(_button("加载个人模型…", self._load_photo_review_model, "loadPhotoReviewModel"))
+        self.personal_review = QCheckBox("按个人模型复核")
+        self.personal_review.setObjectName("personalPhotoReview")
+        self.personal_review.setToolTip("按个人模型分数排列本张照片的候选，保留原始分数和筛选结果。")
+        self.personal_review.setEnabled(False)
+        self.personal_review.toggled.connect(self._update_details)
+        advanced.addWidget(self.personal_review)
+        model_is_ready = bool(self._highres_model_path)
+        review_header, highres = section(right if model_is_ready else advanced, "原片流星补查", opened=True)
+        if model_is_ready:
+            review_body = highres.parentWidget()
+            right.removeWidget(review_header)
+            right.removeWidget(review_body)
+            right.insertWidget(0, review_header)
+            right.insertWidget(1, review_body)
+        self.highres_scan = _button("补查本张原片", self._start_highres_review, "highResPhotoReview")
+        self.highres_scan.setToolTip("逐区检查本张原片。黄色框是待核对位置。")
+        highres.addWidget(self.highres_scan)
+        self.highres_model = _button("选择补查模型…", self._choose_highres_model, "chooseHighResModel")
+        highres.addWidget(self.highres_model)
+        self.highres_gpu = QCheckBox("补查优先用显卡")
+        self.highres_gpu.setChecked(True)
+        self.highres_gpu.setToolTip("显卡无法运行时继续使用 CPU。")
+        highres.addWidget(self.highres_gpu)
+        self.highres_next = _button("定位下一个补查框", self._focus_highres_finding, "focusHighResFinding")
+        self.highres_next.setVisible(False)
+        highres.addWidget(self.highres_next)
+        self.highres_info = _label("", muted=True, wrap=True)
+        highres.addWidget(self.highres_info)
         self.directml = QCheckBox("GPU 加速筛片")
         self.directml.setToolTip("通过 DirectML 使用 GPU 加速筛片")
         self.directml.setObjectName("screeningDirectML")
@@ -627,6 +686,8 @@ class ScreeningModule(QWidget):
     def import_paths(self, paths):
         if self._busy_import or self._handoff_running or not paths:
             return
+        self._cancel_highres_review()
+        self._cancel_temporal_review()
         paths = tuple(dict.fromkeys(Path(path).expanduser().resolve() for path in paths))
         if self.analysis_token is not None:
             self.analysis_token.pause_requested = False
@@ -671,7 +732,8 @@ class ScreeningModule(QWidget):
             event.acceptProposedAction()
 
     def start_analysis(self):
-        if self.analysis_running or self._busy_import or self._handoff_running or len(self.results) < 3:
+        if (self.analysis_running or self._busy_import or self._handoff_running
+                or self._highres_token is not None or self._temporal_token is not None or len(self.results) < 3):
             return
         self._generation += 1
         generation = self._generation
@@ -748,6 +810,18 @@ class ScreeningModule(QWidget):
 
     def _on_analysis_event(self, event):
         kind, generation, signature, *values = event
+        if kind == "temporal_progress":
+            if signature is self._temporal_token and not signature.cancelled:
+                count, total, name = values
+                self.window_api.show_progress(f"正在时序复核 · {name}",count,total,module=self,
+                                              phase="时序复核",cancel=self._cancel_temporal_review)
+            return
+        if kind == "highres_progress":
+            if signature is self._highres_token and not signature.cancelled:
+                count, total, backend = values
+                self.window_api.show_progress(f"正在补查原片 · {backend}", count, total, module=self,
+                                              phase="原片补查", cancel=self._cancel_highres_review)
+            return
         if (generation != self._generation or signature != str(Path(self.folder))
                 or not self.analysis_running or self.analysis_token.cancelled):
             return
@@ -818,7 +892,30 @@ class ScreeningModule(QWidget):
             return
         if generation != self._generation:
             return
-        if kind == "import":
+        if kind == "temporal":
+            token, = extra
+            if token is self._temporal_token:
+                self._temporal_token = None
+                count = data["counts"]
+                message = f"时序复核完成 · {count['reviewed']} 张画面 · {count['independent']} 个新弱迹待看"
+                self.window_api.finish_progress(message, module=self, phase="时序复核")
+                self._refresh_controls()
+                if not token.cancelled and data["gallery"]:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(data["gallery"]))
+        elif kind == "highres":
+            token, path = extra
+            if token is self._highres_token:
+                self._highres_token = None
+                if not token.cancelled:
+                    self._highres_finding = -1
+                    self._highres_result = data
+                count = len(data["unmatched_boxes"])
+                caption = f"{Path(path).name} · {count} 处待核对"
+                self.window_api.finish_progress(caption, module=self, phase="原片补查")
+                if path == self.current_path:
+                    self._update_details()
+                self._refresh_controls()
+        elif kind == "import":
             self._install_import(data)
         elif kind == "analysis":
             self._analysis_completed(*data)
@@ -830,6 +927,8 @@ class ScreeningModule(QWidget):
             self._refresh_controls()
             if extra[0] == "darkroom":
                 self.window_api.import_darkroom_stack(data)
+            elif extra[0] == "photo_workflow":
+                self.window_api.import_workflow_screening(*data)
             else:
                 importer = (self.window_api.import_alignment if extra[0] == "alignment"
                             else self.window_api.import_screening)
@@ -869,6 +968,20 @@ class ScreeningModule(QWidget):
             return
         if generation != self._generation:
             return
+        if kind == "temporal":
+            if extra[0] is self._temporal_token:
+                self._temporal_token = None
+                self.window_api.finish_progress("时序复核未完成", module=self, phase="时序复核")
+                self._refresh_controls()
+                self.window_api.show_error(f"无法时序复核：{message}",details,module=self)
+            return
+        if kind == "highres":
+            if extra[0] is self._highres_token:
+                self._highres_token = None
+                self.window_api.finish_progress("原片补查未完成", module=self, phase="原片补查")
+                self._refresh_controls()
+                self.window_api.show_error(f"原片补查失败：{message}", details, module=self)
+            return
         if kind == "import":
             self._busy_import = False
             if getattr(self.window_api, "_initial_history_import", None) == "screening":
@@ -898,6 +1011,7 @@ class ScreeningModule(QWidget):
         self._stages.clear()
         self._dirty_paths.clear()
         self._reviews.clear()
+        self._highres_result = None
         self.by_path.clear()
         self._track_ids.clear()
         self.proxies = {str(item.path): str(item.proxy_path) for item in sources
@@ -1090,7 +1204,13 @@ class ScreeningModule(QWidget):
         if (not self.show_markers.isChecked() or item is None or cached is None
                 or getattr(self, "_displayed_path", "") != self.current_path):
             self.canvas.set_candidates([])
+            self.canvas.set_highres_boxes(())
             return
+        review = self._current_highres_result()
+        normalized = (row["box_xyxy"] for row in review["unmatched_boxes"]) if review else ()
+        self.canvas.set_highres_boxes(tuple(tuple(number * size for number, size in
+                                                zip(bounds, (cached.width, cached.height) * 2))
+                                            for bounds in normalized))
         scale_x = (cached.width - 1) / max(1, item.analysis_width - 1)
         scale_y = (cached.height - 1) / max(1, item.analysis_height - 1)
         guides = [{"points": [(point[0] * scale_x, point[1] * scale_y)
@@ -1349,8 +1469,162 @@ class ScreeningModule(QWidget):
         phase = max(self._stages.get(item.path, {}), default=0)
         return f"{decision} · {STAGE_LABELS[phase]}" if phase else decision
 
-    def _update_details(self):
+    def _load_photo_review_model(self):
+        from photo_personal_review import load_photo_review_ranker
+
+        filename, _ = QFileDialog.getOpenFileName(self, "加载照片个人模型", self.folder, "个人模型 (*.json)")
+        if not filename:
+            return
+        try:
+            ranker = load_photo_review_ranker(Path(filename))
+        except (OSError, ValueError) as exc:
+            self.window_api.show_status(f"无法加载个人模型。{exc}")
+            return
+        self._photo_review_ranker = ranker
+        self.personal_review.setEnabled(True)
+        self.personal_review.setChecked(True)
+        self._update_details()
+        self.window_api.show_status(f"已加载个人模型 {ranker.name}")
+
+    def _start_temporal_review(self):
+        if (not self.analyzed or len(self._order)<3 or self.analysis_running or self._busy_import
+                or self._handoff_running or self._temporal_token is not None or self._highres_token is not None):
+            return
+        if not Path(self._temporal_model_path).is_file():
+            path, _ = QFileDialog.getOpenFileName(
+                self,"选择照片时序复核模型",self._temporal_model_path,"时序模型 (*.onnx)")
+            if not path:
+                return
+            self._temporal_model_path = path
+        if not self._temporal_output:
+            output = QFileDialog.getExistingDirectory(self,"选择独立时序复核结果目录")
+            if not output:
+                return
+            self._temporal_output = output
+
+        from meteor_cli_photo_flight import add_track_reports
+        from meteor_cli_temporal_review import review
+
+        snapshot=[]
+        for path in self._order:
+            item=self.by_path.get(path)
+            if item is None:
+                continue
+            tracks=[{"start":list(c.start),"end":list(c.end),"score":c.score,
+                     "detection_score":getattr(c,"detection_score",None),
+                     "temporal_status":getattr(c,"temporal_status",None),
+                     "model_label":c.model_label,"label":c.label} for c in item.candidates]
+            snapshot.append({"path":str(path),"analysis_width":item.analysis_width,
+                             "analysis_height":item.analysis_height,"sequence_index":len(snapshot),
+                             "candidates":tracks})
+        generation=self._generation
+        token=CancellationToken("photo-temporal",generation)
+        self._temporal_token=token
+        self._refresh_controls()
+        self.window_api.show_progress("正在核对连续原片",0,len(snapshot),module=self,phase="时序复核",
+                                      cancel=self._cancel_temporal_review)
+        output=Path(self._temporal_output)
+        cache_path=os.environ.get("METEOR_TEMPORAL_CACHE") or str(output/"像素缓存")
+        payload={"model_path":self._temporal_model_path,"output_dir":str(output),
+                 "cache_dir":cache_path,"checkpoint_dir":str(Path(cache_path)/"复核断点"),
+                 "workers":3,"use_gpu":True,"preview_limit":-1}
+
+        def run():
+            result=review(payload,archive_snapshot=snapshot,stopped=lambda:token.cancelled,
+                          on_photo=lambda count,total,row:self._signals.progress.emit(
+                              ("temporal_progress",generation,token,count,total,Path(row["path"]).name)))
+            if token.cancelled:
+                return result
+            self._signals.progress.emit(("temporal_progress",generation,token,len(snapshot),len(snapshot),
+                                         "整理前后对照与轨迹形态"))
+            return add_track_reports(result,cache_path,stopped=lambda:token.cancelled)
+
+        self._analysis_workers.start(Job(("temporal",generation,token),run,self._signals))
+
+    def _cancel_temporal_review(self):
+        if self._temporal_token is not None:
+            self._temporal_token.cancel()
+            self._temporal_token=None
+            self.window_api.finish_progress("已取消时序复核",module=self,phase="时序复核")
+            self._refresh_controls()
+
+    def _choose_highres_model(self):
+        selected, _ = QFileDialog.getOpenFileName(self, "选择高分辨率流星补查模型",
+                                                    self._highres_model_path, "高分模型 (*.onnx)")
+        if selected:
+            self._highres_model_path = selected
+            self.highres_model.setToolTip(Path(selected).name)
+        return bool(selected)
+
+    def _current_highres_result(self):
+        report = self._highres_result
+        return report if report and report["path"] == self.current_path else None
+
+    def _start_highres_review(self):
         item = self.by_path.get(self.current_path)
+        if item is None or self.analysis_running or self._busy_import or self._handoff_running or self._highres_token:
+            return
+        if not Path(self._highres_model_path).is_file() and not self._choose_highres_model():
+            return
+
+        from hires_meteor_detector import HighResolutionDetector, review_full_photo
+
+        path = item.path
+        record = deepcopy(item)
+        model_path = Path(self._highres_model_path)
+        use_gpu = self.highres_gpu.isChecked()
+        generation = self._generation
+        token = CancellationToken("highres", generation)
+        self._highres_token = token
+        self._refresh_controls()
+        self.window_api.show_progress("正在读原片", 0, 1, module=self, phase="原片补查",
+                                      cancel=self._cancel_highres_review)
+
+        def run():
+            model = HighResolutionDetector(model_path, gpu=use_gpu)
+
+            def progress(count, total, backend):
+                self._signals.progress.emit(("highres_progress", generation, token, count, total, backend))
+
+            report, _ = review_full_photo(model, Path(path), record, progress=progress,
+                                          stopped=lambda: token.cancelled)
+            report["path"] = path
+            report["model"] = model_path.name
+            return report
+
+        self._workers.start(Job(("highres", generation, token, path), run, self._signals))
+
+    def _cancel_highres_review(self):
+        if self._highres_token is not None:
+            self._highres_token.cancel()
+            self._highres_token = None
+            self.window_api.finish_progress("已取消原片补查", module=self, phase="原片补查")
+            self._refresh_controls()
+
+    def _focus_highres_finding(self):
+        report = self._current_highres_result()
+        cached = self._preview_cache.get(self.current_path)
+        if not report or not report["unmatched_boxes"] or cached is None:
+            return
+        hits = report["unmatched_boxes"]
+        self._highres_finding = (self._highres_finding + 1) % len(hits)
+        x0, y0, x1, y1 = hits[self._highres_finding]["box_xyxy"]
+        width, height = cached.width, cached.height
+        area = self.canvas.viewport_rect()
+        zoom = min(.6 * area.width() / max(24., (x1 - x0) * width),
+                   .6 * area.height() / max(24., (y1 - y0) * height),
+                   3. / self.canvas.devicePixelRatioF())
+        self.canvas.center_on(((x0 + x1) * width / 2., (y0 + y1) * height / 2.), zoom=max(.005, zoom))
+        self._request_detail()
+        self.window_api.show_status(f"补查框 {self._highres_finding + 1}/{len(hits)}", module=self)
+
+    def _update_details(self, *_):
+        item = self.by_path.get(self.current_path)
+        review = self._current_highres_result()
+        hits = review["unmatched_boxes"] if review else ()
+        self.highres_next.setVisible(bool(hits))
+        self.highres_info.setText(f"{review['model']} · {len(hits)} 处待核对" if review else "")
+        model_matches = {row["candidate_index"]: row for row in review["candidates"]} if review else {}
         self.photo_state.setText(f"{Path(item.path).name}\n{self._decision_text(item)}" if item else "尚未选择照片")
         scope = item.note.split("；", 1)[0] if item else ""
         self.analysis_scope.setText(scope)
@@ -1362,9 +1636,16 @@ class ScreeningModule(QWidget):
         self.candidate_list.blockSignals(True)
         self.candidate_list.clear()
         self.candidate_list.setToolTip("")
+        self._candidate_order = []
         if item:
-            from PySide6.QtGui import QColor
-            for order, track in enumerate(item.candidates, 1):
+            ranker = self._photo_review_ranker if self.personal_review.isChecked() else None
+            ranked = (ranker.rank(track.features for track in item.candidates) if ranker is not None else
+                      [(index, None) for index in range(len(item.candidates))])
+            self._candidate_order = [index for index, _score in ranked]
+            if ranker is not None and ranked and all(score is None for _, score in ranked):
+                self.candidate_list.setToolTip("这些候选未保存个人模型所需的轨迹特征。")
+            for index, review_score in ranked:
+                track = item.candidates[index]
                 label = {"meteor": "已确认", "not_meteor": "已排除"}.get(track.label)
                 if track.temporal_status == "human_review_unmatched":
                     label = f"{label}，位置待复核"
@@ -1375,13 +1656,25 @@ class ScreeningModule(QWidget):
                         label = "疑似飞机/卫星"
                     else:
                         label = "待复核"
-                row = QListWidgetItem(f"轨迹 {order}  ·  {label}  ·  {track.score}")
-                row.setToolTip(f"{label} · 候选分数 {track.score}")
+                caption = f"轨迹 {index + 1}  ·  {label}  ·  {track.score}"
+                detail = f"{label} · 候选分数 {track.score}"
+                if review_score is not None:
+                    caption += f"  ·  个人 {review_score:.0f}"
+                    detail += f" · 个人复核分 {review_score:.1f}"
+                model_match = model_matches.get(index)
+                if (model_match and model_match["vision_match"] and tuple(model_match["start"]) == tuple(track.start)
+                        and tuple(model_match["end"]) == tuple(track.end)):
+                    support = model_match["vision_match"]["support"]
+                    caption += f" · 高分 {100. * support:.0f}"
+                    detail += f" · 原片复核分 {100. * support:.1f}"
+                row = QListWidgetItem(caption)
+                row.setToolTip(detail)
+                row.setData(Qt.ItemDataRole.UserRole, index)
                 if track.label:
                     row.setForeground(QColor(STATE_COLORS["keep" if track.label == "meteor" else "reject"]))
                 self.candidate_list.addItem(row)
         active = self._review_row(item)
-        self.candidate_list.setCurrentRow(active, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self._select_candidate_index(active)
         self.candidate_list.blockSignals(False)
         self._set_candidate(active, remember=(
             self._selection_identity is None and self._selection_geometry is None))
@@ -1398,7 +1691,18 @@ class ScreeningModule(QWidget):
                     self._selection_geometry.matches(TrackGeometry.from_candidate(
                         candidate, item.analysis_width, item.analysis_height))]
             return rows[0] if len(rows) == 1 else -1
-        return next((index for index, track in enumerate(item.candidates) if not track.label), 0)
+        return next((index for index in self._candidate_order if not item.candidates[index].label), 0)
+
+    def _set_candidate_row(self, row):
+        index = self._candidate_order[row] if 0 <= row < len(self._candidate_order) else -1
+        self._set_candidate(index)
+
+    def _select_candidate_index(self, index):
+        row = self._candidate_order.index(index) if index in self._candidate_order else -1
+        self.candidate_list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def _selected_candidate_indices(self):
+        return sorted(row.data(Qt.ItemDataRole.UserRole) for row in self.candidate_list.selectedItems())
 
     def _set_candidate(self, row, *, remember=True):
         changed = row != self.active_candidate
@@ -1459,7 +1763,15 @@ class ScreeningModule(QWidget):
     def _refresh_controls(self):
         selected = self.current_path in self.by_path
         busy = self.analysis_running or self._busy_import or self._handoff_running
-        self.directml.setEnabled(not busy)
+        highres_running = self._highres_token is not None
+        temporal_running = self._temporal_token is not None
+        self.directml.setEnabled(not busy and not highres_running and not temporal_running)
+        self.highres_scan.setEnabled(selected and not busy and not highres_running and not temporal_running)
+        self.temporal_button.setVisible(self.analyzed or temporal_running)
+        self.temporal_button.setEnabled(self.analyzed and len(self.results)>=3 and
+                                        not (busy or highres_running or temporal_running))
+        self.highres_model.setEnabled(not highres_running)
+        self.highres_gpu.setEnabled(not highres_running)
         stopping = bool(self.analysis_token and self.analysis_token.cancelled)
         self.counts.setText(f"显示 {self._filtered_count} / {len(self.results)} 张")
         self.folder_label.setVisible(bool(self.folder) and self.height() >= 340)
@@ -1473,7 +1785,7 @@ class ScreeningModule(QWidget):
         for button in (self.change_folder, self.change_files, self.import_button, self.import_files):
             button.setEnabled(not self._busy_import and not self._handoff_running)
         self.start_button.setVisible(not self.analysis_running)
-        self.start_button.setEnabled(not busy and len(self.results) >= 3)
+        self.start_button.setEnabled(not busy and not highres_running and not temporal_running and len(self.results) >= 3)
         self.start_button.setText("继续分析" if self._paused else "重新分析" if self.analyzed else "开始分析")
         primary_analysis = not self.analyzed or self._paused
         if self.start_button.property("primary") != primary_analysis:
@@ -1490,6 +1802,8 @@ class ScreeningModule(QWidget):
         self.progress_label.setVisible(bool(self.progress_label.text()) and bool(self.folder))
         for button in self.photo_actions:
             button.setEnabled(selected)
+        photo_workflow = getattr(self.window_api, "photo_workflow", None) is not None
+        self.mark_base.setVisible(not photo_workflow)
         self.mark_base.setEnabled(selected and not self._handoff_running)
         self.mark_base.setText("取消干净底图" if selected and self.current_path == self.clean_base else "设为合成干净底图")
         self.manual_button.setEnabled(selected and self.current_path in self._preview_cache)
@@ -1500,9 +1814,12 @@ class ScreeningModule(QWidget):
         reason = ("分析结束后可带入或导出" if waiting else
                   f"将带入 {count} 张保留原片及干净底图" if count and self.clean_base else
                   f"将带入全部 {count} 张保留原片" if count else "先保留流星照片")
+        if photo_workflow:
+            reason = f"已保留 {len(self._kept)} 张流星照片" if self._kept else "先保留流星照片"
         self.kept_label.setText(reason)
         self.kept_label.setToolTip(reason)
         for button in (self.handoff_button, self.align_button):
+            button.setVisible(not photo_workflow)
             button.setEnabled(bool(count) and not busy and not self._paused)
             button.setToolTip(reason)
         self.export_button.setEnabled(self.can_export() and not self._handoff_running)
@@ -1579,7 +1896,7 @@ class ScreeningModule(QWidget):
 
     def _label_candidate(self, label):
         item = self.by_path.get(self.current_path)
-        indices = sorted(self.candidate_list.row(row) for row in self.candidate_list.selectedItems())
+        indices = self._selected_candidate_indices()
         if item is None or not indices:
             return
         pending = any(not item.candidates[index].label for index in indices)
@@ -1595,8 +1912,7 @@ class ScreeningModule(QWidget):
         item = self.by_path.get(self.current_path)
         if item is None:
             return
-        indices = (list(range(len(item.candidates))) if all_tracks else
-                   sorted(self.candidate_list.row(row) for row in self.candidate_list.selectedItems()))
+        indices = list(range(len(item.candidates))) if all_tracks else self._selected_candidate_indices()
         if indices:
             self._change_candidates(item, indices, remove=True)
             self.window_api.show_status(f"已清除 {len(indices)} 条候选 · {Path(item.path).name}")
@@ -1716,7 +2032,7 @@ class ScreeningModule(QWidget):
             if distance < threshold:
                 threshold, nearest = distance, index
         if nearest is not None:
-            self.candidate_list.setCurrentRow(nearest, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self._select_candidate_index(nearest)
 
     def _table_menu(self, position):
         row = self.photo_table.itemAt(position)
@@ -1741,13 +2057,14 @@ class ScreeningModule(QWidget):
             action.triggered.connect(lambda checked=False, label=decision: self._decide(
                 label, paths=paths, advance=False))
         menu.addSeparator()
-        base = menu.addAction("取消干净底图" if path == self.clean_base else "设为合成干净底图")
-        base.setEnabled(not multi and not self._handoff_running)
-        base.triggered.connect(lambda: self._toggle_clean_base(path))
-        if multi:
-            stack = menu.addAction("送入「暗房」堆栈降噪 →")
-            stack.setEnabled(not busy)
-            stack.triggered.connect(lambda: self._handoff_stack(paths))
+        if getattr(self.window_api, "photo_workflow", None) is None:
+            base = menu.addAction("取消干净底图" if path == self.clean_base else "设为合成干净底图")
+            base.setEnabled(not multi and not self._handoff_running)
+            base.triggered.connect(lambda: self._toggle_clean_base(path))
+            if multi:
+                stack = menu.addAction("送入「暗房」堆栈降噪 →")
+                stack.setEnabled(not busy)
+                stack.triggered.connect(lambda: self._handoff_stack(paths))
         remove = menu.addAction("从列表移除选中照片")
         remove.setEnabled(not busy)
         remove.triggered.connect(lambda: self._remove_photos(paths))
@@ -1941,11 +2258,14 @@ class ScreeningModule(QWidget):
         if record:
             record(self, f"调整筛选灵敏度（{after}）", before, after, self.sensitivity.setValue)
 
-    def handoff(self, target="composition"):
+    def can_workflow_handoff(self, base):
+        return self.can_export() and any(item.path != base.get("source_path") for item in self._kept)
+
+    def handoff(self, target="composition", *, workflow_base=None):
         if not self.can_export() or self._handoff_running:
             return
-        base = self.clean_base
-        if base and self._base_conflict(base):
+        base = workflow_base.get("source_path") if workflow_base is not None else self.clean_base
+        if workflow_base is None and base and self._base_conflict(base):
             self.window_api.show_status("当前底图已保留或含确认流星，请更换或取消干净底图")
             return
         selected = [item for item in self._kept if item.path != base]
@@ -1976,6 +2296,8 @@ class ScreeningModule(QWidget):
                         tracks.append([start[0] * (width - 1), start[1] * (height - 1),
                                        end[0] * (width - 1), end[1] * (height - 1)])
                 items.append({"path": str(path), "tracks": tracks, "width": width, "height": height})
+            if workflow_base is not None:
+                return items, workflow_base
             return (items, base, dimensions(base)) if base else (items,)
 
         self._handoff_token = object()
@@ -2051,6 +2373,9 @@ class ScreeningModule(QWidget):
                 "reviews": self._reviews.version}
 
     def load_state(self, data):
+        self._cancel_highres_review()
+        self._cancel_temporal_review()
+        self._highres_result = None
         if self.analysis_token is not None:
             self.analysis_token.pause_requested = False
             self.analysis_token.cancel()
@@ -2138,9 +2463,13 @@ class ScreeningModule(QWidget):
         if self.current_path:
             self.select_photo(self.current_path)
             if "active_candidate" in data:
-                self.candidate_list.setCurrentRow(data["active_candidate"], QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                self._select_candidate_index(data["active_candidate"])
 
     def shutdown(self):
+        if self._temporal_token is not None:
+            self._temporal_token.cancel()
+        if self._highres_token is not None:
+            self._highres_token.cancel()
         if self.analysis_token is not None:
             self.analysis_token.cancel()
         self._previews.clear()

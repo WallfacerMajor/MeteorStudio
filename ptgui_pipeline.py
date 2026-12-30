@@ -1329,6 +1329,7 @@ def run_alignment_pipeline(
     screening_handoff: dict | None = None,
     exact_directory: bool = False,
     local_projection: bool = False,
+    reference_lens: ImageLensInfo | None = None,
 ) -> AlignmentResult:
     if not base.is_file() or not meteor_files:
         raise ValueError("请选择对齐参考图和至少一张流星原图")
@@ -1388,7 +1389,7 @@ def run_alignment_pipeline(
         if cancel_check is not None:
             cancel_check()
         report(value, text)
-    base_lens = read_lens_info(
+    base_lens = reference_lens or read_lens_info(
         base,
         focal_length if reference_focal_length is None else reference_focal_length,
         sensor_diagonal,

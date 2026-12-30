@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from studio_qt.app import MainWindow
 from studio_qt.history import History
@@ -216,18 +216,27 @@ class GlobalHistoryTests(unittest.TestCase):
         self.assertTrue(panel.isVisible())
         self.assertGreaterEqual(step - 1, 6)
 
-        def select(index):
-            item = panel.topLevelItem(index)
+        def select(index, *, label=None):
+            item = next(panel.topLevelItem(row) for row in range(panel.topLevelItemCount())
+                        if panel.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole) == index and
+                        (label is None or panel.topLevelItem(row).text(1) == label))
             panel.scrollToItem(item)
             click(panel.viewport(), point=panel.visualItemRect(item).center())
 
-        select(start)
-        self.assertEqual(self.history.cursor, start)
-        self.assertEqual(self.window.current_module, "screening")
+        visible_steps = {panel.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole)
+                         for row in range(panel.topLevelItemCount())}
+        self.assertEqual(visible_steps, {before_drag, step})
+        self.assertFalse(panel.can_activate(start))
+        self.window.jump_from_history_panel(start)
+        select(before_drag, label="从对齐带入合成")
+        self.assertEqual(self.history.cursor, step)
+        self.assertEqual(self.window.current_module, "composite")
+        select(before_drag, label="本段操作前")
+        self.assertEqual(self.history.cursor, before_drag)
+        self.assertEqual(self.window.current_module, "composite")
+        self.assertEqual(composite.layers[0].primary.brightness_override, brightness)
         self.assertEqual(screen.clean_base, base)
         self.assertTrue(screen._keep(screen.by_path[keep]))
-        self.assertEqual((align.sources, align.reference_focal.value(), composite.layers), ([], 0., []))
-        self.assertEqual(panel.topLevelItem(step).text(0), "○")
         select(step)
         self.assertEqual(self.window.current_module, "composite")
         wait_for(lambda: composite.canvas.image_size == (320, 216), "跨步重做后的合成画布")
@@ -240,8 +249,8 @@ class GlobalHistoryTests(unittest.TestCase):
         self.assertEqual(self.history.cursor, undo_before)
         self.assertFalse(self.window.redo_button.isEnabled())
         self.assertEqual(len(self.history.entries), undo_before)
-        click(panel.clear_button)
-        self.assertEqual(self.history.cursor, 0)
+        self.assertIsNone(panel.controls.findChild(QWidget, "clearOperationHistory"))
+        self.assertIsNone(panel.controls.findChild(QWidget, "operationHistoryScope"))
         self.assertEqual(composite.layers[0].primary.brightness_override, 154)
 
     def test_darkroom_video_and_filmstrip_share_one_cursor(self):
@@ -285,17 +294,21 @@ class GlobalHistoryTests(unittest.TestCase):
 
         live = self.activate("live_video")
         live.import_paths([video])
-        wait_for(lambda: live.info is not None, "读取实拍视频")
+        wait_for(live.source_ready, "读取实拍视频")
         self.step("live_video", "导入视频")
-        before = live.background_speed.value()
-        live.background_speed.setValue(13)
-        self.step("live_video", "调整背景播放速度")
+        live._add_timeline_range(2, 5)
+        live.inspector.ensureWidgetVisible(live.segment_speed)
+        click(live.segment_speed)
+        live.segment_speed.selectAll()
+        QTest.keyClicks(live.segment_speed, "0.6")
+        QTest.keyClick(live.segment_speed, Qt.Key.Key_Return)
+        self.step("live_video", "调整区间速度")
         timelapse = self.activate("timelapse_video")
         self.undo()
         self.assertEqual(self.window.current_module, "live_video")
-        self.assertEqual(live.background_speed.value(), before)
+        self.assertEqual(next(item.peak for item in live._timeline_intervals if item.kind == "meteor"), 1.)
         self.redo()
-        self.assertEqual(live.background_speed.value(), 13)
+        self.assertEqual(next(item.peak for item in live._timeline_intervals if item.kind == "meteor"), .6)
 
         self.activate("timelapse_video")
         timelapse.import_paths([video])

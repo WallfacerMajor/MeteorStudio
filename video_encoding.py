@@ -5,6 +5,23 @@ from functools import lru_cache
 import subprocess
 import sys
 
+def output_dimensions(width, height, resolution=None):
+    """Preserve the input shape, with even pixel dimensions for H.264."""
+    if resolution is not None:
+        if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 2:
+            raise ValueError("输出分辨率的短边必须是至少 2 像素的整数")
+        scale = resolution / min(width, height)
+        width, height = round(width * scale), round(height * scale)
+    return width + width % 2, height + height % 2
+
+
+def output_size_filters(width, height, resolution=None):
+    out_width, out_height = output_dimensions(width, height, resolution)
+    if (width, height) == (out_width, out_height):
+        return []
+    if resolution is None:
+        return [f"pad={out_width}:{out_height}"]
+    return [f"scale={out_width}:{out_height}:flags=lanczos", "setsar=1"]
 
 class VideoEncoderError(RuntimeError):
     """FFmpeg rejected or stopped encoding the submitted video."""
