@@ -45,6 +45,8 @@ class LiveScanTransactionTest(unittest.TestCase):
         writer.release()
         self.module.import_paths([str(source)])
         wait_for(self.module.source_ready, "video open")
+        from studio_qt.packaged_dynamic_scan_smoke import choose_ground_mask
+        choose_ground_mask(lambda widget: QTest.mouseClick(widget, Qt.MouseButton.LeftButton), wait_for)
         self.original = {"manual_ranges": [[70, 78]], "candidates": [
             {"frame": 15, "last_frame": 21, "score": 80, "accepted": False, "decision": "exclude", "lines": []},
         ]}
@@ -52,10 +54,11 @@ class LiveScanTransactionTest(unittest.TestCase):
         self.module._after_review_edit()
         self.history = self.window.history.cursor
 
-    def scan(self, _source, _ignore, _decode, progress, _cancel, *, ground_progress):
+    def scan(self, _source, _ignore, _decode, progress, _cancel, *, ground_progress, ground_exclusion):
         progress(100, "扫描候选")
         ground_progress(100, "复核地景")
         event = SimpleNamespace(frame=43, last_frame=49, score=96, lines=[[.2, .1, .4, .3]])
+        self.module.info._scan_complete = True
         return self.module.info, [event], [], {}
 
     def exercise(self, completion):
@@ -105,6 +108,7 @@ class LiveScanTransactionTest(unittest.TestCase):
         rows = {row["frame"]: row for row in scan["candidates"]}
         self.assertEqual(rows[15], self.original["candidates"][0])
         self.assertEqual(rows[43]["last_frame"], 50)
+        self.assertTrue(scan["qt_scan_detection"]["refined"])
         self.assertEqual(self.window.history.cursor, self.history + 1)
 
     def test_cancelled_refinement_discards_worker_results(self):
@@ -117,6 +121,46 @@ class LiveScanTransactionTest(unittest.TestCase):
         self.assertTrue(any("测试精修故障" in message for message in errors))
         self.assertEqual(self.module.data["scan"], self.original)
         self.assertEqual(self.window.history.cursor, self.history)
+
+    def test_repeated_scan_reuses_after_threshold_and_manual_edits(self):
+        self.assertEqual(self.exercise("success"), [])
+        self.module._set_value("sensitivity", 49)
+        self.module.data["scan"]["manual_ranges"].append([85, 97])
+        expected = deepcopy(self.module.data["scan"])
+        history = self.window.history.cursor
+        with patch("video_workflow.scan_review") as scan:
+            QTest.mouseClick(self.module.scan_button, Qt.MouseButton.LeftButton)
+            wait_for(lambda: not self.module.has_modal_scan(), "reuse released")
+        scan.assert_not_called()
+        self.assertEqual(self.module.data["scan"], expected)
+        self.assertEqual(self.window.history.cursor, history)
+
+    def test_source_identity_detects_same_path_even_with_matching_size_and_mtime(self):
+        from studio_qt.live_scan_cache import scan_key
+
+        path = Path(self.module.current).with_name("identity.mp4")
+        path.write_bytes(b"x" * (48 * 1024))
+        first = scan_key(path, self.module.info, 0, "cpu", None)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, scan_key(path, self.module.info, 0, "cpu", None))
+
+        old = path.stat()
+        # Write outside the distributed samples and restore the apparent mtime.
+        with path.open("r+b") as changed:
+            changed.seek(6 * 1024)
+            changed.write(b"y")
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        second = scan_key(path, self.module.info, 0, "cpu", None)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first, second)
+
+        replacement = path.with_name("replacement.mp4")
+        replacement.write_bytes(path.read_bytes())
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        replacement.replace(path)
+        third = scan_key(path, self.module.info, 0, "cpu", None)
+        self.assertIsNotNone(third)
+        self.assertNotEqual(second, third)
 
 
 if __name__ == "__main__":

@@ -37,8 +37,8 @@
 无需安装 Python，可直接从 [GitHub Releases](https://github.com/WallfacerMajor/MeteorStudio/releases/latest) 下载：
 
 - `MeteorStudio-Windows-x64.zip`：Windows 64 位。
-- `MeteorStudio-0.3.5-arm64.dmg`：Apple Silicon Mac（M1/M2/M3/M4 等）。
-- `MeteorStudio-0.3.5-x86_64.dmg`：Intel Mac。
+- `MeteorStudio-0.4.0-arm64.dmg`：Apple Silicon Mac（M1/M2/M3/M4 等）。
+- `MeteorStudio-0.4.0-x86_64.dmg`：Intel Mac。
 
 各发行版由 GitHub Actions 在对应操作系统上构建。源码中的 Qt 工作台可按下文自行启动或打包。macOS 安装包的启动方法见 macOS 构建文档。
 
@@ -228,6 +228,6 @@ Windows 源码环境可用 `python -m meteor_accel status --verify-model` 检查
 
 ## 跨平台打包
 
-在 Windows 上运行 `build_windows.bat`，生成 `dist/MeteorStudio/MeteorStudio.exe` 和 `MeteorStudioCLI.exe`。在目标架构的 Mac 上运行 `./build_macos.command`，生成 `dist/MeteorStudio.app`。执行 `./build_macos_dmg.command 0.3.5` 还会生成相应架构的 DMG。
+在 Windows 上运行 `build_windows.bat`，生成 `dist/MeteorStudio/MeteorStudio.exe` 和 `MeteorStudioCLI.exe`。在目标架构的 Mac 上运行 `./build_macos.command`，生成 `dist/MeteorStudio.app`。执行 `./build_macos_dmg.command 0.4.0` 还会生成相应架构的 DMG。
 
 macOS 的视频导出使用本机安装的 FFmpeg 和 FFprobe。源码启动、签名和打包验证见 [macOS 构建文档](docs/MACOS_BUILD.md)。

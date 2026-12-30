@@ -405,6 +405,15 @@ class LiveVideoModule(VideoBase):
         self.keep.setToolTip("E：将当前选中的候选入选。")
         self.reject.setToolTip("Q：排除选中的候选，或恢复当前已排除项。")
         self.scan_button.setObjectName("live_scan")
+        scan_row = QHBoxLayout()
+        scan_position = review_layout.indexOf(self.scan_button)
+        review_layout.removeWidget(self.scan_button)
+        scan_row.addWidget(self.scan_button, 1)
+        self.force_scan_button = button("强制重扫", lambda: self.scan(force=True))
+        self.force_scan_button.setObjectName("live_force_scan")
+        self.force_scan_button.setToolTip("重新从源视频解码并检测流星，保留手工判断和标记。")
+        scan_row.addWidget(self.force_scan_button)
+        review_layout.insertLayout(scan_position, scan_row)
         self.canvas_tools = QWidget()
         self.canvas_tools.setObjectName("liveCanvasTools")
         self.canvas_tools.setProperty("panel", True)
@@ -853,7 +862,10 @@ class LiveVideoModule(VideoBase):
                          for row in rows)
         self.ground_mask_edit.setEnabled(ready and idle)
         self.scan_button.setEnabled(confirmed and idle)
-        self.scan_button.setToolTip("" if confirmed else "先在左侧确认地景蒙版或选择不排除地景。")
+        self.scan_button.setToolTip("源视频和扫描条件一致时复用已完成的检测。" if confirmed else
+                                    "先在左侧确认地景蒙版或选择不排除地景。")
+        self.force_scan_button.setVisible(bool(rows or (self.data and self.data["scan"].get("qt_scan_detection"))))
+        self.force_scan_button.setEnabled(confirmed and idle)
         self.exclude_ground.setEnabled(idle and confirmed and bool(rows))
         if not idle:
             hint = "当前视频操作完成后可排除地景干扰。"
@@ -922,7 +934,7 @@ class LiveVideoModule(VideoBase):
         self._refresh()
         self._close_scan_dialog()
 
-    def scan(self):
+    def scan(self, *, force=False):
         if not self.info or self.stage != 0 or self._operation is not None:
             return
         ground_mask = self._confirmed_ground_mask()
@@ -930,35 +942,49 @@ class LiveVideoModule(VideoBase):
             self._open_ground_mask()
             return
         source = self.current
+        source_info = self.info
         state = deepcopy(self.data)
         before = state["scan"]
 
         def work(update, cancel):
+            from studio_qt.live_scan_cache import preserve_reviewed_tracks, reusable_scan, scan_key
             from video_workflow import initial_interval_project, scan_review
 
             path = Path(source)
+            identity_args = (path, source_info, state["ignore"], state["decode_mode"], ground_mask, cancel)
+            key = scan_key(*identity_args)
+            reuse = not force and reusable_scan(before, key)
+            refine = state["refine_after_scan"] and (not reuse or not before["qt_scan_detection"]["refined"])
+            if reuse and (not refine or not before["candidates"]):
+                return source, before, None, False, True, state["active"]
             scan_end = 85. if state["refine_after_scan"] else 100.
-            detect_end = scan_end * .8
-            info, events, risks, _ = scan_review(
-                path, state["ignore"], state["decode_mode"],
-                lambda value, message: update(detect_end * value / 100., message), cancel,
-                ground_exclusion=ground_mask,
-                ground_progress=lambda value, message: update(detect_end + (scan_end - detect_end) * value / 100., message))
-            project = initial_interval_project(path, info, events, risks, state["sensitivity"],
-                                               state["ignore"], state["decode_mode"], ground_exclusion=ground_mask)
-            # Stage the new findings together with explicit decisions and hand edits.
-            def identity(row):
-                return row["frame"], tuple(tuple(line) for line in row.get("lines", ()))
-
-            kept = {identity(row): row for row in before.get("candidates", ())
-                    if row.get("decision", "auto") != "auto"}
-            project["candidates"] = [kept.pop(identity(row), row) for row in project["candidates"]]
-            project["candidates"].extend(kept.values())
-            project["manual_ranges"] = deepcopy(before.get("manual_ranges", []))
-            project["candidates"] = filter_confirmed_ground(project["candidates"], ground_mask, info.width, info.height,
-                                                            state["sensitivity"])
+            active = state["active"]
+            if reuse:
+                project = deepcopy(before)
+                info = source_info
+                verified = True
+                update(scan_end, "已复用扫描结果，正在精修入选轨迹…")
+            else:
+                detect_end = scan_end * .8
+                update(0., "正在从源视频重新扫描…" if force or before else "正在扫描源视频…")
+                info, events, risks, _ = scan_review(
+                    path, state["ignore"], state["decode_mode"],
+                    lambda value, message: update(detect_end * value / 100., message), cancel,
+                    ground_exclusion=ground_mask,
+                    ground_progress=lambda value, message: update(detect_end + (scan_end - detect_end) * value / 100., message))
+                if (info.width, info.height, info.fps, info.frames) != (
+                        source_info.width, source_info.height, source_info.fps, source_info.frames):
+                    raise ValueError("源视频的尺寸、帧率或帧数已变化，请重新打开视频。")
+                verified = getattr(info, "_scan_complete", False)
+                project = initial_interval_project(path, info, events, risks, state["sensitivity"],
+                                                   state["ignore"], state["decode_mode"], ground_exclusion=ground_mask)
+                rows, old_indexes = preserve_reviewed_tracks(before.get("candidates", ()), project["candidates"])
+                active = old_indexes.get(active, -1)
+                project["manual_ranges"] = deepcopy(before.get("manual_ranges", []))
+                project["candidates"] = filter_confirmed_ground(rows, ground_mask, info.width, info.height,
+                                                                state["sensitivity"])
             project["intervals"] = [asdict(item) for item in base_intervals({**state, "scan": project}, info)]
-            refined = bool(state["refine_after_scan"] and project["candidates"])
+            refined = bool(refine and project["candidates"])
             if refined:
                 from video_timing_refine import refine_project_video_timing
 
@@ -966,9 +992,13 @@ class LiveVideoModule(VideoBase):
                 project, _ = refine_project_video_timing(
                     project, path, lambda value, message: update(scan_end + (100. - scan_end) * value / 100., message),
                     cancel)
-            return source, before, project, refined
+            if key is not None and scan_key(*identity_args) != key:
+                raise ValueError("源视频或检测条件在扫描期间发生变化，本次结果未应用。")
+            if key is not None and verified:
+                project["qt_scan_detection"] = {"key": key, "refined": bool(state["refine_after_scan"])}
+            return source, before, project, refined, reuse, active
 
-        self._run_operation("scan", "扫描流星", work)
+        self._run_operation("scan", "强制重扫" if force else "扫描流星", work)
 
     def _refine_timing(self):
         if not self.info or not self._rows() or self._operation is not None:
@@ -1046,16 +1076,19 @@ class LiveVideoModule(VideoBase):
 
     @history_edit("生成实拍流星候选")
     def _install_scan_result(self, result):
-        source, before, project, refined = result
+        source, before, project, refined, reused, active = result
         state = self.states.get(source)
         if state is None or state["scan"] != before:
             return "候选已更新，本次结果未应用"
+        if project is None:
+            return f"已复用扫描结果 · {len(before['candidates'])} 条候选"
         if source == self.current:
             self._checkpoint()
-        state.update(scan=project, active=-1)
+        state.update(scan=project, active=active)
         self._after_review_edit()
         suffix = " · 已精修入选轨迹" if refined else ""
-        return f"扫描完成 · {len(project['candidates'])} 条候选{suffix}"
+        method = "已复用扫描结果" if reused else "扫描完成"
+        return f"{method} · {len(project['candidates'])} 条候选{suffix}"
 
     @history_edit("应用实拍轨迹复核")
     def _install_review_result(self, kind, result):
@@ -3594,8 +3627,8 @@ class LiveVideoModule(VideoBase):
         if not self._frame_pending:
             self._show_manual_track_gesture()
 
-    def _place_frame(self, image):
-        super()._place_frame(image)
+    def _place_frame(self, image, *, frame_identity=None):
+        super()._place_frame(image, frame_identity=frame_identity)
         self._show_manual_track_gesture()
 
     def _place_same_frame(self, index, image):

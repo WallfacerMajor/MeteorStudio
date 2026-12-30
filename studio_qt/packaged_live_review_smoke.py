@@ -15,6 +15,8 @@ from studio_qt.tests.acceptance_fixtures import snapshots
 
 
 def check_background_drag(workbench, root, report, record, *, click, wait, native_dpi):
+    if os.environ.get("METEOR_QT_SMOKE_LIVE_FRAME_CACHE") == "1":
+        return check_display_frame_cache(workbench, root, record, wait=wait, native_dpi=native_dpi)
     if os.environ.get("METEOR_QT_SMOKE_LIVE_GROUND") == "1":
         return check_ground_exclusion(workbench, root, record, wait=wait, native_dpi=native_dpi)
     if os.environ.get("METEOR_QT_SMOKE_LIVE_CURVES") == "1":
@@ -76,6 +78,163 @@ def _click_ready(widget, point=None):
     assert widget.visibleRegion().contains(point), (widget.objectName(), point)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=point)
     QApplication.processEvents()
+
+
+def check_display_frame_cache(workbench, root, record, *, wait, native_dpi):
+    import time
+
+    import cv2
+    import numpy as np
+
+    def make_source(path, offset):
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"FFV1"), 25., (320, 180))
+        assert writer.isOpened(), path
+        try:
+            for frame in range(88):
+                writer.write(np.full((180, 320, 3), (frame, 110, offset), np.uint8))
+        finally:
+            writer.release()
+
+    first, second, replacement = (root / f"{name}.mkv" for name in ("source", "second", "replacement"))
+    for path, offset in ((first, 40), (second, 80), (replacement, 120)):
+        make_source(path, offset)
+    fixture = root / "display-cache-project.json"
+    fixture.write_text(json.dumps({
+        "workflow": "meteor_intervals", "video_path": str(first), "candidates": [],
+        "manual_ranges": [[15, 27], [47, 53]], "qt_meteor_speed": 50, "transition_seconds": .1,
+        "qt_background_speed": 8,
+    }), encoding="utf-8")
+    workbench.resize(1280, 800)
+    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(fixture), "")):
+        _click_ready(workbench.home_page.home.findChild(QPushButton, "homeOpenProject"))
+    wait(lambda: workbench.current_project is not None, "display-cache fixture opens")
+    project = workbench.current_project
+    video = project.live_video
+    wait(video.source_ready, "first cache fixture frame is displayed")
+    choose_ground_mask(_click_ready, wait)
+    decoder, cache = video._frame_decoder, video._display_frames
+
+    def frame_presented(index, red=40):
+        canvas = video.canvas
+        if canvas.presented_frame != (video._frame_version, index):
+            return False
+        color = canvas.image_for_thumbnail().pixelColor(20, 20)
+        return (color.red(), color.green(), color.blue()) == (red, 110, index)
+
+    def timeline_point(frame):
+        return QPoint(video.timeline._x(frame), 5)
+
+    def seek(frame, red=40):
+        _click_ready(video.timeline, timeline_point(frame))
+        actual = video._source_frame_at(frame)
+        wait(lambda: frame_presented(actual, red), f"exact displayed frame {actual}/{red}")
+
+    metrics = {}
+    for cached in (False, True):
+        cache.clear()
+        cache.enabled = cached
+        cache.byte_limit = 0
+        cache._memory_checked = float("-inf")
+        before = decoder.reads
+        started = time.monotonic()
+        for _ in range(3):
+            for frame in (16, 19, 22, 19):
+                seek(frame)
+        metrics["cached" if cached else "uncached"] = {
+            "reads": decoder.reads - before, "seconds": round(time.monotonic() - started, 3),
+        }
+    assert metrics["uncached"]["reads"] == 12 and metrics["cached"]["reads"] == 3, metrics
+    assert cache.hits >= 9 and 0 < cache.bytes_used <= cache.byte_limit
+
+    QTest.mousePress(video.timeline, Qt.MouseButton.LeftButton, pos=timeline_point(29))
+    QTest.mouseMove(video.timeline, timeline_point(35))
+    QTest.mouseMove(video.timeline, timeline_point(56))
+    QTest.mouseRelease(video.timeline, Qt.MouseButton.LeftButton, pos=timeline_point(56))
+    wait(lambda: frame_presented(56) and video._frame_job is None, "latest real slider drag wins")
+    before = decoder.reads
+    seek(19)
+    assert decoder.reads == before, "rewind reused the display image"
+
+    key = next(iter(video._clip_cards))
+    strip = project.filmstrip
+    item = strip.model.index(strip.model.rows[key])
+    _click_ready(strip.view.viewport(), strip.view.visualRect(item).center())
+    lead, stop = video._review_loop_range
+    visited = []
+    video.timeline.valueChanged.connect(visited.append)
+    wait(lambda: sum(a == stop and b == lead for a, b in zip(visited, visited[1:])) >= 2,
+         "two real playback loops retain the current frame window")
+    _click_ready(video.play)
+    wait(lambda: video._frame_job is None, "loop paused and any in-flight frame finished")
+    assert all(cache.contains(index) for index in range(lead, stop + 1))
+
+    _click_ready(video.stages.button(2))
+    _click_ready(video.play_mode)
+    assert video._play_kind == "retime"
+    seekable = next(i for i in range(video.timeline.maximum())
+                    if video._source_frame_at(i) == video._source_frame_at(i + 1))
+    seek(seekable)
+    before = decoder.reads
+    seek(seekable + 1)
+    assert decoder.reads == before
+    _click_ready(video.play_mode)
+    assert video._play_kind == "source"
+    wait(lambda: video._frame_job is None, "settled after switching back to original")
+
+    cache._memory_checked = float("-inf")
+    with patch("studio_qt.video_display_frames.display_frame_budget", return_value=320 * 180 * 3 * 2):
+        for frame in (69, 70, 71):
+            seek(frame)
+        assert cache.frame_bytes > 0 and 0 < cache.bytes_used <= cache.byte_limit
+        assert len(cache._frames) <= 2
+
+    failures = []
+    original_read = decoder.read
+
+    def fail_once(version, index):
+        if index == 77:
+            decoder.release()
+            raise ValueError("display-cache fixture read error")
+        return original_read(version, index)
+
+    with (patch.object(decoder, "read", side_effect=fail_once),
+          patch.object(project, "show_error", side_effect=lambda message, *args, **kwargs: failures.append(message))):
+        _click_ready(video.timeline, timeline_point(77))
+        wait(lambda: len(failures) == 1 and not video._frame_pending, "recoverable foreground decode error")
+    seek(77)
+
+    with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(second)], "")):
+        _click_ready(video.append_video)
+
+    def switch_to(path):
+        def choose():
+            menu = video.source_menu
+            action = next((item for item in menu.actions() if item.text() == path.name), None)
+            if action is not None and menu.isVisible():
+                _click_ready(menu, menu.actionGeometry(action).center())
+            elif menu.isVisible():
+                menu.close()
+
+        QTimer.singleShot(50, choose)
+        _click_ready(video.source_switch)
+
+    switch_to(second)
+    wait(lambda: video.current == str(second) and video.source_ready(), "second source selected with its own pixels")
+    choose_ground_mask(_click_ready, wait)
+    seek(77, 80)
+    switch_to(first)
+    wait(lambda: video.current == str(first) and video.source_ready(), "back to first source")
+    seek(77)
+    wait(lambda: decoder.capture is None, "paused source releases the decoder while retaining its cached images")
+    version = video._frame_version
+    replacement.replace(first)
+    wait(lambda: video.source_ready() and video._frame_version != version and frame_presented(77, 120),
+         "file watcher invalidates and replaces the displayed pixels at the same path")
+    record["native"] = native_dpi(workbench)
+    record["display_cache"] = {**metrics, "rewind_cache_hit": True, "true_loops": 2,
+                               "retime_reused_source": True, "bounded_cache_bytes": 320 * 180 * 3 * 2,
+                               "drag_last_request": True, "source_switch": True, "path_replacement": True,
+                               "read_error_recovery": True, "idle_release": True}
 
 
 def check_candidate_search(workbench, root, report, record, *, wait, native_dpi):

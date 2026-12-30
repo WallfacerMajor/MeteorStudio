@@ -23,9 +23,12 @@ _DECODE_LABELS = {'cpu': 'CPU 解码', 'nvidia': '显卡解码',
 
 def _frames(path: Path, info: VideoInfo, width: int, height: int,
             cancel_event=None, decode_mode: str = 'auto', decode_status=None):
+    def verified(complete):
+        info._ffmpeg_scan_complete = complete
+
     yield from iter_segment_frames(path, info, width, height,
                                    mode=decode_mode, cancel_event=cancel_event,
-                                   decode_status=decode_status)
+                                   decode_status=decode_status, verify_complete=verified)
 
 
 def scan_video(path: Path, ignore_bottom_percent: float,
@@ -102,6 +105,10 @@ def scan_video(path: Path, ignore_bottom_percent: float,
     if events:
         progress(99., "正在估计天空范围和全片灯光变化")
     info._ground_evidence = scene.finish(path, info, cancel_event) if events else None
+    # A clean FFmpeg EOF can legitimately differ from header frame counts,
+    # while a short OpenCV read alone cannot certify a complete scan.
+    confirmed = getattr(info, "_ffmpeg_scan_complete", None)
+    info._scan_complete = bool(processed and (confirmed if confirmed is not None else processed >= info.frames))
     progress(100., f'扫描完成：{len(events)} 个待审核候选')
     return info, events
 

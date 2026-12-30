@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from studio_qt.history import history_edit
 
-from PySide6.QtCore import QSignalBlocker, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import QFileSystemWatcher, QSignalBlocker, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox,
                                QFileDialog, QGridLayout, QHBoxLayout, QListWidget, QListWidgetItem,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCo
 from output_paths import new_output_dir
 from studio_qt.jobs import Job, JobSignals
 from studio_qt.modules.workflow_widgets import WorkflowModule, button, discover_paths, filter_for, label, show_folder
+from studio_qt.video_display_frames import DisplayFrameCache, DisplayFrameDecoder, video_source_version
 from studio_qt.widgets.photo_canvas import photo_image
 from video_meteor_core import ENCODING_QUALITIES, VIDEO_SUFFIXES
 
@@ -273,12 +274,15 @@ class VideoBase(WorkflowModule):
         self._serial = 0
         self._frame_pending = False
         self._frame_wanted = None
+        self._frame_job = None
+        self._frame_version = None
+        self._probe_request = 0
+        self._watch_display_source = self.module_id == "live_video"
+        self._display_frames = DisplayFrameCache(self._watch_display_source)
+        self._frame_decoder = DisplayFrameDecoder()
         self._play_kind = "source"
         self._review_end = None
         self._same_preview = None
-        self._capture = None
-        self._capture_path = ""
-        self._capture_next = -1
         self._canvas_path = ""
         self._poster_frames = {}
         self._poster_pending = set()
@@ -287,6 +291,13 @@ class VideoBase(WorkflowModule):
         self._frames = JobSignals(self)
         self._frames.result.connect(self._display_frame, Qt.ConnectionType.QueuedConnection)
         self._frames.error.connect(self._frame_error, Qt.ConnectionType.QueuedConnection)
+        self._frame_idle = QTimer(self, singleShot=True, interval=1600)
+        self._frame_idle.timeout.connect(self._release_idle_frame_decoder)
+        self._frame_prefetch = QTimer(self, singleShot=True, interval=8)
+        self._frame_prefetch.timeout.connect(self._prefetch_review_frame)
+        self._frame_watch = QFileSystemWatcher(self)
+        self._frame_watch.fileChanged.connect(self._display_source_changed)
+        self._frame_watch.directoryChanged.connect(self._display_source_changed)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._same_timer = QTimer(self)
@@ -314,6 +325,7 @@ class VideoBase(WorkflowModule):
         self.timeline.valueChanged.connect(self._seek)
         self.timeline.candidateClicked.connect(self._review_candidate)
         self.timeline.seekStarted.connect(self._pause_review)
+        self.timeline.sliderReleased.connect(self._retry_unshown_frame)
         self.timeline.sliderReleased.connect(self.window_api.remember_view)
         self.timeline_scale = label("缩放 1×", muted=True)
         self.timeline_scale.setFixedWidth(64)
@@ -487,10 +499,9 @@ class VideoBase(WorkflowModule):
         if path == self.current or path not in self.states or not Path(path).is_file():
             return
         self._stop_playback()
-        self._serial += 1
-        self._frame_wanted = None
         self._clear_manual()
         self.current = path
+        self._reset_display_source(self._observe_display_source())
         self.info = None
         self.canvas.set_image(None)
         self._canvas_path = ""
@@ -512,10 +523,63 @@ class VideoBase(WorkflowModule):
     def _probe(self):
         if not self.current:
             return
-        path = self.current
         from video_meteor_core import probe_video
 
-        self._run("probe", lambda: (path, probe_video(Path(path))))
+        version = self._observe_display_source()
+        if version != self._frame_version:
+            self._reset_display_source(version)
+        self._probe_request += 1
+        if version is not None:
+            self._run(("probe", self._probe_request, version), lambda: probe_video(Path(version.path)))
+
+    def _observe_display_source(self):
+        return video_source_version(self.current, check_file=self._watch_display_source)
+
+    def _watch_source_paths(self):
+        watched = set(self._frame_watch.files() + self._frame_watch.directories())
+        desired = set()
+        if self._watch_display_source and self.current:
+            parent = Path(self.current).parent
+            if parent.is_dir():
+                desired.add(str(parent))
+            if self._frame_version is not None:
+                desired.add(self.current)
+        if watched - desired:
+            self._frame_watch.removePaths(sorted(watched - desired))
+        if desired - watched:
+            self._frame_watch.addPaths(sorted(desired - watched))
+
+    def _reset_display_source(self, version):
+        self._serial += 1
+        self._frame_wanted = None
+        self._frame_pending = False
+        self._frame_version = version
+        self._display_frames.clear()
+        self._frame_idle.stop()
+        self._frame_prefetch.stop()
+        self._frame_pool.start(self._frame_decoder.release)
+        self._watch_source_paths()
+
+    def _display_source_changed(self, _path=None):
+        if self._frame_decoder.closed.is_set() or self._play_kind == "same":
+            return
+        version = self._observe_display_source()
+        if version == self._frame_version:
+            self._watch_source_paths()
+            return
+        self._stop_playback()
+        self._clear_manual()
+        self._reset_display_source(version)
+        self._play_kind = "source"
+        self.info = None
+        self._canvas_path = ""
+        self._poster_frames.pop(self.current, None)
+        self.canvas.set_image(None)
+        self._refresh()
+        if version is not None:
+            self._probe()
+        else:
+            self.sourceLoadFinished.emit(False)
 
     def _queue_posters(self):
         # The filmstrip requests visible video cards lazily. Current playback
@@ -843,67 +907,123 @@ class VideoBase(WorkflowModule):
             self._same_preview.request(frame)
             self._same_timer.start()
             return
+        if self._watch_display_source and self._observe_display_source() != self._frame_version:
+            self._display_source_changed()
+            return
+        if self._frame_version is None:
+            return
         frame = self._source_frame_at(frame)
         self._source_frame = frame
         if self._play_kind == "source":
             self.data["frame"] = frame
-        self._frame_wanted = (self._serial, self.current, frame)
+        self._frame_wanted = (self._serial, self._frame_version, frame)
+        self._frame_prefetch.stop()
         self._request_frame()
 
     def _source_frame_at(self, frame):
         return frame
 
     def _request_frame(self):
-        if self._frame_pending or not self._frame_wanted:
+        key = self._frame_wanted
+        if key is None or self._play_kind == "same":
+            self._frame_pending = False
             return
-        serial, source, index = self._frame_wanted
-        self._frame_wanted = None
+        if key[:2] != (self._serial, self._frame_version):
+            self._frame_wanted = None
+            self._frame_pending = False
+            return
+        self._display_frames.check_limit()
+        image = self._display_frames.get(key[2], count=self._frame_job is None)
+        if image is not None:
+            self._present_source_frame(key, image)
+            return
         self._frame_pending = True
+        if self._frame_job is None:
+            self._start_frame_job(key)
 
-        def work():
-            import cv2
-
-            if source != self._capture_path:
-                if self._capture is not None:
-                    self._capture.release()
-                self._capture = cv2.VideoCapture(source)
-                self._capture_path = source
-                self._capture_next = 0
-            if index != self._capture_next:
-                self._capture.set(cv2.CAP_PROP_POS_FRAMES, index)
-            ok, frame = self._capture.read()
-            if not ok:
-                self._capture_next = -1
-                raise ValueError(f"无法读取第 {index} 帧")
-            self._capture_next = index + 1
-            factor = min(1., 1440 / max(frame.shape[:2]))
-            if factor < 1.:
-                frame = cv2.resize(frame, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-            return photo_image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-
-        self._frame_pool.start(Job((serial, source, index), work, self._frames))
+    def _start_frame_job(self, key, *, speculative=False):
+        self._frame_job = key, speculative
+        self._frame_idle.stop()
+        self._frame_pool.start(Job(key, lambda: self._frame_decoder.read(*key[1:]), self._frames))
 
     def _display_frame(self, key, image):
-        self._frame_pending = False
-        serial, source, index = key
-        if source in self.states and source not in self._poster_frames:
-            self._poster_frames[source] = image.scaled(192, 134, Qt.AspectRatioMode.KeepAspectRatio,
-                                                       Qt.TransformationMode.SmoothTransformation)
-            self.refresh_filmstrip()
-        if (serial, source, index) == (self._serial, self.current, self._source_frame) and self.info:
-            self._place_frame(image)
-            self._overlay(index)
+        self._frame_job = None
+        if self._frame_decoder.closed.is_set():
+            return
+        self._frame_idle.start()
+        _, version, index = key
+        if version == self._frame_version and self.info and self._play_kind != "same":
+            if self._observe_display_source() != version:
+                self._display_source_changed()
+                return
+            loop = self._review_source_bounds()
+            short = self._display_frames.short_loop(loop, self.info.fps)
+            self._display_frames.put(index, image, protect=loop if short else None,
+                                     streaming=bool(loop and not short))
+            if key == self._frame_wanted:
+                self._present_source_frame(key, image)
+                return
         self._request_frame()
 
     def _frame_error(self, key, error, details):
-        self._frame_pending = False
-        if key[0] == self._serial:
+        job, self._frame_job = self._frame_job, None
+        if self._frame_decoder.closed.is_set():
+            return
+        if self._play_kind != "same" and self._observe_display_source() != self._frame_version:
+            self._display_source_changed()
+            return
+        if (self._play_kind != "same" and key == self._frame_wanted and
+                key[:2] == (self._serial, self._frame_version) and job is not None and not job[1]):
+            self._frame_wanted = None
+            self._frame_pending = False
             self.window_api.show_error(f"无法播放视频：{error}", details, module=self)
             self._timer.stop()
             self._update_play_caption()
             if not self.source_ready():
                 self.sourceLoadFinished.emit(False)
         self._request_frame()
+
+    def _retry_unshown_frame(self):
+        if (self.info is not None and self._play_kind != "same" and not self._frame_pending
+                and self.canvas._frame_identity != (self._frame_version, self._source_frame)):
+            self._seek(self.timeline.value())
+
+    def _present_source_frame(self, key, image):
+        self._frame_wanted = None
+        self._frame_pending = False
+        _, version, index = key
+        if self.current not in self._poster_frames:
+            self._poster_frames[self.current] = image.scaled(192, 134, Qt.AspectRatioMode.KeepAspectRatio,
+                                                            Qt.TransformationMode.SmoothTransformation)
+            self.refresh_filmstrip()
+        self._place_frame(image, frame_identity=(version, index))
+        self._overlay(index)
+        if self._timer.isActive() and self._review_source_bounds():
+            self._frame_prefetch.start()
+
+    def _review_source_bounds(self):
+        bounds = getattr(self, "_review_loop_range", None)
+        if bounds is None:
+            return None
+        return self._source_frame_at(bounds[0]), self._source_frame_at(bounds[1]) + 1
+
+    def _prefetch_review_frame(self):
+        if (self._frame_job is not None or self._frame_wanted is not None or self._frame_version is None
+                or self._play_kind == "same" or not self.info or not self._timer.isActive()
+                or self.timeline.isSliderDown()):
+            return
+        bounds = self._review_source_bounds()
+        if not self._display_frames.short_loop(bounds, self.info.fps):
+            return
+        first, last = self._review_loop_range
+        frame = first if self.timeline.value() >= last else self.timeline.value() + 1
+        index = self._source_frame_at(frame)
+        if not self._display_frames.contains(index):
+            self._start_frame_job((self._serial, self._frame_version, index), speculative=True)
+
+    def _release_idle_frame_decoder(self):
+        if self._frame_job is None:
+            self._frame_pool.start(self._frame_decoder.release)
 
     def _place_frame(self, image, *, frame_identity=None):
         first_frame = self._canvas_path != self.current
@@ -989,12 +1109,11 @@ class VideoBase(WorkflowModule):
             self._poster_pending.discard(path)
             self._poster_frames[path] = image
             self.refresh_filmstrip()
-        elif key[1] == "probe":
-            source, info = result
-            if source == self.current:
-                self.info = info
+        elif isinstance(key[1], tuple) and key[1][0] == "probe":
+            if self._accept_probe(key[1]):
+                self.info = result
                 self._refresh()
-                self._set_timeline(min(self._initial_source_frame(), info.frames - 1))
+                self._set_timeline(min(self._initial_source_frame(), result.frames - 1))
         elif key[1] == "scan":
             source, project = result
             self._scan_pending = False
@@ -1023,14 +1142,25 @@ class VideoBase(WorkflowModule):
         if isinstance(key[1], tuple) and key[1][0] == "poster":
             self._poster_pending.discard(key[1][1])
             return
+        probe = isinstance(key[1], tuple) and key[1][0] == "probe"
+        if probe and not self._accept_probe(key[1]):
+            return
         if key[1] == "scan":
             self._scan_pending = False
         if key[1] in ("same", "live"):
             self._prepare_pending = False
         self._refresh()
         self.window_api.show_error(f"视频处理未完成：{error}", details, module=self)
-        if key[1] == "probe" and not self.source_ready():
+        if probe and not self.source_ready():
             self.sourceLoadFinished.emit(False)
+
+    def _accept_probe(self, key):
+        if key[1:] != (self._probe_request, self._frame_version):
+            return False
+        if self._observe_display_source() != self._frame_version:
+            self._display_source_changed()
+            return False
+        return True
 
     def _checkpoint(self):
         if self.data:
@@ -1164,8 +1294,6 @@ class VideoBase(WorkflowModule):
 
     def load_state(self, state):
         self._generation += 1
-        self._serial += 1
-        self._frame_wanted = None
         self._stop_playback()
         self._play_kind = "source"
         self.info = None
@@ -1181,6 +1309,7 @@ class VideoBase(WorkflowModule):
         current = state.get("current", "")
         available = [path for path in self.paths if Path(path).is_file()]
         self.current = current if current in available else next(iter(available), "")
+        self._reset_display_source(self._observe_display_source())
         self._poster_frames = {key: value for key, value in self._poster_frames.items() if key in self.states}
         self._poster_pending.clear()
         self.canvas.set_image(None)
@@ -1213,8 +1342,9 @@ class VideoBase(WorkflowModule):
         self._stop_playback()
         self._serial += 1
         self._frame_wanted = None
+        self._frame_idle.stop()
+        self._frame_prefetch.stop()
+        self._frame_decoder.closed.set()
+        self._display_frames.clear()
+        self._frame_pool.start(self._frame_decoder.release)
         self._frame_pool.waitForDone(1000)
-        if self._capture is not None and self._frame_pool.activeThreadCount() == 0:
-            self._capture.release()
-            self._capture = None
-            self._capture_path = ""

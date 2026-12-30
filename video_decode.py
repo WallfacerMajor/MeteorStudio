@@ -52,7 +52,7 @@ def _ffmpeg_command(ffmpeg: str, path: Path, width: int, height: int,
 
 
 def _ffmpeg_frames(command: list[str], width: int, height: int,
-                   cancel_event) -> Iterator[np.ndarray]:
+                   cancel_event, *, verify_complete=None) -> Iterator[np.ndarray]:
     size = width * height
     with tempfile.TemporaryFile() as error_file:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=error_file,
@@ -88,6 +88,9 @@ def _ffmpeg_frames(command: list[str], width: int, height: int,
             if code != 0:
                 error_file.seek(0)
                 raise RuntimeError(error_file.read().decode('utf-8', errors='replace')[-1000:])
+            if verify_complete is not None:
+                error_file.seek(0, os.SEEK_END)
+                verify_complete(error_file.tell() == 0)
         finally:
             done.set()
             if process.poll() is None:
@@ -130,7 +133,8 @@ def iter_segment_frames(path: Path, info: VideoInfo, width: int, height: int,
                         start_frame: int = 0, end_frame: int | None = None,
                         mode: str = 'auto', cancel_event=None,
                         decode_status: DecodeStatus | None = None, *,
-                        allow_fallback: bool = True, seek_half_frame: bool = False) -> Iterator[np.ndarray]:
+                        allow_fallback: bool = True, seek_half_frame: bool = False,
+                        verify_complete=None) -> Iterator[np.ndarray]:
     """Yield display-order frames in the half-open ``[start_frame,end_frame)``.
 
     ``end_frame=None`` reads through EOF, which matters for MOV files whose
@@ -161,10 +165,11 @@ def iter_segment_frames(path: Path, info: VideoInfo, width: int, height: int,
         yield from _capture_frames(path, width, height, start_frame, end_frame, cancel_event)
         return
     delivered = 0
+    verify_option = {"verify_complete": verify_complete} if verify_complete is not None else {}
     try:
         command = _ffmpeg_command(ffmpeg, path, width, height, start_frame,
                                   end_frame, info.fps, kind, seek_half_frame=seek_half_frame)
-        for frame in _ffmpeg_frames(command, width, height, cancel_event):
+        for frame in _ffmpeg_frames(command, width, height, cancel_event, **verify_option):
             if delivered == 0 and decode_status:
                 decode_status(status)
             delivered += 1
@@ -182,7 +187,7 @@ def iter_segment_frames(path: Path, info: VideoInfo, width: int, height: int,
     # mode is used on video outside the hybrid CFR allowlist.
     command = _ffmpeg_command(ffmpeg, path, width, height, 0, end_frame,
                               info.fps, 'cpu')
-    for index, frame in enumerate(_ffmpeg_frames(command, width, height, cancel_event)):
+    for index, frame in enumerate(_ffmpeg_frames(command, width, height, cancel_event, **verify_option)):
         if index >= start_frame + delivered:
             yield frame
 

@@ -68,7 +68,7 @@ from ui_theme import apply_theme
 
 
 APP_NAME = PRODUCT_NAME
-APP_VERSION = "0.3.5"
+APP_VERSION = "0.4.0"
 # Legacy module names stay available to the editor and existing integrations.
 # Pixel algorithms and the Stroke type live in the Tk-free core.
 from meteor_composer_core import *

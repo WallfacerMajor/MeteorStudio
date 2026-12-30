@@ -73,6 +73,7 @@ jobs:
   macos:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
@@ -86,8 +87,61 @@ jobs:
         with:
           python-version: "3.12"
           architecture: ${{ matrix.architecture == 'x86_64' && 'x64' || 'arm64' }}
-      - name: Install FFmpeg
-        run: brew install ffmpeg
+      - name: Prepare native FFmpeg and FFprobe
+        shell: bash
+        run: |
+          architecture="$(uname -m)"
+          test "$architecture" = "${{ matrix.architecture }}"
+          check_pair() {
+            local encoders
+            [[ -x "$1" && -x "$2" ]] || return 1
+            lipo "$1" -verify_arch "$architecture" || return 1
+            lipo "$2" -verify_arch "$architecture" || return 1
+            "$2" -version >/dev/null || return 1
+            encoders="$("$1" -hide_banner -encoders)" || return 1
+            grep -Eq '[[:space:]]libx264[[:space:]]' <<< "$encoders"
+          }
+          encoder="$(command -v ffmpeg || true)"
+          probe="$(command -v ffprobe || true)"
+          if ! check_pair "$encoder" "$probe"; then
+            if [[ "$architecture" == x86_64 ]]; then
+              prefix="$RUNNER_TEMP/meteor-ffmpeg"
+              conda_bin="$(command -v conda || true)"
+              if [[ -z "$conda_bin" && -n "${CONDA:-}" && -x "$CONDA/bin/conda" ]]; then
+                conda_bin="$CONDA/bin/conda"
+              fi
+              options=(create --yes --prefix "$prefix" --override-channels --strict-channel-priority
+                       --channel https://conda.anaconda.org/conda-forge 'ffmpeg=9.1.0=gpl_*')
+              if [[ -n "$conda_bin" ]]; then
+                CONDA_SUBDIR=osx-64 "$conda_bin" "${options[@]}"
+              else
+                # Current macOS runner images do not guarantee a preinstalled conda.
+                installer="$RUNNER_TEMP/micromamba-osx-64"
+                curl --fail --location --retry 3 --output "$installer" \
+                  https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64
+                printf '%s  %s\n' 0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324 "$installer" |
+                  shasum -a 256 -c -
+                chmod +x "$installer"
+                MAMBA_ROOT_PREFIX="$RUNNER_TEMP/meteor-mamba" "$installer" "${options[@]}" --platform osx-64
+              fi
+              encoder="$prefix/bin/ffmpeg"
+              probe="$prefix/bin/ffprobe"
+            else
+              brew install ffmpeg
+              prefix="$(brew --prefix ffmpeg)"
+              encoder="$prefix/bin/ffmpeg"
+              probe="$prefix/bin/ffprobe"
+            fi
+            check_pair "$encoder" "$probe"
+            # Expose only the video tools, without activating a Python environment.
+            tools_dir="$RUNNER_TEMP/meteor-video-bin"
+            mkdir -p "$tools_dir"
+            ln -s "$encoder" "$tools_dir/ffmpeg"
+            ln -s "$probe" "$tools_dir/ffprobe"
+            "$tools_dir/ffmpeg" -version
+            "$tools_dir/ffprobe" -version
+            printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
+          fi
       - name: Build and verify APP
         run: |
           test "$(uname -m)" = "${{ matrix.architecture }}"
@@ -128,6 +182,10 @@ jobs:
           version="$(sed -n 's/^APP_VERSION = "\([^"]*\)"/\1/p' meteor_composer.py | head -1)"
           test -n "$version"
           echo "value=$version" >> "$GITHUB_OUTPUT"
+          notes="docs/releases/v$version.md"
+          if [[ -f "$notes" ]]; then
+            echo "body_path=$notes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -136,5 +194,6 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.version.outputs.value) }}
           target_commitish: ${{ github.sha }}
           name: MeteorStudio v${{ steps.version.outputs.value }}
+          body_path: ${{ steps.version.outputs.body_path }}
           files: release-assets/**/*
           generate_release_notes: true

@@ -30,7 +30,7 @@ python_bin="$venv_dir/bin/python"
 "$python_bin" -m PyInstaller --noconfirm --clean MeteorStudio.spec
 
 app="dist/MeteorStudio.app"
-lipo -verify_arch "$architecture" "$app/Contents/MacOS/MeteorStudio"
-lipo -verify_arch "$architecture" "$app/Contents/MacOS/MeteorStudioCLI"
+lipo "$app/Contents/MacOS/MeteorStudio" -verify_arch "$architecture"
+lipo "$app/Contents/MacOS/MeteorStudioCLI" -verify_arch "$architecture"
 codesign --verify --deep --strict "$app"
 echo "完成：$app ($architecture)"
