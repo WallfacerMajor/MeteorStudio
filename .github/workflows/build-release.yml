@@ -18,6 +18,11 @@ permissions:
 
 jobs:
   test:
+    # The one-time v0.4.0 supplement builds ARM separately on this push.
+    if: >-
+      github.event_name != 'push' ||
+      github.event.before != 'da86990e0170d450b1b9828d20402053150803d5' ||
+      !contains(github.event.head_commit.message, '[v0.4.0-arm]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -143,11 +148,90 @@ jobs:
             printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
           fi
       - name: Build and verify APP
+        shell: bash
         run: |
           test "$(uname -m)" = "${{ matrix.architecture }}"
           METEOR_BUILD_PYTHON="$(command -v python)" ./build_macos.command
+          if [[ "$(uname -m)" == arm64 ]]; then
+            probe_cocoa_desktop() {
+              QT_SCALE_FACTOR="$1" QT_QPA_PLATFORM=cocoa .venv-build-macos-arm64/bin/python - <<'PY'
+          import time
+          from PySide6.QtWidgets import QApplication, QWidget
+
+          app = QApplication([])
+          screen = app.primaryScreen()
+          print(f"Cocoa available desktop: {screen.availableGeometry().size()}, DPR {screen.devicePixelRatio()}")
+          window = QWidget()
+          window.show()
+          fits = app.platformName() == "cocoa"
+          for width, height in ((1280, 800), (1050, 670)):
+              window.resize(width, height)
+              for _ in range(10):
+                  app.processEvents()
+                  time.sleep(.02)
+              actual = (window.width(), window.height())
+              print(f"Cocoa window {width}x{height}: {actual[0]}x{actual[1]}")
+              fits = fits and actual == (width, height)
+          raise SystemExit(0 if fits else 1)
+          PY
+            }
+            if ! probe_cocoa_desktop 1; then
+              cat > "$RUNNER_TEMP/meteor-ci-display.swift" <<'SWIFT'
+          import CoreGraphics
+
+          let display = CGMainDisplayID()
+          let wantedModes = (CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode] ?? [])
+              .filter { $0.width >= 1440 && $0.height >= 900 && $0.isUsableForDesktopGUI() }
+              .sorted { $0.width * $0.height < $1.width * $1.height }
+          for mode in wantedModes {
+              var request: CGDisplayConfigRef?
+              if CGBeginDisplayConfiguration(&request) != .success { continue }
+              guard let request else { continue }
+              if CGConfigureDisplayWithDisplayMode(request, display, mode, nil) != .success {
+                  CGCancelDisplayConfiguration(request)
+                  continue
+              }
+              if CGCompleteDisplayConfiguration(request, .forSession) == .success {
+                  print("Set session display mode: \(mode.width)x\(mode.height)")
+                  break
+              }
+          }
+          SWIFT
+              # The session mode persists when Swift exits. Cocoa verifies the actual result.
+              swift "$RUNNER_TEMP/meteor-ci-display.swift" || true
+            fi
+            export QT_QPA_PLATFORM=cocoa
+            if probe_cocoa_desktop 1; then
+              export QT_SCALE_FACTOR=1
+            else
+              # Some VM displays expose only their initial resolution.
+              probe_cocoa_desktop 0.75
+              export QT_SCALE_FACTOR=0.75
+            fi
+          fi
+          report="$RUNNER_TEMP/meteor-release-smoke.log"
           python tools/smoke_release.py dist/MeteorStudio.app/Contents/MacOS/MeteorStudio \
-            --cli dist/MeteorStudio.app/Contents/MacOS/MeteorStudioCLI --platform cocoa --external-video
+            --cli dist/MeteorStudio.app/Contents/MacOS/MeteorStudioCLI --platform cocoa --external-video | tee "$report"
+          if [[ "$(uname -m)" == arm64 ]]; then
+            python - "$report" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+              if not line.startswith('{"passed":'):
+                  continue
+              report = json.loads(line)
+              canvases = report["canvas"]
+              assert report["passed"] and len(canvases) == 12
+              for name, canvas in canvases.items():
+                  dimensions = [int(value) for value in name.split("/", 1)[0].split("x")]
+                  assert canvas["window"] == dimensions, (name, canvas["window"])
+              break
+          else:
+              raise SystemExit("Missing packaged Cocoa layout report.")
+          PY
+          fi
       - name: Create DMG
         env:
           REQUESTED_VERSION: ${{ inputs.version }}

@@ -190,3 +190,147 @@ jobs:
               )
               require(payload(f"git/ref/tags/{tag}")["object"]["sha"] == commit, "Published tag points to the wrong commit.")
           PY
+
+  build_arm64_supplement:
+    if: >-
+      github.repository == 'WallfacerMajor/MeteorStudio' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.before == 'da86990e0170d450b1b9828d20402053150803d5' &&
+      contains(github.event.head_commit.message, '[v0.4.0-arm]') &&
+      !contains(github.event.head_commit.message, '[release]')
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.4.0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: arm64
+      - name: Verify pinned source and read the standard macOS checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = 6c39923881b5157d63d1ceeba7bae7c3e818388d
+          test "$(uname -m)" = arm64
+          gh api "repos/$GITHUB_REPOSITORY/compare/da86990e0170d450b1b9828d20402053150803d5...${GITHUB_SHA}" \
+            --jq '.status == "ahead" and .total_commits == 1 and
+              ([.files[] | select(.status == "modified") | .filename] | sort) ==
+              [".github/workflows/build-release.yml", ".github/workflows/release-v0.4.0-verified-pair.yml"] and
+              (.files | length) == 2' | grep -Fxq true
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-release.yml?ref=$GITHUB_SHA" \
+            > "$RUNNER_TEMP/meteor-v040-arm-workflow.yml"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          directory = Path(os.environ["RUNNER_TEMP"])
+          workflow = directory / "meteor-v040-arm-workflow.yml"
+          matrix_expression = "$" + "{{ matrix.architecture }}"
+          for name, script_name in (
+              ("Prepare native FFmpeg and FFprobe", "meteor-v040-arm-ffmpeg.sh"),
+              ("Build and verify APP", "meteor-v040-arm-build.sh"),
+              ("Create DMG", "meteor-v040-arm-dmg.sh"),
+          ):
+              selector = f'.jobs.macos.steps[] | select(.name == "{name}") | .run'
+              commands = subprocess.check_output(["yq", "-e", "-r", selector, str(workflow)], text=True)
+              commands = commands.replace(matrix_expression, "arm64")
+              if not commands.strip() or "$" + "{{" in commands:
+                  raise SystemExit(f"Unexpected macOS script: {name}")
+              path = directory / script_name
+              path.write_text(commands, encoding="utf-8")
+              subprocess.run(["bash", "-n", str(path)], check=True)
+          PY
+      - name: Prepare native FFmpeg and FFprobe
+        shell: bash
+        run: bash -euo pipefail "$RUNNER_TEMP/meteor-v040-arm-ffmpeg.sh"
+      - name: Build and verify APP and external video export
+        shell: bash
+        run: bash -euo pipefail "$RUNNER_TEMP/meteor-v040-arm-build.sh"
+      - name: Create and verify ARM DMG
+        shell: bash
+        env:
+          REQUESTED_VERSION: "0.4.0"
+        run: bash -euo pipefail "$RUNNER_TEMP/meteor-v040-arm-dmg.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeteorStudio-v0.4.0-macOS-arm64-verified
+          path: dist/MeteorStudio-0.4.0-arm64.dmg
+          if-no-files-found: error
+
+  attach_arm64_supplement:
+    needs: build_arm64_supplement
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MeteorStudio-v0.4.0-macOS-arm64-verified
+          path: arm64-release
+      - name: Attach only the verified ARM DMG and update its availability note
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+
+          repo = "WallfacerMajor/MeteorStudio"
+          tag = "v0.4.0"
+          commit = "6c39923881b5157d63d1ceeba7bae7c3e818388d"
+          desktop_assets = {
+              "MeteorStudio-Windows-x64.zip": (466604937, "sha256:05dd3c30693b0c37fc894ff983194e5a6690a926cc9933a40c454bb3ec23aa58"),
+              "MeteorStudio-0.4.0-x86_64.dmg": (297746956, "sha256:6d09cda15242dc16ee29636bfdac45734a12926d2d68ca6ad20176b4fa4f11da"),
+          }
+          pending = (
+              "本次先提供 Windows x64 和 Intel Mac 的已验收安装包。"
+              "Apple 芯片（arm64）版因 GitHub 托管构建资源不足，尚待构建和验收。通过原有验收后再补到此版本。"
+          )
+          added = "Windows x64、Intel Mac 和 Apple 芯片（arm64）安装包均已通过验收。"
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def payload(endpoint):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{endpoint}"]))
+
+          def release_assets(release):
+              return {asset["name"]: (asset["size"], asset["digest"]) for asset in release["assets"]
+                      if asset["state"] == "uploaded"}
+
+          target = payload(f"git/ref/tags/{tag}")["object"]
+          require(target["type"] == "commit" and target["sha"] == commit, "The existing tag does not point to the approved build.")
+          release = payload(f"releases/tags/{tag}")
+          require(release["tag_name"] == tag and not release["draft"] and not release.get("immutable"),
+                  "The existing release must be published and allow adding assets.")
+          body = release["body"] or ""
+          first_line, *_ = body.splitlines() or [""]
+          require(first_line in (pending, added), "Unexpected release note; refusing to replace it.")
+          dmg = Path("arm64-release/MeteorStudio-0.4.0-arm64.dmg")
+          require(list(dmg.parent.iterdir()) == [dmg], "Unexpected files in the verified ARM artifact.")
+          with dmg.open("rb") as image:
+              checksum = "sha256:" + hashlib.file_digest(image, "sha256").hexdigest()
+          complete_assets = {**desktop_assets, dmg.name: (dmg.stat().st_size, checksum)}
+          existing = release_assets(release)
+          require(existing in (desktop_assets, complete_assets), "The existing release assets did not match their approved sizes and hashes.")
+          if existing == desktop_assets:
+              subprocess.run(["gh", "release", "upload", tag, str(dmg), "--repo", repo], check=True)
+          require(release_assets(payload(f"releases/tags/{tag}")) == complete_assets,
+                  "The uploaded ARM asset or an existing package failed final verification.")
+          if first_line == pending:
+              notes_file = dmg.parent / "notes.md"
+              notes_file.write_bytes((added + body[len(pending):]).encode("utf-8"))
+              subprocess.run(["gh", "release", "edit", tag, "--notes-file", str(notes_file), "--repo", repo], check=True)
+          PY
